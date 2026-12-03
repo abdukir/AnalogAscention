@@ -6,11 +6,14 @@
 // (the format build/rxfile replays). Runs:
 //   0  a start that fails after connecting (no radio): -1, the radio let go again, aa_stop() harmless
 //   1  the recording's first frames one by one (each demodulated and tracked before the next), then aa_stop twice
-//   2  the frames as fast as the threads take them, aa_stop in the middle (blocks in flight), a start while running
+//   2  the frames as fast as the threads take them, with the narrow filter (AA_NARROW=1), aa_stop in the middle (blocks
+//      in flight, the filter narrow), a start while running
 //   3  as run 1 (with AA_WAKE=1): the same fields as run 1, bit for bit
 // Checked: when a run sets the stream going, nothing of the run before is left (sequence counters, queue, threads,
-// socket, demodulator); every thread is joined exactly once; every connect has its disconnect and every sample
-// socket is closed. No recording given: frames made of noise (only the bookkeeping is checked then).
+// socket, demodulator, receive filter and AFC); every thread is joined exactly once; every connect has its disconnect
+// and every sample socket is closed. No recording given: frames made of noise (only the bookkeeping is checked then).
+// The LO AFC is off (AA_AFC=0, unless set): the stand-in radio cannot move its LO, and the AFC's moves come at times
+// of the wall clock, so the pictures would depend on how fast this machine runs.
 //   restart_test [REC.bin [frames]]        exit status 0 when every check passes
 //   restart_test REC.bin frames --one      run 1 only: prints its fields' hash (to compare engine versions)
 #define _GNU_SOURCE
@@ -149,6 +152,8 @@ static void stream_on(void) {
     CHECK(n_live == 0, "run %d: %d threads of the run before still there", run_no, n_live);
     CHECK(r_frames == 0 && r_dropped == 0 && cur_gain == -1 && !scan.active, "run %d: counters / gain / search left from the run before", run_no);
     CHECK(n_sockets_open == 1, "run %d: %d sample sockets open", run_no, n_sockets_open);
+    CHECK(rx_narrow == 0 && told_narrow == 0 && afc_khz == 0 && narrow_cn == 99 && fail_cn == -99 && sw_t0 == 0,
+          "run %d: receive filter / AFC left from the run before (narrow %d, told %d, AFC %d kHz)", run_no, rx_narrow, told_narrow, afc_khz);
     feed_on = 1; have_feeder = pthread_create(&feeder_th, NULL, feeder, NULL) == 0;
 }
 static void stream_off(void) {
@@ -197,7 +202,8 @@ static void paced(int frames, uint64_t *h, int *nf) {
 
 int main(int argc, char **argv) {
     setenv("ANALOGRX_NOPIN", "1", 1); setenv("ANALOGRX_NORT", "1", 1);   // (the box's cores and priorities: not here)
-    unsetenv("AA_WAKE");
+    setenv("AA_AFC", "0", 0);                                             // (see above)
+    unsetenv("AA_WAKE"); unsetenv("AA_NARROW");
     const int frames = argc > 2 ? atoi(argv[2]) : 1200;
     load(argc > 1 ? argv[1] : NULL, frames > 0 ? frames : 1200);
     if (argc > 3 && !strcmp(argv[3], "--one")) {
@@ -220,13 +226,15 @@ int main(int argc, char **argv) {
     CHECK(n_fr < 600 || nf1 > 0 || argc < 2, "run 1: no fields from the recording");
     // 2: free-running, stopped with blocks in flight; a second start meanwhile refused
     feed_paced = 0; n_fields = 0;
+    setenv("AA_NARROW", "1", 1);                                         // (left narrow at aa_stop: run 3 must start wide)
     CHECK(start() == 0, "run 2: aa_start failed");
     usleep(300000);
+    unsetenv("AA_NARROW");
     CHECK(aa_start(&cfg, &sink) == -1, "run 2: a second aa_start while running was taken");
     const uint64_t hs = head_seq, ts = tail_seq;
     aa_stop();
     int left = 0; for (int i = 0; i < QN; i++) left += q[i].state != 0;
-    printf("run 2: %llu blocks queued, %llu tracked, %d left in the queue at aa_stop, %d fields\n", (unsigned long long)hs, (unsigned long long)ts, left, n_fields);
+    printf("run 2: %llu blocks queued, %llu tracked, %d left in the queue at aa_stop, %d fields, receive filter %s\n", (unsigned long long)hs, (unsigned long long)ts, left, n_fields, rx_narrow ? "narrow" : "wide");
     CHECK(hs > 0, "run 2: no blocks");
     stopped(2);
     // 3: frame by frame again, with the futex wake-ups: the same pictures as run 1
