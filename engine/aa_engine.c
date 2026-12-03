@@ -818,6 +818,7 @@ static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
 // The level: each chain's amplitude against that chain's own noise at the gain in use (rx_cn); the noise reference
 // (amplitude at hint 85, 1.05 dB per count) is measured by the receiver itself whenever there is no carrier
 // (rx_nref_tick), starting from the VRX Pro's (chain A 29, chain B 33).
+static unsigned run_gen;                             // counts aa_start's runs: rx_tick's and rx_fast's own state starts afresh
 static volatile int narrow_want;                     // the menu's choice (kept across runs, as the other reception options)
 static int narrow_env = -1;                          // AA_NARROW (test switch; the prototype's numbers: 1 always, 2 adaptive)
 static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4;
@@ -963,6 +964,8 @@ static int picture_flag(const ardsp_stats_t *st) { return (sample_dma ? st->lock
 
 static void rx_tick(const ardsp_stats_t *st) {
     static double t_pic, t_nopic; static int dn_n, up_n, hold_n, afc_n, afc_hold;
+    static unsigned gen;
+    if (gen != run_gen) { gen = run_gen; t_pic = t_nopic = 0; dn_n = up_n = hold_n = afc_n = afc_hold = 0; }   // (a new run)
     const double now = now_s();
     const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
@@ -1042,6 +1045,11 @@ static int rx_switches_minute(double now) {
 }
 static void rx_fast(const ardsp_stats_t *st) {
     static double t_pic = -99, t_bad0 = -1, t_up0 = -1, t_dn0 = -1, t_sw = -99, cnf = 99, hist[25], t_ask = 0; static int hi, told_strong, ask_to;
+    static unsigned gen;
+    if (gen != run_gen) {                                             // (a new run: as in a fresh process)
+        gen = run_gen; t_pic = -99; t_bad0 = t_up0 = t_dn0 = -1; t_sw = -99; cnf = 99; t_ask = 0;
+        memset(hist, 0, sizeof hist); hi = told_strong = ask_to = 0;
+    }
     const double now = now_s();
     const int pic = picture_flag(st);
     if (pic) t_pic = now;
@@ -1352,6 +1360,12 @@ static void start_fresh(void) {
     dv_sw_new = 0; dv_switches = dv_probes = dv_backs = 0; dv_lead_us = 400; dv_land_err = 0;
     memset((void *)&scan, 0, sizeof scan);         // a search cut short by aa_stop is gone, and so are its results
     rec_left = 0;
+    // Narrow filter AUTO and the AFC: what aa_start does not set again below (the filter, the AFC offset and the
+    // stalled-step guard it does), and rx_tick's / rx_fast's own state (run_gen: their AFC hold, picture times, level
+    // history and last switch). Before, a restart began with the last run's level history and AFC hold.
+    afc_err = 0; fail_cn = -99; sw_t0 = 0; sw_to = 0; nsw_n = 0; g1_amp0 = g1_db = 0;
+    nref[0] = 29.0; nref[1] = 33.0; nref_n[0] = nref_n[1] = 0; rxc_lines = rxc_linesb = 0; rxc_share_b = 0.5;
+    run_gen++;
     // Kept: cur_khz (the frequency last asked for: the application tunes after aa_start; aa_set_lo_offset retunes to
     // it), ant_want (the application's antenna choice, sent once the image can take it), the sharpness (the workers'
     // filter, ardsp_set_sharpness), scan_mhz / scan_n (the next search's list replaces them), and a complete diagnostic
