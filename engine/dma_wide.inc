@@ -1831,38 +1831,130 @@ static void dmaw_tk_init(void) {
     for (int i = 0; i < 1024; i++) { const double a = 2.0 * M_PI * ((double)i + 0.5) / 1024.0; dmaw_tk_cs[i][0] = (int16_t)lrint(16384.0 * cos(a)); dmaw_tk_cs[i][1] = (int16_t)lrint(16384.0 * sin(a)); }
     __atomic_store_n(&dmaw_tk_cs_ok, 1, __ATOMIC_RELEASE);
 }
-static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const ardsp_dplan_t *pl, const uint16_t *restrict buf, int n, float FS) {
+#ifdef V3_NEON
+// (the tracking filter's angle, eight steps from i: see dmaw_track)
+static inline __attribute__((always_inline)) void dmaw_tk_ang8(const int16_t *restrict wrp, const int16_t *restrict wip, const uint8_t *restrict kk, const int16_t *restrict c16,
+                                                              const uint8_t *restrict stv, int16_t *restrict f, const int i) {
+    const float32x4_t C0 = vdupq_n_f32(827.565931f), C1 = vdupq_n_f32(-3011.1773f), C2 = vdupq_n_f32(10381.9652f), LO = vdupq_n_f32(8192.0f), HI = vdupq_n_f32(24576.0f), HF = vdupq_n_f32(0.5f);
+    const uint32x4_t SM = vdupq_n_u32(0x80000000u); const uint16x8_t K1 = vdupq_n_u16(1), K2 = vdupq_n_u16(2), M1 = vdupq_n_u16(32768), M2 = vdupq_n_u16(16384), M3 = vdupq_n_u16(10923);
+    const int16x8_t r1 = vld1q_s16(wrp + i), r0_ = vld1q_s16(wrp + i - 1), q1 = vld1q_s16(wip + i), q0 = vld1q_s16(wip + i - 1);
+    int32x4_t re[2], im[2], fv[2];
+    re[0] = vmlal_s16(vmull_s16(vget_low_s16(r1), vget_low_s16(r0_)), vget_low_s16(q1), vget_low_s16(q0));
+    re[1] = vmlal_high_s16(vmull_high_s16(r1, r0_), q1, q0);
+    im[0] = vmlsl_s16(vmull_s16(vget_low_s16(q1), vget_low_s16(r0_)), vget_low_s16(r1), vget_low_s16(q0));
+    im[1] = vmlsl_high_s16(vmull_high_s16(q1, r0_), r1, q0);
+    const uint16x8_t kv = vmovl_u8(vld1_u8(kk + i));
+    const uint16x8_t mk = vbslq_u16(vceqq_u16(kv, K1), M1, vbslq_u16(vceqq_u16(kv, K2), M2, M3));
+    const int16x8_t cv = vld1q_s16(c16 + i);
+    for (int h = 0; h < 2; h++) {
+        const float32x4_t X = vcvtq_f32_s32(re[h]), Y = vcvtq_f32_s32(im[h]), ax = vabsq_f32(X), ay = vabsq_f32(Y);
+        const float32x4_t vq = vdivq_f32(vsubq_f32(ax, ay), vmaxq_f32(vaddq_f32(ax, ay), HF)), v2 = vmulq_f32(vq, vq);
+        const float32x4_t t = vfmaq_f32(C2, vfmaq_f32(C1, v2, C0), v2);
+        const float32x4_t pa = vbslq_f32(vcltzq_s32(re[h]), vfmaq_f32(HI, t, vq), vfmsq_f32(LO, t, vq));
+        const int32x4_t an = vcvtq_s32_f32(vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(pa), vandq_u32(vreinterpretq_u32_f32(Y), SM))));
+        const int32x4_t mh = vreinterpretq_s32_u32(h ? vmovl_high_u16(mk) : vmovl_u16(vget_low_u16(mk)));
+        fv[h] = vaddq_s32(h ? vmovl_high_s16(cv) : vmovl_s16(vget_low_s16(cv)), vshrq_n_s32(vmulq_s32(an, mh), 16));
+    }
+    const uint16x8_t sv = vmovl_u8(vld1_u8(stv + i));
+    vst1q_s16(f + i, vbslq_s16(vtstq_u16(sv, sv), vcombine_s16(vqmovn_s32(fv[0]), vqmovn_s32(fv[1])), vld1q_s16(f + i)));
+}
+#endif
+static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const ardsp_dplan_t *pl, const uint16_t *restrict buf, int n, int n3, float FS) {
     // (v3: the same integers as the first version's whole-frame passes; the track in three small passes, the rest a
     // block of 256 reads at a time through all its stages, so that it stays in the A55's 32 KB L1: the whole-frame
-    // version's ten arrays were 90 KB a worker and cost 240 us a frame on the box, against 135 for the click repair's rule)
-    enum { L = DMAW_TKL, NS = DMA_MAXS + 4 * DMAW_TKL + 16, CH = 256 };
-    static _Thread_local int16_t e_[NS] __attribute__((aligned(16))), b1_[NS] __attribute__((aligned(16))), c16[NS] __attribute__((aligned(16)));
+    // version's ten arrays were 90 KB a worker and cost 240 us a frame on the box, against 135 for the click repair's rule.
+    // v4 (tkfast, 2026-12-06): every pass NEON on the box (the same integers, and the angle the same float operations as
+    // gcc makes of the plain C: the decodes are bit for bit those of v3, NEON and plain C alike), the phase's running sum
+    // and its table look-ups eight at a time, the steps of three from the cz list. llvm-mca's A55 model: ~37 cycles a
+    // read against v3's ~90, the rotation 30 -> 5, the angle 15 -> 12 (sessions/2026-12-06/tkfast))
+    enum { L = DMAW_TKL, NS = DMA_MAXS + 4 * DMAW_TKL + 32, CH = 256 };
+    static _Thread_local int16_t e_[NS] __attribute__((aligned(16))), b1_[NS] __attribute__((aligned(16))), c16_[NS] __attribute__((aligned(16)));
     const uint8_t *restrict kk = sc->k; int16_t *restrict f = sc->f; const uint8_t *restrict stv = sc->stv, *restrict cz = sc->cz;
     if (n < 4 * L || n > DMA_MAXS) return;
     dmaw_tk_init();
-    // 1. the track's input e[2 L + i] for step i, L before step 1 and 2 L after the last as the ends' values
-    int16_t *restrict e = e_ + 2 * L;
-    for (int i = 2; i < n - 1; i++) {
-        const int32_t x = f[i], nb = ((int32_t)f[i - 1] + f[i + 1]) >> 1, d = x - nb;
-        e[i] = (int16_t)(x - ((((d + 8192) >> 14) << 14) & -(int32_t)(cz[i] != 0)));
-    }
-    for (int i = 2; i < n - 1; i++) if (__builtin_expect(kk[i] == 3 && cz[i], 0)) {   // (a step of three: its own aliases, 2 / 3 of a two's)
-        const int32_t x = f[i], nb = ((int32_t)f[i - 1] + f[i + 1]) >> 1, d = x - nb, q3 = (d * 3 + 16384) >> 15;
-        e[i] = (int16_t)(x - ((q3 * 21845 + 1) >> 1));
+    // 1. the track's input e[2 L + i] for step i, L before step 1 and 2 L (+ 8: the NEON boxes read that far) after the
+    // last as the ends' values. A cz step is put on the alias nearest the mean of its neighbours: (d + 8192) >> 14 whole
+    // aliases (a two's, 2^14 units) = ((d >> 1) + 4096) >> 13 rounded, so int16 is enough; a three's (2 / 3 of a two's)
+    // after, from the list of cz steps (k3)
+    int16_t *restrict e = e_ + 2 * L, *restrict c16 = c16_ + 16;
+    {
+        int i = 2;
+#ifdef V3_NEON
+        for (; i + 8 <= n - 1; i += 8) {
+            const int16x8_t x = vld1q_s16(f + i), nb = vhaddq_s16(vld1q_s16(f + i - 1), vld1q_s16(f + i + 1));
+            const int16x8_t a = vshlq_n_s16(vrshrq_n_s16(vhsubq_s16(x, nb), 13), 14);   // (int16 wraps as the C's (int16_t) does)
+            const uint16x8_t z = vmovl_u8(vld1_u8(cz + i));
+            vst1q_s16(e + i, vsubq_s16(x, vandq_s16(a, vreinterpretq_s16_u16(vtstq_u16(z, z)))));
+        }
+#endif
+        for (; i < n - 1; i++) {
+            const int32_t x = f[i], nb = ((int32_t)f[i - 1] + f[i + 1]) >> 1, d = x - nb;
+            e[i] = (int16_t)(x - ((((d + 8192) >> 14) << 14) & -(int32_t)(cz[i] != 0)));
+        }
+        for (int qi = 0; qi < n3; qi++) {                              // (a step of three: its own aliases, 2 / 3 of a two's)
+            const int q = sc->k3[qi];
+            if (kk[q] != 3 || q < 2 || q >= n - 1 || !cz[q]) continue;
+            const int32_t x = f[q], nb = ((int32_t)f[q - 1] + f[q + 1]) >> 1, d = x - nb, q3 = (d * 3 + 16384) >> 15;
+            e[q] = (int16_t)(x - ((q3 * 21845 + 1) >> 1));
+        }
     }
     e[1] = f[1]; e[n - 1] = f[n - 1];
     { int i0 = 1; while (i0 < n && !stv[i0]) i0++;
       if (i0 >= n) return;
-      e[0] = e[i0]; for (int i = 1; i < n; i++) if (__builtin_expect(!stv[i], 0)) e[i] = e[i - 1]; }
-    for (int j = 1; j <= 2 * L; j++) { e[-j] = e[1]; e[n - 1 + j] = e[n - 1]; }
+      e[0] = e[i0];
+      int i = 1;
+      for (; i + 8 <= n; i += 8) {                                     // (eight at a time where all eight have values)
+          uint64_t w; __builtin_memcpy(&w, stv + i, 8);
+          if (__builtin_expect(!((w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull), 1)) continue;
+          for (int l = i; l < i + 8; l++) if (!stv[l]) e[l] = e[l - 1];
+      }
+      for (; i < n; i++) if (!stv[i]) e[i] = e[i - 1]; }
+    for (int j = 1; j <= 2 * L; j++) e[-j] = e[1];
+    for (int j = 1; j <= 2 * L + 8; j++) e[n - 1 + j] = e[n - 1];
     e[0] = e[1];
     // 2. two boxes of L steps: b1[m] = sum of e[m - 8 .. m + 7] / 16, c16[i] = sum of b1[i - 7 .. i + 8] / 16 = the track at
-    // step i in f's units (running sums)
-    { int16_t *restrict b1 = b1_ + 2 * L; int32_t s = 0;
+    // step i in f's units (running sums; NEON: the difference of two prefix sums 16 apart, sixteen steps at a time as four
+    // vectors whose own prefix sums are independent, then the carry; the same integers)
+    { int16_t *restrict b1 = b1_ + 2 * L;
+#ifdef V3_NEON
+      const int32x4_t z = vdupq_n_s32(0);
+      // (P[j] = sum of e[-2 L .. j]: b1[m] = P[m + 7] - P[m - 9], for P's sixteen j0 .. j0 + 15: m = j0 - 7 .. j0 + 8, P
+      // 16 back the sixteen before (0 before e's start); b1 from -L - 7 on)
+      int32x4_t p0 = z, p1 = z, p2 = z, p3 = z, cy = z;
+      for (int j0 = -2 * L; j0 < n + L + 7; j0 += 16) {
+          const int16x8_t ea = vld1q_s16(e + j0), eb = vld1q_s16(e + j0 + 8);
+          int32x4_t x0 = vmovl_s16(vget_low_s16(ea)), x1 = vmovl_high_s16(ea), x2 = vmovl_s16(vget_low_s16(eb)), x3 = vmovl_high_s16(eb);
+          x0 = vaddq_s32(x0, vextq_s32(z, x0, 3)); x1 = vaddq_s32(x1, vextq_s32(z, x1, 3)); x2 = vaddq_s32(x2, vextq_s32(z, x2, 3)); x3 = vaddq_s32(x3, vextq_s32(z, x3, 3));
+          x0 = vaddq_s32(x0, vextq_s32(z, x0, 2)); x1 = vaddq_s32(x1, vextq_s32(z, x1, 2)); x2 = vaddq_s32(x2, vextq_s32(z, x2, 2)); x3 = vaddq_s32(x3, vextq_s32(z, x3, 2));
+          x0 = vaddq_s32(x0, cy); x1 = vaddq_s32(x1, vdupq_laneq_s32(x0, 3)); x2 = vaddq_s32(x2, vdupq_laneq_s32(x1, 3)); x3 = vaddq_s32(x3, vdupq_laneq_s32(x2, 3)); cy = vdupq_laneq_s32(x3, 3);
+          if (j0 > -2 * L) {
+              vst1q_s16(b1 + j0 - 7, vcombine_s16(vshrn_n_s32(vsubq_s32(x0, p0), 4), vshrn_n_s32(vsubq_s32(x1, p1), 4)));
+              vst1q_s16(b1 + j0 + 1, vcombine_s16(vshrn_n_s32(vsubq_s32(x2, p2), 4), vshrn_n_s32(vsubq_s32(x3, p3), 4)));
+          }
+          p0 = x0; p1 = x1; p2 = x2; p3 = x3;
+      }
+      // (Q[j] = sum of b1[-L .. j]: c16[i] = Q[i + 8] - Q[i - 8], for Q's j0 .. j0 + 15: i = j0 - 8 .. j0 + 7; c16 from -8 on)
+      p0 = p1 = p2 = p3 = cy = z;
+      for (int j0 = -L; j0 < n + 8; j0 += 16) {
+          const int16x8_t ea = vld1q_s16(b1 + j0), eb = vld1q_s16(b1 + j0 + 8);
+          int32x4_t x0 = vmovl_s16(vget_low_s16(ea)), x1 = vmovl_high_s16(ea), x2 = vmovl_s16(vget_low_s16(eb)), x3 = vmovl_high_s16(eb);
+          x0 = vaddq_s32(x0, vextq_s32(z, x0, 3)); x1 = vaddq_s32(x1, vextq_s32(z, x1, 3)); x2 = vaddq_s32(x2, vextq_s32(z, x2, 3)); x3 = vaddq_s32(x3, vextq_s32(z, x3, 3));
+          x0 = vaddq_s32(x0, vextq_s32(z, x0, 2)); x1 = vaddq_s32(x1, vextq_s32(z, x1, 2)); x2 = vaddq_s32(x2, vextq_s32(z, x2, 2)); x3 = vaddq_s32(x3, vextq_s32(z, x3, 2));
+          x0 = vaddq_s32(x0, cy); x1 = vaddq_s32(x1, vdupq_laneq_s32(x0, 3)); x2 = vaddq_s32(x2, vdupq_laneq_s32(x1, 3)); x3 = vaddq_s32(x3, vdupq_laneq_s32(x2, 3)); cy = vdupq_laneq_s32(x3, 3);
+          if (j0 > -L) {
+              vst1q_s16(c16 + j0 - 8, vcombine_s16(vshrn_n_s32(vsubq_s32(x0, p0), 4), vshrn_n_s32(vsubq_s32(x1, p1), 4)));
+              vst1q_s16(c16 + j0, vcombine_s16(vshrn_n_s32(vsubq_s32(x2, p2), 4), vshrn_n_s32(vsubq_s32(x3, p3), 4)));
+          }
+          p0 = x0; p1 = x1; p2 = x2; p3 = x3;
+      }
+#else
+      int32_t s = 0;
       for (int j = -L - 8; j < -L + 8; j++) s += e[j];
       for (int m = -L; m < n + L; m++) { b1[m] = (int16_t)(s >> 4); s += e[m + 8] - e[m - 8]; }
       s = 0; for (int j = -7; j <= 8; j++) s += b1[j];
-      for (int i = 0; i < n; i++) { c16[i] = (int16_t)(s >> 4); s += b1[i + 9] - b1[i - 7]; } }
+      for (int i = 0; i < n; i++) { c16[i] = (int16_t)(s >> 4); s += b1[i + 9] - b1[i - 7]; }
+#endif
+    }
     // 3 - 6, a block of reads at a time. Buffers: index j = read - (r0 - 2); the two reads and the filtered read before
     // the block are carried.
     // 3. the phase at each read: a native sample of step i turns 2 c + Wk1 + 32768 (2^-16 turn; the step values' own
@@ -1871,42 +1963,118 @@ static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const 
     // 5. the [1 1 1] over the natives at each read: the read and the natives either side, each a read or on the straight
     //    line to the next read (1 / k of the way; nothing across a longer step)
     // 6. each step: the angle between its filtered reads (dmaw_work's arithmetic), its value the track + the angle / (2 k)
-    int16_t yr[CH + 8] __attribute__((aligned(16))), yi[CH + 8] __attribute__((aligned(16))), wr[CH + 8] __attribute__((aligned(16))), wi[CH + 8] __attribute__((aligned(16))), rq[CH + 8] __attribute__((aligned(16)));
-    static const int16_t RQ[4] = {0, 16384, 8192, 5461};
+    uint32_t csw[CH] __attribute__((aligned(16))); int16_t yr[CH + 16] __attribute__((aligned(16))), yi[CH + 16] __attribute__((aligned(16))), wr[CH + 16] __attribute__((aligned(16))), wi[CH + 16] __attribute__((aligned(16))), rq[CH + 24] __attribute__((aligned(16)));
     const uint32_t K32 = ((uint32_t)(int32_t)lrintf((pl->wtop / FS - 1.0f) * 65536.0f) + 32768u) << 16;
     uint32_t ph = 0;
     int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ); int sg = 0; const int32_t QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
     yr[0] = yr[1] = yi[0] = yi[1] = wr[0] = wi[0] = 0;
     for (int r0 = 0; r0 < n; r0 += CH) {
         const int r1 = r0 + CH < n ? r0 + CH : n, m = r1 - r0, last = r1 == n, o = r0 - 2;
+        {   // (the phase's running sum and the table's (cos, sin) a read: eight steps' increments, then their sums, then the
+            // eight look-ups, so that the in-order core waits on none of them; the same sums)
+            const uint32_t *restrict tab = (const uint32_t *)dmaw_tk_cs; uint32_t *restrict cw = csw - r0;
+            int i = r0;
+            if (i == 0) { cw[0] = tab[ph >> 22]; i = 1; }
+            for (; i + 8 <= r1; i += 8) {
+                uint32_t d[8], p[8];
+                for (int u = 0; u < 8; u++) d[u] = (uint32_t)kk[i + u] * (((uint32_t)(int32_t)c16[i + u] << 17) + K32);
+                for (int u = 0; u < 8; u++) { ph += d[u]; p[u] = ph; }
+                for (int u = 0; u < 8; u++) cw[i + u] = tab[p[u] >> 22];
+            }
+            for (; i < r1; i++) { ph += (uint32_t)kk[i] * (((uint32_t)(int32_t)c16[i] << 17) + K32); cw[i] = tab[ph >> 22]; }
+        }
         for (int i0 = r0; i0 < r1; ) {
             while (sg < pl->nseg && pl->seg_i[sg] <= i0) { dI4 = (int32_t)lrintf(4.0f * pl->seg_dI[sg]); dQ4 = (int32_t)lrintf(4.0f * pl->seg_dQ[sg]); sg++; }
             const int i1 = sg < pl->nseg && pl->seg_i[sg] < r1 ? pl->seg_i[sg] : r1;
-            for (int i = i0; i < i1; i++) {
-                if (__builtin_expect(i > 0, 1)) ph += (uint32_t)kk[i] * (((uint32_t)(int32_t)c16[i] << 17) + K32);
+            const int16_t *restrict cs = (const int16_t *)csw - 2 * r0; int16_t *restrict yrp = yr - o, *restrict yip = yi - o;
+            int i = i0;
+#ifdef V3_NEON
+            // (I4, Q4 and the IQ correction in int16, the products in int32 (vmull), the rounding shift as the C's: the same
+            // values while the DC is under 1024 LSB and the correction under 0.5, i.e. always; else the C)
+            if (dI4 >= -4096 && dI4 <= 4096 && dQ4 >= -4096 && dQ4 <= 4096 && QA >= -16384 && QA <= 16384 && QB >= -16384 && QB <= 16384) {
+                const int16x8_t di = vdupq_n_s16((int16_t)dI4), dq = vdupq_n_s16((int16_t)dQ4), qa = vdupq_n_s16((int16_t)QA), qb = vdupq_n_s16((int16_t)QB), hm = vdupq_n_s16((int16_t)0xff00);
+                for (; i + 8 <= i1; i += 8) {
+                    const int16x8_t b = vreinterpretq_s16_u16(vld1q_u16(buf + i));
+                    const int16x8_t I4 = vsubq_s16(vshrq_n_s16(vshlq_n_s16(b, 8), 6), di), Q4 = vsubq_s16(vshrq_n_s16(vandq_s16(b, hm), 6), dq);
+                    const int32x4_t tl = vmlal_s16(vmull_s16(vget_low_s16(Q4), vget_low_s16(qa)), vget_low_s16(I4), vget_low_s16(qb)), th = vmlal_high_s16(vmull_high_s16(Q4, qa), I4, qb);
+                    const int16x8_t Qc = vaddq_s16(Q4, vcombine_s16(vrshrn_n_s32(tl, 15), vrshrn_n_s32(th, 15)));
+                    const int16x8x2_t c = vld2q_s16(cs + 2 * i);
+                    const int32x4_t rl = vmlal_s16(vmull_s16(vget_low_s16(I4), vget_low_s16(c.val[0])), vget_low_s16(Qc), vget_low_s16(c.val[1]));
+                    const int32x4_t rh = vmlal_high_s16(vmull_high_s16(I4, c.val[0]), Qc, c.val[1]);
+                    const int32x4_t il = vmlsl_s16(vmull_s16(vget_low_s16(Qc), vget_low_s16(c.val[0])), vget_low_s16(I4), vget_low_s16(c.val[1]));
+                    const int32x4_t ih = vmlsl_high_s16(vmull_high_s16(Qc, c.val[0]), I4, c.val[1]);
+                    vst1q_s16(yrp + i, vcombine_s16(vshrn_n_s32(rl, 11), vshrn_n_s32(rh, 11)));
+                    vst1q_s16(yip + i, vcombine_s16(vshrn_n_s32(il, 11), vshrn_n_s32(ih, 11)));
+                }
+            }
+#endif
+            for (; i < i1; i++) {
                 const int32_t I4 = 4 * (int8_t)(buf[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(buf[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
-                const int16_t *t = dmaw_tk_cs[ph >> 22]; const int32_t c = t[0], s_ = t[1];
-                yr[i - o] = (int16_t)((I4 * c + Qc * s_) >> 11); yi[i - o] = (int16_t)((Qc * c - I4 * s_) >> 11);
+                const int32_t c = cs[2 * i], s_ = cs[2 * i + 1];
+                yrp[i] = (int16_t)((I4 * c + Qc * s_) >> 11); yip[i] = (int16_t)((Qc * c - I4 * s_) >> 11);
             }
             i0 = i1;
         }
         if (r0 == 0) { yr[0] = yr[1] = yr[2]; yi[0] = yi[1] = yi[2]; }
         if (last) { yr[m + 2] = yr[m + 1]; yi[m + 2] = yi[m + 1]; }
         const int wa = r0 ? r0 - 1 : 0, wb = last ? n : r1 - 1;                  // the reads filtered in this block
-        for (int i = wa; i <= wb; i++) rq[i - o] = (int16_t)(i > 0 && i < n && kk[i] < 4 ? RQ[kk[i]] : 0);   // (rq of step i: between reads i - 1 and i)
-        for (int j = wa - o; j < wb - o; j++) {
-            const int32_t a0 = yr[j], q0 = yi[j], ra = rq[j], rb = rq[j + 1];
-            wr[j] = (int16_t)(3 * a0 + (((yr[j - 1] - a0) * ra + (yr[j + 1] - a0) * rb) >> 14));
-            wi[j] = (int16_t)(3 * q0 + (((yi[j - 1] - q0) * ra + (yi[j + 1] - q0) * rb) >> 14));
+        {   // (rq of step i: between reads i - 1 and i; 0 for i 0 and n)
+            const int ia = wa > 0 ? wa : 1, ib = wb < n ? wb : n - 1; int16_t *restrict rqp = rq - o;
+            if (wa < ia) rqp[wa] = 0;
+            if (wb > ib) rqp[wb] = 0;
+            int i = ia;
+#ifdef V3_NEON
+            {   // (the two bytes of each k's value from a 16-entry table, 0 for k 0 and 4 up)
+                static const uint8_t tl[16] = {0, 0x00, 0x00, 0x55}, th[16] = {0, 0x40, 0x20, 0x15};
+                const uint8x16_t TL = vld1q_u8(tl), TH = vld1q_u8(th);
+                for (; i + 16 <= ib + 1; i += 16) {
+                    const uint8x16_t k = vld1q_u8(kk + i); uint8x16x2_t z; z.val[0] = vqtbl1q_u8(TL, k); z.val[1] = vqtbl1q_u8(TH, k);
+                    vst2q_u8((uint8_t *)(rqp + i), z);
+                }
+            }
+#endif
+            for (; i <= ib; i++) { const int k = kk[i]; rqp[i] = (int16_t)(k == 1 ? 16384 : k == 2 ? 8192 : k == 3 ? 5461 : 0); }
+        }
+        {
+            int j = wa - o; const int je = wb - o;
+#ifdef V3_NEON
+            // (the differences in int16: the reads turned back are within +-8192 (x 8 of an int8 pair), the result wraps as
+            // the C's (int16_t) does)
+            for (; j + 8 <= je; j += 8) {
+                const int16x8_t ra = vld1q_s16(rq + j), rb = vld1q_s16(rq + j + 1);
+                {   const int16x8_t a0 = vld1q_s16(yr + j), dm = vsubq_s16(vld1q_s16(yr + j - 1), a0), dp = vsubq_s16(vld1q_s16(yr + j + 1), a0);
+                    const int32x4_t sl = vmlal_s16(vmull_s16(vget_low_s16(dm), vget_low_s16(ra)), vget_low_s16(dp), vget_low_s16(rb)), sh = vmlal_high_s16(vmull_high_s16(dm, ra), dp, rb);
+                    vst1q_s16(wr + j, vaddq_s16(vmulq_n_s16(a0, 3), vcombine_s16(vshrn_n_s32(sl, 14), vshrn_n_s32(sh, 14)))); }
+                {   const int16x8_t a0 = vld1q_s16(yi + j), dm = vsubq_s16(vld1q_s16(yi + j - 1), a0), dp = vsubq_s16(vld1q_s16(yi + j + 1), a0);
+                    const int32x4_t sl = vmlal_s16(vmull_s16(vget_low_s16(dm), vget_low_s16(ra)), vget_low_s16(dp), vget_low_s16(rb)), sh = vmlal_high_s16(vmull_high_s16(dm, ra), dp, rb);
+                    vst1q_s16(wi + j, vaddq_s16(vmulq_n_s16(a0, 3), vcombine_s16(vshrn_n_s32(sl, 14), vshrn_n_s32(sh, 14)))); }
+            }
+#endif
+            for (; j < je; j++) {
+                const int32_t a0 = yr[j], q0 = yi[j], ra = rq[j], rb = rq[j + 1];
+                wr[j] = (int16_t)(3 * a0 + (((yr[j - 1] - a0) * ra + (yr[j + 1] - a0) * rb) >> 14));
+                wi[j] = (int16_t)(3 * q0 + (((yi[j - 1] - q0) * ra + (yi[j + 1] - q0) * rb) >> 14));
+            }
         }
         const int16_t *restrict wrp = wr - o, *restrict wip = wi - o;
-        for (int i = wa > 1 ? wa : 1; i < wb; i++) {
+        int i = wa > 1 ? wa : 1;
+#ifdef V3_NEON
+        // (sixteen at a time, the steps gcc's own vector loop over the C takes (its scalar tail is the C below, fused
+        // otherwise); the float operations as gcc makes them of the C below with -ffast-math on the A55 (fused:
+        // 16384 - (8192 + t vq) as 8192 - t vq, 16384 + (8192 + t vq) as 24576 + t vq), so the same bits; the angle's sign
+        // by the imaginary part's sign bit before the truncating conversion; an >> 1 / >> 2 / x 10923 >> 16 as one product
+        // by 32768 / 16384 / 10923; the clamp as the saturating narrow)
+        for (; i + 16 <= wb; i += 16) { dmaw_tk_ang8(wrp, wip, kk, c16, stv, f, i); dmaw_tk_ang8(wrp, wip, kk, c16, stv, f, i + 8); }
+#endif
+        for (; i < wb; i++) {
             const int32_t re = (int32_t)wrp[i] * wrp[i - 1] + (int32_t)wip[i] * wip[i - 1], im = (int32_t)wip[i] * wrp[i - 1] - (int32_t)wrp[i] * wip[i - 1];
             const float X = (float)re, Y = (float)im, ax = fabsf(X), ay = fabsf(Y), den = ax + ay < 0.5f ? 0.5f : ax + ay;
             const float vq = (ax - ay) / den, v2 = vq * vq;
             const float ps = 8192.0f + vq * (10381.9652f + v2 * (-3011.1773f + v2 * 827.565931f)), pa = 16384.0f - (re < 0 ? -ps : ps);
-            const int32_t an = (int32_t)(im < 0 ? -pa : pa), k = kk[i];
-            const int32_t fv = c16[i] + (k == 1 ? an >> 1 : k == 2 ? an >> 2 : (an * 10923) >> 16);
+            // (the conversion truncates, so (int)(-pa) = -(int)pa; an >> 1 = (an 32768) >> 16 and an >> 2 = (an 16384) >> 16:
+            // one product, its factor by k)
+            const int32_t a0 = (int32_t)pa, an = im < 0 ? -a0 : a0, k = kk[i], mk = k == 1 ? 32768 : k == 2 ? 16384 : 10923;
+            const int32_t fv = c16[i] + ((an * mk) >> 16);
             const int32_t fc = fv < -32768 ? -32768 : fv > 32767 ? 32767 : fv;
             f[i] = (int16_t)(stv[i] ? fc : f[i]);
         }
@@ -2364,7 +2532,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     // out of int16 (never, in practice) is held at its end.
     {
         const int trk = FS == 22.4f && pl->cr >= 0 && !(pl->lowcn & 2) && dmaw_trk_runs(pl->lowcn);   // (cr -1: the engine's load shedding)
-        if (trk) { dmaw_track(sc, pl, buf, n, FS); __atomic_add_fetch(&dmaw_trk_n, 1, __ATOMIC_RELAXED); }
+        if (trk) { dmaw_track(sc, pl, buf, n, n3, FS); __atomic_add_fetch(&dmaw_trk_n, 1, __ATOMIC_RELAXED); }
         trk_on = trk;
         const int all = !trk && pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         // (at low C/N every step: first, from the values as they came, whether each step with four valid neighbours is
