@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
         off[nf] = o + 16; ln[nf] = l; nf++; o += 16 + l;
     }
     double best = 1e9; aaf_stats_t st; memset(&st, 0, sizeof st); int bad = 0;
+    double lt = 0, lper = 0, hpos = 0, hage = 0; int lfl = 0, lpal = 0, hval = 0, hpal = 0, ltn = 0, hn = 0; float hfl = 0;
     for (int r = 0; r < rep; r++) {
         aaf_t *d = aaf_new(on_field, NULL); aaf_set_prof(d, prof);
         if (getenv("AAF_REF")) aaf_set_ref(d, atoi(getenv("AAF_REF")));
@@ -55,11 +56,12 @@ int main(int argc, char **argv) {
         const double t0 = now();
         for (int i = 0; i < nf; i++) if (aaf_frame(d, buf + off[i], ln[i])) bad++;
         const double t = now() - t0; if (t < best) best = t;
-        aaf_stats(d, &st); aaf_free(d);
+        aaf_stats(d, &st); ltn = aaf_line_timing(d, &lt, &lper, &lfl, &lpal); hn = aaf_hole(d, &hfl, &hval, &hpal, &hpos); hage = (aaf_head(d) - hpos) * 0.06; aaf_free(d);
     }
     printf("aaf: %d frames (%d not taken), %.2f us/frame (best of %d), %.1f x real time (a frame is 271.8 us of signal)\n", nf, bad, best / nf * 1e6, rep, 271.8e-6 * nf / best);
     printf("fields %llu checksum %08x | lines %llu, lock losses %llu, locked %d vlock %d %s line %.4f us\n", (unsigned long long)nfields, csum, (unsigned long long)st.lines, (unsigned long long)st.lock_losses, st.locked, st.vlock, st.pal ? "PAL" : "NTSC", st.line_us);
-    printf("levels: sync %.2f blank %.2f MHz, tip noise %.3f MHz rms, video SNR %.1f dB; colour %d, sc %+.1f Hz, burst gain %.2f noise %.3f\n", st.sync_mhz, st.blank_mhz, st.tip_noise_mhz, st.snr_db, st.colour_locked, st.sc_hz, st.burst_gain, st.burst_noise);
+    printf("line timing: count %d, last line at %.1f cycles of the radio's clock, %.3f cycles a line, field line %d; holes %d (last at field line %.2f, valid %d, %.0f us before the end)\n", ltn, lt, lper, lfl, hn, hfl, hval, hage);
+    printf("levels: sync %.2f blank %.2f MHz, tip noise %.3f MHz rms, video SNR %.1f dB; colour %d, sc %+.1f Hz, burst gain %.2f noise %.3f, cell noise %.2f\n", st.sync_mhz, st.blank_mhz, st.tip_noise_mhz, st.snr_db, st.colour_locked, st.sc_hz, st.burst_gain, st.burst_noise, st.chroma_noise);
     printf("timeline: units %llu, searched %llu, acquired %llu, drift steps %llu, slips %llu, no stamp %llu, seq gaps %llu | amplitude A %.1f B %.1f, units on B %llu\n", (unsigned long long)st.units, (unsigned long long)st.tl_dp, (unsigned long long)st.tl_acq,
            (unsigned long long)st.tl_drift, (unsigned long long)st.tl_slip, (unsigned long long)st.tl_nostamp, (unsigned long long)st.seq_gaps, st.amp_a, st.amp_b, (unsigned long long)st.units_b);
     printf("envelope: C/N A %.1f B %.1f dB (in use %.1f), size A %.1f B %.1f, at a rail %.2f %%; sync edges found %llu of %llu lines, levels ok %d; fields without a picture %llu, restarts %llu\n", st.cn_db_a, st.cn_db_b, st.cn_db, st.env_a, st.env_b, st.clip_pct,

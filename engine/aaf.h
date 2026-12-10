@@ -46,6 +46,20 @@ void aaf_set_half(aaf_t *d, int on);
 // hardly changes, with the fields before. Takes out colour speckle (noise, fine luma detail read as colour).
 void aaf_set_csmooth(aaf_t *d, int on);
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb);
+// For the engine's hold on the radio, as ardsp gives them (ardsp.h: ardsp_line_timing, ardsp_hole); these three may be
+// called from another thread. Line timing: the start of the tracker's last line on the radio's cycle counter (the
+// units' stamps, made 64-bit), cycles a line, the line's number in its field (-1: no vertical lock); returns 0 while
+// the line lock is not steady, else a count that goes up with every new value. Holes: how many receiver-off holes
+// were seen (the radio's measurement step restarting), and for the last one its field line (valid with vertical
+// lock) and its place in slots (16.67 million a second; aaf_head: the place decoded up to).
+int aaf_line_timing(const aaf_t *d, double *t, double *per, int *field_line, int *pal);
+int aaf_hole(const aaf_t *d, float *field_line, int *valid, int *pal, double *pos);
+double aaf_head(const aaf_t *d);
+// For latency records (the decoding thread only). Inside the line callback: the start of the row's line, a line's
+// length and the place decoded up to, in cycles of the radio's clock; returns 0 unknown, 1 a locked line, 2 none.
+// aaf_mc64: a 32-bit stamp near the last unit's, on the same 64-bit count (0: no stamp seen yet).
+int aaf_row_time(const aaf_t *d, double *start, double *per, double *head);
+uint64_t aaf_mc64(const aaf_t *d, uint32_t mc);
 // The reads' I / Q balance, per antenna: 0 off, 1 the built-in numbers, 2 (default) they follow what a clean carrier
 // shows, slowly and near the built-in ones.
 void aaf_set_iqbal(aaf_t *d, int mode);
@@ -60,6 +74,8 @@ typedef struct {
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
     uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
+    uint64_t holes;                                                         // receiver-off holes seen
+    double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B
     double iq_a[2], iq_b[2], iq_ratio[2], iq_corr[2];                       // the I / Q balance in use per antenna (Q' = Q + a Q + b I); measured: power ratio I / Q, correlation

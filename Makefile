@@ -17,9 +17,13 @@ HOSTCC  ?= gcc
 BOARD   ?= ascent_vrx_pro
 VERSION := $(shell cat VERSION)
 CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
-DEFS    := -DAA_VERSION=\"$(VERSION)\"
+DEFS    := -DAA_VERSION=\"$(VERSION)\" -DAA_FAST
 
-ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c engine/aa_fast.c
+# The lean decoder (engine/aaf.c, chosen with AA_DECODER=fast) is built on its own: its reference arithmetic models
+# the CPU's half-precision floats exactly and must not be compiled with -ffast-math.
+AAF_OBJ := build/aaf.o
+AAF_CFLAGS ?= -O3 -mcpu=cortex-a55 -Wall
 ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
 APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
@@ -38,9 +42,13 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
+	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
+
+$(AAF_OBJ): engine/aaf.c engine/aaf.h
+	@mkdir -p build
+	$(CC) $(AAF_CFLAGS) -c -o $@ engine/aaf.c
 
 # the demodulator's source is kept in two files: engine/frame_v3.inc is spliced into engine/ardsp.c
 splice:

@@ -58,6 +58,8 @@
 #define OP 62                           // a slot starts this many bins before its read's place
 #define FS_SLOT (400e6 / 24)
 #define US (FS_SLOT * 1e-6)             // slots a microsecond
+#define LT_OFF 38.0                     // cycles from the tracker's line start to ardsp's (measured: 28 PAL, 48 NTSC; both 16.5 us after the sync edge's middle as fast20/py/edges.py finds it)
+#define FL_OFF 0                        // field lines from this tracker's count to ardsp's
 #define KF (FS_SLOT * 1e-6 / 16384.0)   // MHz per unit of the slot stream (1 turn a slot = 16384)
 #define MHZ(x) ((float)((x) / KF))
 #define FB_N 32768                      // slots kept in time order (the line search wants 20 lines)
@@ -128,6 +130,12 @@ struct aaf {
     int16_t kx[3][8] AL16, kz[3][8] AL16, cmv[8] AL16, smv[8] AL16, uh[8] AL16, vh[8] AL16;
     int16_t bcr[32], bci[32]; int boff; uint32_t f32; double fsc_slot;
     float bl_ph, bl_dph, bl_amp, bl_n2; int bl_on, bl_n, pal_sw;
+    // the radio's clock at a read's place (a unit's stamp); the last line on it (for the radio's line-timed antenna
+    // changes and the host's writes in the blanking); the receiver-off holes (the radio's measurement step restarting)
+    uint64_t anc_mc; int64_t anc_bin; uint32_t anc_m32; int anc_ok;
+    uint32_t pub_seq; double lt_t, lt_per, lt_ls, lt_la; int lt_fl, lt_flr, lt_n, lt_pf;
+    int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
+    float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
@@ -1142,19 +1150,43 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     const float ph0 = (float)(uint32_t)(d->f32 * (uint32_t)n0 + sp) * (1.0f / 4294967296.0f);
     const float ph = atan2f(fi, fr) * (float)(0.5 / M_PI) - ph0, am = sqrtf(fr * fr + fi * fi);
     const int picline = row >= (d->pal ? 8 : 10) && row < (d->pal ? 311 : 261);     // (lines that have a burst)
+    d->sw_par = d->sw_par > 0 ? -1 : 1;                              // (PAL: V turns over line by line)
     if (picline && am > 0.05f * d->g) {
-        if (!d->bl_on) { d->bl_ph = ph; d->bl_dph = 0; d->bl_amp = am; d->bl_on = 1; d->bl_n = 0; }
-        float pred = d->bl_ph + d->bl_dph, e = ph - pred; e -= floorf(e + 0.5f);
-        if (d->pal) { const int sw = e >= 0 ? 1 : -1; e -= 0.125f * (float)sw; d->pal_sw = sw; }
+        if (!d->bl_on) { d->bl_ph = ph; d->bl_dph = 0; d->bl_amp = am; d->bl_on = 1; d->bl_n = 0; d->bz_ok = 0; d->sw_q = 0; d->sw_dis = 0; }
+        float pred = d->bl_ph + d->bl_dph, e = ph - pred, ce; int upd = 1; e -= floorf(e + 0.5f);
+        if (d->pal) {
+            // PAL's burst swings an eighth of a turn to either side of -U, line by line. Two lines' sum has no swing
+            // in it: the loop's error with no decision in it (a decision line by line locks half a turn away just as
+            // well: no colour). The side of this line against the sum: the V switch, kept by a flywheel.
+            const float zr = cosf(e * (float)(2 * M_PI)), zi = sinf(e * (float)(2 * M_PI));
+            const float sr = zr + d->bz_r, si = zi + d->bz_i, nrm = sqrtf(sr * sr + si * si);
+            if (d->bz_ok && nrm > 0.5f) {
+                const float cx = (zr * sr + zi * si) / nrm, sx = (zi * sr - zr * si) / nrm;
+                const int side = sx >= 0 ? 1 : -1, par = -side * d->sw_par;    // (behind the mean: a line with V as sent)
+                d->sw_q += 0.1f * ((float)par - d->sw_q);
+                if ((d->sw_q >= 0) != (par > 0)) { if (++d->sw_dis >= 3) { d->sw_q = 0.3f * (float)par; d->sw_dis = 0; } } else d->sw_dis = 0;
+                e = sr > 0 && fabsf(si) < 0.25f * sr ? si / sr * (float)(0.5 / M_PI) * (1.0f - 0.3333f * (si / sr) * (si / sr)) : atan2f(si, sr) * (float)(0.5 / M_PI);
+                ce = (cx + fabsf(sx)) * 0.70710678f;
+            } else { upd = 0; ce = 1; e = 0; }
+            d->bz_r = zr; d->bz_i = zi; d->bz_ok = 1;
+            d->pal_sw = (d->sw_q >= 0 ? 1 : -1) * d->sw_par;
+        } else ce = cosf(e * (float)(2 * M_PI));
         const float g1 = d->bl_n < 60 ? 0.3f : 0.08f, g2 = d->bl_n < 60 ? 0.03f : 0.003f;
-        if (am > 0.4f * d->bl_amp) { pred += g1 * e; d->bl_dph += g2 * e; if (d->bl_n < 100000) d->bl_n++; }
+        if (upd && am > 0.4f * d->bl_amp) {
+            const float c = g1 * e + g2 * e; pred += g1 * e; d->bl_dph += g2 * e; if (d->bl_n < 100000) d->bl_n++;
+            if (d->pal) {                                             // (the line kept, against the loop as it stands now)
+                const float a = c * (float)(2 * M_PI);
+                if (fabsf(a) < 0.1f) { const float r = d->bz_r + a * d->bz_i, i = d->bz_i - a * d->bz_r; d->bz_r = r; d->bz_i = i; }
+                else { const float ca = cosf(a), sa = sinf(a), r = d->bz_r * ca + d->bz_i * sa, i = d->bz_i * ca - d->bz_r * sa; d->bz_r = r; d->bz_i = i; }
+            }
+        }
         d->bl_ph = pred - floorf(pred);
-        {   // the burst against what the loop expected: its noise (a part of the vector, squared; a statistic)
-            const float ce = cosf(e * (float)(2 * M_PI)), ci = am * ce - d->bl_amp, cq2 = am * am * (1 - ce * ce);
+        if (upd) {   // the burst against what the loop expected: its noise (a part of the vector, squared; a statistic)
+            const float ci = am * ce - d->bl_amp, cq2 = am * am * (1 - ce * ce);
             if (d->bl_n > 20) d->bl_n2 += 0.03f * (0.5f * (ci * ci + cq2) - d->bl_n2); else d->bl_n2 = 0;
             d->bl_amp += 0.06f * ci;
         }
-    } else if (d->bl_on) { const float pred = d->bl_ph + d->bl_dph; d->bl_ph = pred - floorf(pred); if (d->pal) d->pal_sw = -d->pal_sw; }
+    } else if (d->bl_on) { const float pred = d->bl_ph + d->bl_dph; d->bl_ph = pred - floorf(pred); d->bz_ok = 0; if (d->pal) d->pal_sw = (d->sw_q >= 0 ? 1 : -1) * d->sw_par; }
     const int use = d->bl_on && d->bl_n > 20 && d->bl_amp > 0.1f * d->g;
     d->st.colour_locked = use;
     if (!(use && picline)) return;
@@ -1181,6 +1213,12 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
     uint8_t *pc = d->fieldc[row]; const int ou = 128 + (int)lrintf(d->off_u), ov = 128 + (int)lrintf(d->off_v); int i = 0;
     int16_t *su = d->fcs[row >> 1][0], *sv = d->fcs[row >> 1][1]; const int sm = d->csmooth, fresh = !d->fcs_ok[row >> 1] || !sm;
     d->fcs_ok[row >> 1] = 1;
+    // (the cells' change against the fields before is noise only while the picture stands still: with the camera moving
+    // it is several times that, and taken for noise it would hold the old colours and take the new ones for none. The
+    // burst's own noise bounds it: 62 (PAL 76) levels a unit of it on still pictures at the usual saturation, 1.4 times that allowed)
+    const float bn = d->bl_amp > 0 ? sqrtf(d->bl_n2) / d->bl_amp : 0;
+    const int cnzb = 32 + (int)(16.0f * (d->pal ? 106.0f / 62.7f : 87.0f / 58.5f) * fabsf(d->cg_u) * bn);
+    if (d->cnz > cnzb) d->cnz = cnzb;
     const int cnz = d->cnz, th1 = cnz >> 3 > 20 ? cnz >> 3 : 20, th2 = cnz >> 2 > 56 ? cnz >> 2 : 56, cap = (cnz >> 2) + 8, T64 = sm ? (cnz * 21) >> 4 : 0; int32_t nsum = 0;
 #ifdef AAF_NEON
     if (!d->ref && !sm) for (; i + 8 <= NC; i += 8) {          // (the two lines' mean, nothing kept)
@@ -1354,6 +1392,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     if ((d->fields > 0 || d->vlock) && d->field_line >= base + d->toggle) { finish_field(d); d->toggle ^= 1; }
     d->s_lines++; d->st.lines = d->s_lines;
     d->avg_line_us += 0.01 * (d->L / US - d->avg_line_us);
+    // (d->ls: the line's start in time, slots: the slot index and the part of a slot the reads' places have moved by)
+    if (found && d->lt_pf && fabs(d->ls - d->lt_ls - d->L) < 2.0) d->lt_la += (d->lt_la > 0 ? 0.004 : 1.0) * (d->ls - d->lt_ls - d->lt_la); else if (!found && d->miss > 8) d->lt_la = 0;
+    d->lt_pf = found; d->lt_ls = d->ls; d->lt_flr = d->vlock ? d->field_line : -1;
+    if (d->anc_ok && found && !d->fast && d->lt_la > 0) {          // (the line's start on the radio's clock: 24 cycles a slot, 7 bins a cycle)
+        __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
+        d->lt_t = (double)d->anc_mc + (24.0 * d->ls + (double)(OP - d->anc_bin) / 7.0) + LT_OFF; d->lt_per = 24.0 * d->lt_la; d->lt_fl = d->lt_flr < 0 ? -1 : d->lt_flr + FL_OFF; d->lt_n = d->lt_n < 1 << 30 ? d->lt_n + 1 : 1;
+        __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
+    }
     const int row = d->vlock ? d->field_line - d->toggle : -1;
     if (d->vlock) d->field_line++;
     const int emit = row >= 16 && row < AAF_MAX_FIELD_LINES;
@@ -1582,6 +1628,54 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
 }
 // A unit's place in time (the jumps inside it, the next unit's first read), then the unit itself. un / raw: the unit,
 // nx / rawn: the one after.
+// The receiver switched off: stretches of reads with next to no signal. The radio's measurement step, where it
+// restarts, switches the receiver off for about 25 us and 12 us with a few us between (the engine keeps the step
+// from restarting, or parks the restart in the vertical blanking: it has to hear of each). One read in 256 is
+// looked at; around a dark one, every 8th. A dark stretch of 8 us or more counts as a hole unless one began in the
+// 120 us before it (the same hole's second stretch), or it lies in the vertical interval and is under 30 us: with a
+// dark picture the broad pulses sit on the receiver's notch at its LO and read as weak as a hole, 27 us each.
+static void hole_run(aaf_t *d, double start, int len) {
+    d->hl_runs++;
+    const double us = (double)len * (271.8 / 4032.0);
+    if (us < 8.0) return;
+    int valid = 0, vint = 0; float fl = 0;
+    if (d->vlock && d->lt_flr >= 0 && d->L > 100) {
+        const int base = d->pal ? 312 : 262; double p = (double)d->lt_flr + (start - d->lt_ls) / d->L;
+        while (p >= base + 0.5) p -= base + 0.5;
+        while (p < 0) p += base + 0.5;
+        vint = p >= 1.5 && p < 7.5; fl = (float)(p + FL_OFF); valid = 1;
+    }
+    if (start - d->hl_last < 2000.0 && start >= d->hl_last) { d->hl_last = start; return; }
+    if (vint && us < 30.0) return;
+    d->hl_last = start;
+    __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
+    d->hl_n++; d->hl_fl = fl; d->hl_valid = valid; d->hl_pos = start;
+    __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
+    d->st.holes = (uint64_t)d->hl_n;
+}
+static void hole_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
+    const float m = d->envm[ant];
+    if (!(m > 8.0f)) { if (d->hl_open) { hole_run(d, d->hl_start, d->hl_len); d->hl_open = 0; } return; }
+    const int thr = (int)(0.3f * m), zi = d->dcq[ant][0] / 256, zq = d->dcq[ant][1] / 256;
+#define DARK(q_) (abs((int8_t)raw[2 * (q_)] - zi) + abs((int8_t)raw[2 * (q_) + 1] - zq) < thr)
+    int q = 0;
+    if (d->hl_open) {                                            // (a stretch that reached the end of the unit before)
+        while (q < U && DARK(q)) q += 8;
+        d->hl_len += q;
+        if (q < U) { hole_run(d, d->hl_start, d->hl_len); d->hl_open = 0; }
+        else return;
+    }
+    for (q = ((q + 255) & ~255) | 128; q < U; q += 256) {     // (a probe every 17 us: the 25 us stretch cannot fall between two)
+        if (!DARK(q)) continue;
+        int a = q, b = q + 8;
+        while (a >= 8 && a > q - 256 && DARK(a - 8)) a -= 8;
+        while (b < U && DARK(b)) b += 8;
+        if (b >= U) { d->hl_open = 1; d->hl_start = (double)(pos0 + 168 * (int64_t)SLq[a]) / 168.0; d->hl_len = U - a; return; }
+        hole_run(d, (double)(pos0 + 168 * (int64_t)SLq[a]) / 168.0, b - a);
+        q = (((b + 255) & ~255) | 128) - 256;
+    }
+#undef DARK
+}
 HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit *nx, const uint8_t *raw, const uint8_t *rawn) {
     int have_ev = 0;
     const double t0 = d->prof ? now_ns() : 0;
@@ -1636,7 +1730,12 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         pos0n += sh;
     }
     if (d->prof) d->st.ns_tl += now_ns() - t0;
+    if (un->r < U) {                                             // (the stamp: the radio's cycle count at read r)
+        d->anc_mc = d->anc_ok ? d->anc_mc + (uint32_t)(un->mc - d->anc_m32) : (uint64_t)un->mc; d->anc_m32 = un->mc;
+        d->anc_bin = d->pos0 + 168 * (int64_t)SLq[un->r]; d->anc_ok = 1;
+    }
     unit_run(d, raw, rawn, un->ant, nx->ant, d->pos0, pos0n, jmp, nj);
+    hole_scan(d, raw, un->ant, d->pos0);                        // (after it: the reads are in the cache then)
     d->pos0 = pos0n; d->tl_v = (int)(pos0n % 125);
     d->ucount++; d->st.units++;
 #undef EV
@@ -1693,6 +1792,30 @@ void aaf_restart(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
 }
+int aaf_line_timing(const aaf_t *d, double *t, double *per, int *field_line, int *pal) {
+    for (int k = 0; k < 100; k++) {
+        const uint32_t a = __atomic_load_n(&d->pub_seq, __ATOMIC_SEQ_CST);
+        const double t_ = d->lt_t, p_ = d->lt_per; const int f_ = d->lt_fl, n_ = d->lt_n, pl = d->pal, ok = d->locked;
+        if (!(a & 1) && a == __atomic_load_n(&d->pub_seq, __ATOMIC_SEQ_CST)) { *t = t_; *per = p_; *field_line = f_; *pal = pl; return ok ? n_ : 0; }
+    }
+    return 0;
+}
+int aaf_hole(const aaf_t *d, float *field_line, int *valid, int *pal, double *pos) {
+    for (int k = 0; k < 100; k++) {
+        const uint32_t a = __atomic_load_n(&d->pub_seq, __ATOMIC_SEQ_CST);
+        const int n_ = d->hl_n, v_ = d->hl_valid, pl = d->pal; const float f_ = d->hl_fl; const double p_ = d->hl_pos;
+        if (!(a & 1) && a == __atomic_load_n(&d->pub_seq, __ATOMIC_SEQ_CST)) { *field_line = f_; *valid = v_; *pal = pl; *pos = p_; return n_; }
+    }
+    *field_line = 0; *valid = 0; *pal = 0; *pos = 0; return 0;
+}
+double aaf_head(const aaf_t *d) { return (double)(d->fb_n0 + d->fb_n) + d->slip; }
+int aaf_row_time(const aaf_t *d, double *start, double *per, double *head) {
+    if (!d->anc_ok) { *start = *per = *head = 0; return 0; }
+    const double base = (double)d->anc_mc + (double)(OP - d->anc_bin) / 7.0;
+    *start = base + 24.0 * d->lt_ls + LT_OFF; *per = 24.0 * d->L; *head = base + 24.0 * ((double)(d->fb_n0 + d->fb_n) + d->slip);
+    return d->locked ? 1 : 2;
+}
+uint64_t aaf_mc64(const aaf_t *d, uint32_t mc) { return d->anc_ok ? d->anc_mc + (uint64_t)(int64_t)(int32_t)(mc - d->anc_m32) : 0; }
 void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     *st = d->st;
     st->locked = d->locked; st->vlock = d->vlock; st->pal = d->pal; st->line_us = d->L / US;
@@ -1706,5 +1829,5 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
         st->cn_db = a ? st->cn_db_b : st->cn_db_a; st->env_a = d->envm[0]; st->env_b = d->envm[1]; st->clip_pct = 100.0 * d->clipq;
         st->lev_ok = d->locked && d->levq > 0.5f;
     }
-    st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0; st->burst_noise = d->bl_amp > 0 ? sqrt(d->bl_n2) / d->bl_amp : 0;
+    st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0; st->burst_noise = d->bl_amp > 0 ? sqrt(d->bl_n2) / d->bl_amp : 0; st->chroma_noise = d->cnz / 16.0;
 }
