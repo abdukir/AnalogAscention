@@ -8,8 +8,8 @@ what to send.
 
 | Build | Where | Notes |
 |---|---|---|
-| Public pre-releases (0.1.0-beta1 to beta6) | [Releases](https://github.com/abdukir/AnalogAscention/releases), marked *Pre-release* | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
-| The current pre-release, 0.1.0-beta6 | [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta6/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz) on [its release page](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta6) | its session plan: [TESTERS.txt](TESTERS.txt) |
+| Public releases (0.1.0-beta1 to beta7; up to beta6 marked *Pre-release*) | [Releases](https://github.com/abdukir/AnalogAscention/releases) | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
+| The current release, 0.1.0-beta7 | [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta7/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7.img.xz) on [its release page](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta7) | its session plan: [TESTERS.txt](TESTERS.txt) |
 | Test builds between releases (for example 0.1.0-beta4-test1 and -test2, before 0.1.0-beta4) | a private download link from the maintainer | may come with their own session plan |
 
 Install as in [INSTALL.md](INSTALL.md), part A. A spare SD card is best: you can go back to your normal setup by

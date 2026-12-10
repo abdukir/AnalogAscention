@@ -3,7 +3,7 @@ sha256  33b712bcfa24776fe8aa79ed62e0fceb2a9e0387e3cdf0613ecfd18b0f13fc64  analog
 sha256  3a295a1cd0c14167bad760f1279629dd481102812702d8392435ac5548f84e2b  analogascention-dmawide.img
 sha256  62af3c59ca690f50fa6e02c769949a304534c42177a8e2f2571014367c204e73  analogascention-dmadiv.img
 # The release's source tarball (an asset of the release, made by git archive of the tag)
-# The 0.1.0-beta6 tarball's line follows in the commit after the release (docs/RELEASING.md part 3)
+# The 0.1.0-beta7 tarball's line follows in the commit after the release (docs/RELEASING.md part 3)
 # Licence files
 sha256  3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  LICENSE
 sha256  13831d02389d917d22fcfa6c79f98f8acbf61d230add0e73a4d4dc5f3bfb9e56  ui/font/OFL-ChakraPetch.txt

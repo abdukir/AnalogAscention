@@ -12,7 +12,7 @@ body:
     attributes:
       label: AnalogAscention version
       description: SYSTEM > About in the analog menu.
-      placeholder: 0.1.0-beta6
+      placeholder: 0.1.0-beta7
     validations:
       required: true
   - type: dropdown
