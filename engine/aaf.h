@@ -39,13 +39,16 @@ void aaf_set_prof(aaf_t *d, int on);                  // stage timing (clock cal
 void aaf_set_ref(aaf_t *d, int on);                   // 1 = the kernels in plain C (the reference the NEON ones are checked against)
 // development: with colour on (NTSC), every second pixel from the filter and the ones between from those
 void aaf_set_half(aaf_t *d, int on);
+// Colour smoothing (on by default): each cell averaged with its neighbours on the line and, where the colour
+// hardly changes, with the fields before. Takes out colour speckle (noise, fine luma detail read as colour).
+void aaf_set_csmooth(aaf_t *d, int on);
 
 typedef struct {
     int locked, vlock, pal, colour_locked;
     uint64_t frames, units, lines, fields, lock_losses;
     uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
-    double sc_hz, burst_gain;                                               // subcarrier against the receiver's clock; burst / half the sync height
+    double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B
     double ns_ang, ns_tl, ns_dem, ns_trk, ns_luma, ns_chroma;               // with aaf_set_prof: time spent, ns
 } aaf_stats_t;

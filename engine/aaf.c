@@ -87,7 +87,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 
 struct aaf {
     aaf_field_cb cb; void *user;
-    aaf_stats_t st; int prof, ref;
+    aaf_stats_t st; int prof, ref, csmooth, cnz;
     // phase
     // the reads' zero, per antenna (the two receive chains have their own): sums of I and Q over units, x 256 in steps
     // of 1/16 (dcq: what the phases use); the reference's table of each
@@ -124,9 +124,10 @@ struct aaf {
     // colour
     int16_t kx[3][8] AL16, kz[3][8] AL16, cmv[8] AL16, smv[8] AL16, uh[8] AL16, vh[8] AL16;
     int16_t bcr[32], bci[32]; int boff; uint32_t f32; double fsc_slot;
-    float bl_ph, bl_dph, bl_amp; int bl_on, bl_n, pal_sw;
+    float bl_ph, bl_dph, bl_amp, bl_n2; int bl_on, bl_n, pal_sw;
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
+    int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
 };
 
 // development: the CPU's counters per stage (the bench supplies aaf_pmu; -DAAF_PMU)
@@ -1053,6 +1054,11 @@ INL void chroma_group(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], i
 HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     d->ln_cuse = 0; d->ln_cur = (int)(d->s_lines & 1); d->ln_cnext = -1000; d->ln_cok = d->ln_crok = 0;
     if (!d->colour || n0 + d->boff < d->fb_n0) return;
+    if (!(row & 1) && row >= 0 && row < AAF_MAX_FIELD_LINES) {          // (the row's colour of the fields before and its place in the field: wanted at the line's end)
+        const char *q = (const char *)d->fcs[row >> 1], *w = (const char *)d->fieldc[row];
+        if (d->csmooth) for (int i = 0; i < (int)sizeof d->fcs[0]; i += 64) __builtin_prefetch(q + i, 1);
+        for (int i = 0; i < AAF_COLS; i += 64) __builtin_prefetch(w + i, 1);
+    }
     int32_t br, bi; cdot(slot(d, n0 + d->boff), d->bcr, d->bci, 32, &br, &bi);
     const float fr = (float)br * (1.0f / 32768.0f), fi = (float)bi * (1.0f / 32768.0f);
     uint32_t sp; slip_at(d, n0, &sp);
@@ -1066,7 +1072,11 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
         const float g1 = d->bl_n < 60 ? 0.3f : 0.08f, g2 = d->bl_n < 60 ? 0.03f : 0.003f;
         if (am > 0.4f * d->bl_amp) { pred += g1 * e; d->bl_dph += g2 * e; if (d->bl_n < 100000) d->bl_n++; }
         d->bl_ph = pred - floorf(pred);
-        d->bl_amp += 0.06f * (am * cosf(e * (float)(2 * M_PI)) - d->bl_amp);
+        {   // the burst against what the loop expected: its noise (a part of the vector, squared; a statistic)
+            const float ce = cosf(e * (float)(2 * M_PI)), ci = am * ce - d->bl_amp, cq2 = am * am * (1 - ce * ce);
+            if (d->bl_n > 20) d->bl_n2 += 0.03f * (0.5f * (ci * ci + cq2) - d->bl_n2); else d->bl_n2 = 0;
+            d->bl_amp += 0.06f * ci;
+        }
     } else if (d->bl_on) { const float pred = d->bl_ph + d->bl_dph; d->bl_ph = pred - floorf(pred); if (d->pal) d->pal_sw = -d->pal_sw; }
     const int use = d->bl_on && d->bl_n > 20 && d->bl_amp > 0.1f * d->g;
     d->st.colour_locked = use;
@@ -1080,24 +1090,68 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
 }
 // an even row's colour: the mean of this line and the one before (cross-colour cancels, PAL's phase errors too), as
 // (Cb, Cr) pairs, each sample twice
+// A row's colour: the mean of this line and the one before (what is left of the luma in the cells turns over from
+// line to line), then two more averages that a real colour passes and noise and cross-colour do not: with the
+// neighbouring cells on the line ([1 2 1]: the colour band is about 0.5 MHz wide), and with what the fields before
+// showed here: seven parts old to one new where the colour hardly changes, three to one for a moderate change, half
+// and half for a large one (something coloured moved). What counts as hardly and moderate follows the noise the cells
+// show against the fields before (cnz: its usual size, 1/16 levels; 20 and 56 levels on a clean signal), and colour
+// smaller than the noise left after the averages goes out as none (weak signal: the snow stays grey, real colours
+// stay). smooth 0: the two lines' mean only.
 HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
     const int16_t *a = d->cu[d->ln_cur] + CM, *b = d->cu[d->ln_cur ^ 1] + CM, *c = d->cv[d->ln_cur] + CM, *e = d->cv[d->ln_cur ^ 1] + CM;
     if (!have_prev) { b = a; e = c; }
     uint8_t *pc = d->fieldc[row]; const int ou = 128 + (int)lrintf(d->off_u), ov = 128 + (int)lrintf(d->off_v); int i = 0;
+    int16_t *su = d->fcs[row >> 1][0], *sv = d->fcs[row >> 1][1]; const int sm = d->csmooth, fresh = !d->fcs_ok[row >> 1] || !sm;
+    d->fcs_ok[row >> 1] = 1;
+    const int cnz = d->cnz, th1 = cnz >> 3 > 20 ? cnz >> 3 : 20, th2 = cnz >> 2 > 56 ? cnz >> 2 : 56, cap = (cnz >> 2) + 8, T64 = sm ? (cnz * 21) >> 4 : 0; int32_t nsum = 0;
 #ifdef AAF_NEON
-    if (!d->ref) for (; i + 8 <= NC; i += 8) {
+    if (!d->ref && !sm) for (; i + 8 <= NC; i += 8) {          // (the two lines' mean, nothing kept)
         const int16x8_t u = vaddq_s16(vrshrq_n_s16(vhaddq_s16(vld1q_s16(a + i), vld1q_s16(b + i)), 6), vdupq_n_s16((int16_t)ou));
         const int16x8_t v = vaddq_s16(vrshrq_n_s16(vhaddq_s16(vld1q_s16(c + i), vld1q_s16(e + i)), 6), vdupq_n_s16((int16_t)ov));
         const uint8x8_t ub = vqmovun_s16(u), vb = vqmovun_s16(v);
         const uint16x8_t pp = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(ub, vb), vzip2_u8(ub, vb)));
         vst1q_u8(pc + 4 * i, vreinterpretq_u8_u16(vzip1q_u16(pp, pp))); vst1q_u8(pc + 4 * i + 16, vreinterpretq_u8_u16(vzip2q_u16(pp, pp)));
     }
+    else if (!d->ref && !fresh) {
+        const int16x8_t c20 = vdupq_n_s16((int16_t)th1), c56 = vdupq_n_s16((int16_t)th2), m1 = vdupq_n_s16(-1), capv = vdupq_n_s16((int16_t)cap);
+        const int16x8_t tv = vdupq_n_s16((int16_t)T64), ntv = vdupq_n_s16((int16_t)-T64), ouv = vdupq_n_s16((int16_t)ou), ovv = vdupq_n_s16((int16_t)ov);
+        int32x4_t acc = vdupq_n_s32(0);
+        int16x8_t u1 = vhaddq_s16(vld1q_s16(a), vld1q_s16(b)), v1 = vhaddq_s16(vld1q_s16(c), vld1q_s16(e));    // (cells i .. i + 7; the ones before; the ones after)
+        int16x8_t u0 = vdupq_laneq_s16(u1, 0), v0 = vdupq_laneq_s16(v1, 0);
+        for (; i + 8 <= NC; i += 8) {
+            const int16x8_t u2 = vhaddq_s16(vld1q_s16(a + i + 8), vld1q_s16(b + i + 8)), v2 = vhaddq_s16(vld1q_s16(c + i + 8), vld1q_s16(e + i + 8));
+            const int16x8_t hu = vrhaddq_s16(vhaddq_s16(vextq_s16(u0, u1, 7), vextq_s16(u1, u2, 1)), u1), hv = vrhaddq_s16(vhaddq_s16(vextq_s16(v0, v1, 7), vextq_s16(v1, v2, 1)), v1);
+            u0 = u1; u1 = u2; v0 = v1; v1 = v2;
+            int16x8_t s0 = vld1q_s16(su + i), s1 = vld1q_s16(sv + i);
+            const int16x8_t du = vqsubq_s16(hu, s0), dv = vqsubq_s16(hv, s1), ch = vshrq_n_s16(vqaddq_s16(vqabsq_s16(du), vqabsq_s16(dv)), 6);
+            const int16x8_t nsh = vaddq_s16(m1, vaddq_s16(vreinterpretq_s16_u16(vcltq_s16(ch, c56)), vreinterpretq_s16_u16(vcltq_s16(ch, c20))));
+            s0 = vqaddq_s16(s0, vrshlq_s16(du, nsh)); s1 = vqaddq_s16(s1, vrshlq_s16(dv, nsh));
+            vst1q_s16(su + i, s0); vst1q_s16(sv + i, s1);
+            acc = vpadalq_s16(acc, vminq_s16(ch, capv));
+            s0 = vsubq_s16(s0, vmaxq_s16(vminq_s16(s0, tv), ntv)); s1 = vsubq_s16(s1, vmaxq_s16(vminq_s16(s1, tv), ntv));   // (colour below the noise: towards none by T64)
+            const uint8x8_t ub = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s0, 6), ouv)), vb = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s1, 6), ovv));
+            const uint16x8_t pp = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(ub, vb), vzip2_u8(ub, vb)));
+            vst1q_u8(pc + 4 * i, vreinterpretq_u8_u16(vzip1q_u16(pp, pp))); vst1q_u8(pc + 4 * i + 16, vreinterpretq_u8_u16(vzip2q_u16(pp, pp)));
+        }
+        nsum = vaddvq_s32(acc);
+    }
 #endif
     for (; i < NC; i++) {
-        int u = ((((a[i] + b[i]) >> 1) + 32) >> 6) + ou, v = ((((c[i] + e[i]) >> 1) + 32) >> 6) + ov;
+        const int il = i ? i - 1 : 0, ir = i + 1 < NC ? i + 1 : NC - 1;   // (the row's ends: the end cell again)
+        const int ul = (a[il] + b[il]) >> 1, uc = (a[i] + b[i]) >> 1, ur = (a[ir] + b[ir]) >> 1, vl = (c[il] + e[il]) >> 1, vc = (c[i] + e[i]) >> 1, vr = (c[ir] + e[ir]) >> 1;
+        const int hu = sm ? (((ul + ur) >> 1) + uc + 1) >> 1 : uc, hv = sm ? (((vl + vr) >> 1) + vc + 1) >> 1 : vc;
+        const int du = sat16(hu - su[i]), dv = sat16(hv - sv[i]), ch = sat16((du == -32768 ? 32767 : abs(du)) + (dv == -32768 ? 32767 : abs(dv))) >> 6;
+        const int sh = ch < th1 ? 3 : ch < th2 ? 2 : 1;
+        if (fresh) { su[i] = (int16_t)hu; sv[i] = (int16_t)hv; }
+        else { su[i] = sat16(su[i] + ((du + (1 << (sh - 1))) >> sh)); sv[i] = sat16(sv[i] + ((dv + (1 << (sh - 1))) >> sh)); }
+        nsum += ch < cap ? ch : cap;
+        const int cu_ = su[i] - (su[i] > T64 ? T64 : su[i] < -T64 ? -T64 : su[i]), cv_ = sv[i] - (sv[i] > T64 ? T64 : sv[i] < -T64 ? -T64 : sv[i]);
+        int u = ((cu_ + 32) >> 6) + ou, v = ((cv_ + 32) >> 6) + ov;
         u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
     }
+    if (!fresh) d->cnz += (16 * nsum / NC - d->cnz) / 32;       // (the cells' usual change, levels x 16)
 }
 
 // ---------------------------------------------------------------- tracker
@@ -1126,7 +1180,7 @@ HOT static void line_end(aaf_t *d) {
         luma_up(d, hb, d->field[row]);
     } else if (d->ln_col < AAF_COLS) luma_fill(d, d->ln_col, AAF_COLS);
     if (d->lut_on) { uint8_t *p = d->field[row]; for (int x = 0; x < AAF_COLS; x++) p[x] = d->lut[p[x]]; }
-    if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else memset(d->fieldc[row], 128, AAF_COLS); }
+    if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
     PM(8);
 }
 // Finds the lines in the slots from n0 on (20 lines): the stream folded at the line length, the sync its highest part.
@@ -1156,6 +1210,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
     d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
     d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
+    memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
 }
 // A line starts at slot lsi (the slots up to lsi + 136 are there): the sync's edge and the levels, the vertical
@@ -1512,7 +1567,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->colour = 1; d->sharp = 2;
+    d->cb = cb; d->user = user; d->tl_v = -1; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64;
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
@@ -1528,11 +1583,12 @@ void aaf_set_standard(aaf_t *d, int mode) { d->std_mode = mode; }
 void aaf_set_prof(aaf_t *d, int on) { d->prof = on; }
 void aaf_set_ref(aaf_t *d, int on) { d->ref = on; }
 void aaf_set_half(aaf_t *d, int on) { d->half = on != 0; }
+void aaf_set_csmooth(aaf_t *d, int on) { d->csmooth = on != 0; }
 void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     *st = d->st;
     st->locked = d->locked; st->vlock = d->vlock; st->pal = d->pal; st->line_us = d->L / US;
     st->sync_mhz = d->S * KF; st->blank_mhz = d->B * KF; st->tip_noise_mhz = sqrt((double)d->tipn2) * KF;
     st->snr_db = d->tipn2 > 0 && d->g > 0 ? 20 * log10(d->span_g * d->g / sqrt((double)d->tipn2)) : 0;
     st->sc_hz = d->bl_on ? d->bl_dph / (d->L / FS_SLOT) : 0;
-    st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0;
+    st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0; st->burst_noise = d->bl_amp > 0 ? sqrt(d->bl_n2) / d->bl_amp : 0;
 }

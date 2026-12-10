@@ -49,6 +49,7 @@ int main(int argc, char **argv) {
         if (getenv("AAF_COLOUR")) aaf_set_colour(d, atoi(getenv("AAF_COLOUR")));
         if (getenv("AAF_SHARP")) aaf_set_sharpness(d, atoi(getenv("AAF_SHARP")));
         if (getenv("AAF_HALF")) aaf_set_half(d, atoi(getenv("AAF_HALF")));
+        if (getenv("AAF_CSMOOTH")) aaf_set_csmooth(d, atoi(getenv("AAF_CSMOOTH")));
         quiet = r > 0; bad = 0;
         const double t0 = now();
         for (int i = 0; i < nf; i++) if (aaf_frame(d, buf + off[i], ln[i])) bad++;
@@ -57,7 +58,7 @@ int main(int argc, char **argv) {
     }
     printf("aaf: %d frames (%d not taken), %.2f us/frame (best of %d), %.1f x real time (a frame is 271.8 us of signal)\n", nf, bad, best / nf * 1e6, rep, 271.8e-6 * nf / best);
     printf("fields %llu checksum %08x | lines %llu, lock losses %llu, locked %d vlock %d %s line %.4f us\n", (unsigned long long)nfields, csum, (unsigned long long)st.lines, (unsigned long long)st.lock_losses, st.locked, st.vlock, st.pal ? "PAL" : "NTSC", st.line_us);
-    printf("levels: sync %.2f blank %.2f MHz, tip noise %.3f MHz rms, video SNR %.1f dB; colour %d, sc %+.1f Hz, burst gain %.2f\n", st.sync_mhz, st.blank_mhz, st.tip_noise_mhz, st.snr_db, st.colour_locked, st.sc_hz, st.burst_gain);
+    printf("levels: sync %.2f blank %.2f MHz, tip noise %.3f MHz rms, video SNR %.1f dB; colour %d, sc %+.1f Hz, burst gain %.2f noise %.3f\n", st.sync_mhz, st.blank_mhz, st.tip_noise_mhz, st.snr_db, st.colour_locked, st.sc_hz, st.burst_gain, st.burst_noise);
     printf("timeline: units %llu, searched %llu, acquired %llu, drift steps %llu, slips %llu, no stamp %llu, seq gaps %llu | amplitude A %.1f B %.1f, units on B %llu\n", (unsigned long long)st.units, (unsigned long long)st.tl_dp, (unsigned long long)st.tl_acq,
            (unsigned long long)st.tl_drift, (unsigned long long)st.tl_slip, (unsigned long long)st.tl_nostamp, (unsigned long long)st.seq_gaps, st.amp_a, st.amp_b, (unsigned long long)st.units_b);
     if (prof) { const double k = 1e-3 / nf; printf("stages, us/frame: phase %.2f timeline %.2f demod %.2f tracker %.2f (luma %.2f chroma %.2f)\n", st.ns_ang * k, st.ns_tl * k, st.ns_dem * k, st.ns_trk * k, st.ns_luma * k, st.ns_chroma * k); }
