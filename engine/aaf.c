@@ -90,7 +90,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; float levSc, levBc; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
+    aaf_line_cb lcb; float levSc, levBc; int fade, levgood; int64_t fade_end; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
     int rhist[2][64], rtot[2], rip_ok[2];
     float iq[2][2]; int16_t iqq[2][2]; double iq_r[2], iq_x[2]; int iq_mode, iq_n[2];   // I / Q balance per antenna: Q' = Q + a Q + b I (and x 32768); measured power ratio, correlation
     // phase
@@ -1520,7 +1520,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
     d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vprov = 0; d->v_conf = d->v_altn = d->v_offn = 0; d->vsure = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
     d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
-    d->hits = 0; d->levbad = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
+    d->hits = 0; d->levbad = 0; d->levgood = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
     memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
 }
@@ -1554,6 +1554,11 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         d->ns_on = 1; d->ns_t = lsi; d->ns_L = d->L; d->ns_row = d->vlock ? d->field_line - d->toggle : 0; d->ns_tog = d->vlock ? d->toggle : 0;
         if (d->ns_row < 0) d->ns_row = 0;
         d->ns_pal = d->pal; d->ns_lev = d->age > 4000 && d->g > MHZ(0.3); d->ns_lev_end = n0 + (int64_t)(2.0e6 * US);
+        // (a fade, for the receiver's gain control, as ardsp reports one: a lock that held and had its levels is gone;
+        // for 5 s, or until a lock has its levels again, the level read is the receiver's noise and says nothing about
+        // the transmitter. Without it the gain went all the way up in a fade and the carrier came back clipped, 59 - 69 %
+        // of the reads at a rail for about a second: box log 2026-12-10.)
+        if (d->age > 4000 && d->levgood) { d->fade = 1; d->fade_end = n0 + (int64_t)(5.0e6 * US); }
         d->locked = 0; d->vlock = 0; d->vprov = 0; d->st.lock_losses++; d->ln_emit = d->ln_cuse = 0; return;
     }
     if (d->age < 1000000) d->age++;
@@ -1569,7 +1574,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // the windows follow the sync tip: 1.4 MHz above it (in turns of a native sample)
         double wtop = ((double)d->S * KF + 1.4) / 22.4; wtop = wtop < 0.03 ? 0.03 : wtop > 0.2 ? 0.2 : wtop;
         const int T1 = (int)(wtop * 65536.0) & ~3; if (abs(T1 - d->T1w) > 96) d->T1w = T1;      // (in steps: the kernel's tables are made for it)
-        d->levbad = 0;
+        d->levbad = 0; if (d->levq > 0.8f) { d->levgood = 1; if (d->age > 100) d->fade = 0; }
     } else if (found) {
         // The levels after a step. They follow a drift line by line, but a line counts only within 0.3 of the sync's
         // depth of them: when the carrier moves further at once (a transmitter leaving pit mode or changing power:
@@ -2152,7 +2157,7 @@ void aaf_set_nosignal(aaf_t *d, int mode) { d->nosig = mode < 0 || mode > 2 ? 0 
 void aaf_restart(aaf_t *d) {
     d->pu.valid = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
-    d->locked = 0; d->vlock = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
+    d->locked = 0; d->vlock = 0; d->fade = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
 }
 int aaf_line_timing(const aaf_t *d, double *t, double *per, int *field_line, int *pal) {
     for (int k = 0; k < 100; k++) {
@@ -2193,6 +2198,7 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
         for (int i = 0; i < 2; i++) { st->iq_a[i] = d->iq[i][0]; st->iq_b[i] = d->iq[i][1]; st->iq_ratio[i] = d->iq_r[i]; st->iq_corr[i] = d->iq_x[i]; }
         st->cn_db = a ? st->cn_db_b : st->cn_db_a; st->env_a = d->envm[0]; st->env_b = d->envm[1]; st->clip_pct = 100.0 * d->clipq;
         st->lev_ok = d->locked && d->levq > 0.5f;
+        st->fade = d->fade && !st->lev_ok && d->fb_n0 + d->fb_n < d->fade_end;
     }
     st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0; st->burst_noise = d->bl_amp > 0 ? sqrt(d->bl_n2) / d->bl_amp : 0; st->chroma_noise = d->cnz / 16.0;
 }

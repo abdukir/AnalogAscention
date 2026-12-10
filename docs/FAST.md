@@ -175,6 +175,17 @@ gain down to nothing. Now the antenna in use is the one the radio reads now (the
 and the amplitude given is the two antennas' weighted by that share. The decoded picture is the same byte for
 byte (five recordings).
 
+After the change, 24 returns from pit mode with a capture-card frame every second for 9 s (`fast20/sh/dashtime.sh`,
+`live/dt_aa14`): the gain never below 30 (before: 0), 1 of 216 frames with raised speckle (2.16 against 1.4; before
+8 of 90, up to 3.05), none with a wrong picture.
+
+A fade is reported to the gain control as ardsp reports one: a lock that had held for a quarter of a second with
+good levels is gone; for 5 s, or until a lock has its levels again, the gain may rise 6 counts at most (the
+engine's rule, unchanged). Checked offline (`fast20/exp3/fadechk.c`: a clean recording, an empty channel for 0.5 s
+and for 6 s, the clean recording again): the fade is reported 17 ms after the signal ends, for 5 s, and the
+picture is back 0.8 - 1.1 ms after the signal returns. A transmitter in pit mode is not a fade (its sync is still
+found): there the gain goes up as with the classic decoder.
+
 ### Slot boundaries from four reads (2026-12-10)
 
 The phase at a slot boundary was taken on a straight line between the two reads around it. For the colour subcarrier

@@ -77,6 +77,7 @@ typedef struct {
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
     uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double share_b;                                // the share of the units read on antenna B, over the last 7 ms
+    int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
