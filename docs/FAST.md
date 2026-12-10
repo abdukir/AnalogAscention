@@ -127,6 +127,18 @@ Still open here: on a weak signal the fast picture is black and white and more s
 repair, wider luma filter), and the noise-made locks on an empty channel still cost time (live 143 us a frame before
 the early end of such locks; not measured again after it).
 
+### A delay left over at a unit's end lies in the next unit (2026-12-10)
+
+The radio's stamps count the delay steps from one unit's stamped read (a few bursts in: read 16, 24, 32 or 40) to the
+next unit's. What the search did not find inside a unit was put at the unit change. On recording RO1 (one unit in
+five has such a rest) the raw reads show it three bursts into the next unit, right before its stamped read: that
+unit's first three to five bursts were decoded with their reads' places off by the whole delay, a row of black and
+white dots 24 - 40 pixels long. A rest of under a slot (12 steps) is now carried into the next unit, which places it
+at the unit change or before one of its bursts up to the stamped one, wherever its steps' evidence fits best. The
+two such spots looked at in RO1 are clean now. A rest of a slot or more still goes to the unit change (carried the
+same way it made RO1 worse; where those lie is not known yet), and a second kind of damage, several rows of dots
+at one place, is not explained yet.
+
 ### Slot boundaries from four reads (2026-12-10)
 
 The phase at a slot boundary was taken on a straight line between the two reads around it. For the colour subcarrier

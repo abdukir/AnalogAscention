@@ -75,7 +75,7 @@ void aaf_restart(aaf_t *d);
 typedef struct {
     int locked, vlock, pal, colour_locked;
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
-    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
+    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)

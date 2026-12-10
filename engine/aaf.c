@@ -114,7 +114,7 @@ struct aaf {
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
-    int tl_stale;                       // units went by without a line lock: the reads' phase was not followed
+    int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
     int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
     uint64_t last_first2; int vsure, vdbg;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
@@ -649,7 +649,7 @@ static int tl_acquire(const aaf_t *d, int *cmin) {
 }
 // The jumps inside a unit: states s = 0 .. S (stretch so far, never falling), bursts in turn. C: the stretch total by
 // the stamps (-1: unknown); what is left over is the unit change's. Returns the jumps (burst, c) and *rest.
-HOT static int tl_place(const aaf_t *d, int v0, int C, jump_t *jmp, int *rest) {
+HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *jmp, int *rest) {
     const int S = C < 0 ? 8 : C > 8 ? 8 : C;
     int32_t best[9], nb[9]; static uint8_t bp[NBUR][9];
     for (int s = 0; s <= S; s++) best[s] = 1 << 29;
@@ -657,6 +657,7 @@ HOT static int tl_place(const aaf_t *d, int v0, int C, jump_t *jmp, int *rest) {
     bcosts(d, 0, ph, 1, best);
     for (int b = 1; b < NBUR; b++) {
         ph += 12; ph -= 125 & -(ph >= 125);
+        if (b == fb) ph = (ph + 14 * fc) % 125;                  // (a jump known beforehand: not a state's)
         bcosts(d, b, ph, S + 1, cb);
         int32_t m = 1 << 29; int mi = 0;                         // the best of the states below s
         for (int s = 0; s <= S; s++) {
@@ -1996,7 +1997,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     const int gap = !(nx->seq == un->seq + (un->idx ? 1u : 0u) && nx->idx == (un->idx ^ 1));
     int C = gap ? NOSTAMP : stamp_C(un, nx); const int known = C != NOSTAMP;
     if (known) { C += d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } } else d->st.tl_nostamp++;
-    if (live && known && C == 0 && (d->ucount % CHECK) == CHECK - 1) {
+    if (live && known && C == 0 && !d->tl_carry && (d->ucount % CHECK) == CHECK - 1) {
         // the phase against its neighbours (a slow drift of the two clocks) and against a jump missed or made up
         static const int cand[9] = {0, -1, 1, -2, 2, -14, 14, -28, 28};
         EV(); int bc = 0, bi = 0, c0 = 0, dv = 0;
@@ -2013,17 +2014,48 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0);
         }
     }
+    // The stamps count the stretch from one unit's stamped read (r, a few bursts in) to the next unit's. What the
+    // search does not find in this unit lies after its last burst: at the unit change, or in the next unit's
+    // bursts before its stamped read - there, right before that read, in every case looked at (2026-12-10, recording
+    // RO1: until then it was all put at the unit change, and the next unit's first three to five bursts came out with
+    // their reads' places off by the whole stretch: a row of black and white dots 24 - 40 pixels long, in one unit in
+    // five of that recording). So it is carried over, and the unit it lies in says where: the place among its bursts
+    // up to the stamped one, or the unit change, that its steps' evidence fits best.
+    int fjb = -1, fjc = 0;
+    if (d->tl_carry > 0) {
+        const int c = d->tl_carry, hb = un->r < U ? un->r / 8 : 0; int at = 0;
+        if (live && hb >= 1 && hb < NBUR - 2) {
+            EV();
+            int32_t c0[40], c1[40]; const int n = hb + 2 > 40 ? 40 : hb + 2; int ph = d->tl_v;
+            for (int b = 0; b < n; b++) { bcosts(d, b, ph, 1, &c0[b]); bcosts(d, b, (ph + 14 * c) % 125, 1, &c1[b]); ph += 12; ph -= 125 & -(ph >= 125); }
+            int64_t cur = 0, best; for (int b = 0; b < n; b++) cur += c1[b];
+            best = cur; at = 0;                                  // (at: the first burst after the jump; 0: the unit change)
+            for (int b = 1; b <= hb && b < n; b++) { cur += c0[b - 1] - c1[b - 1]; if (cur <= best) { best = cur; at = b; } }
+        }
+        if (at) { fjb = at; fjc = c; d->st.tl_head++; }
+        else { d->pos0 += 14 * (int64_t)c; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, 14.0 * c / 168.0); }
+        d->tl_carry = 0;
+    }
     jump_t jmp[16]; int nj = 0, rest = 0, sumc = 0;
     if (!live) rest = known ? C : 0;
     else if (!known || C > 0) {
-        EV(); nj = tl_place(d, d->tl_v, known ? C : -1, jmp, &rest); d->st.tl_dp++;
+        EV(); nj = tl_place(d, d->tl_v, known ? C : -1, fjb, fjc, jmp, &rest); d->st.tl_dp++;
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) { fprintf(stderr, "tl C %d nj %d rest %d :", C, nj, rest); for (int i = 0; i < nj; i++) fprintf(stderr, " %d/%d", jmp[i].b, jmp[i].c); fprintf(stderr, "\n"); }
 #endif
     }
+    if (fjb > 0) {                                               // (the known jump among the found ones, in burst order)
+        int i = 0; while (i < nj && jmp[i].b < fjb) i++;
+        if (i < nj && jmp[i].b == fjb) jmp[i].c += fjc;
+        else { for (int k = nj; k > i; k--) jmp[k] = jmp[k - 1]; jmp[i].b = fjb; jmp[i].c = fjc; nj++; }
+    }
     for (int i = 0; i < nj; i++) sumc += jmp[i].c;
-    // the next unit's first read
-    int64_t pos0n = d->pos0 + 168 * (int64_t)2270 + 14 * (int64_t)(sumc + rest);
+    // the next unit's first read (what is left over goes with it, see above. A whole slot and more, 12 steps, stays at
+    // the unit change: carried the same way, RO1 came out with more disturbed pixels, 5600 a field against 5347; where
+    // those stretches lie is not known yet)
+    const int carry = known && !gap && rest > 0 && rest < 12 ? rest : 0;
+    d->tl_carry = carry;
+    int64_t pos0n = d->pos0 + 168 * (int64_t)2270 + 14 * (int64_t)(sumc + rest - carry);
     if (!known) {
         if (gap) {
             d->st.seq_gaps++;
