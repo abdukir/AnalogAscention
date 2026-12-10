@@ -113,7 +113,10 @@ struct aaf {
     // tracker (levels as frequencies: foff - slot value)
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
+    int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
+    int tl_stale;                       // units went by without a line lock: the reads' phase was not followed
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
+    uint64_t last_first2; int vsure, vdbg;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
     // the line being drawn
     int ln_on, ln_emit, ln_row, ln_col, ln_cuse, ln_cur, ln_cnext, ln_hr; uint64_t ln_sl; double ln_ta;
     uint8_t hb[AAF_COLS / 2 + 96];      // the line's even pixels (colour on: the odd ones are made from them)
@@ -783,7 +786,11 @@ static void pic_apply(aaf_t *d) {
     if (wk < 255.0) {
         // 1 - exp(-u) on 0 .. um as u - s1 max(u - a, 0) - s2 max(u - b, 0): the corners and heights with the least error
         enum { NU = 48 };
+        // (kept per setting: the search takes 1.6 ms on the A55, and the curve is set again whenever the standard changes -
+        // without a signal, at every false line lock)
+        static struct { int ok; double ba, bb, bmb, bmc; } fit[3];
         const double R = 255.0 - wk, um = (383.0 - wk) / R; double h[NU], best = 1e9, ba = 0.3, bb = 1.5, bmb = 0.4, bmc = 0.05;
+        if (fit[hl].ok == 2) { ba = fit[hl].ba; bb = fit[hl].bb; bmb = fit[hl].bmb; bmc = fit[hl].bmc; } else {
         for (int i = 0; i < NU; i++) h[i] = 1.0 - exp(-um * (i + 0.5) / NU);
         for (double a = 0.05; a < 0.65; a += 0.05) for (double b = a + 0.4; b < um - 0.25; b += 0.1)
             for (double gb = -0.04; gb < 0.045; gb += 0.01) for (double ge_ = -0.03; ge_ < 0.005; ge_ += 0.01) {
@@ -792,6 +799,8 @@ static void pic_apply(aaf_t *d) {
                 for (int i = 0; i < NU; i++) { const double u = um * (i + 0.5) / NU, gv = u < a ? u : u < b ? a + mb * (u - a) : hb + mc * (u - b), er = fabs(gv - h[i]); if (er > mx) mx = er; }
                 if (mx < best) { best = mx; ba = a; bb = b; bmb = mb; bmc = mc; }
             }
+        if (__sync_bool_compare_and_swap(&fit[hl].ok, 0, 1)) { fit[hl].ba = ba; fit[hl].bb = bb; fit[hl].bmb = bmb; fit[hl].bmc = bmc; __sync_synchronize(); fit[hl].ok = 2; }
+        }
         w1 = wk + ba * R; w2 = wk + bb * R; s1 = 1.0 - bmb; s2 = bmb - bmc;
     }
     const double q1 = 32.0 * (cv * w1 + bv) + 16.0, q2 = 32.0 * (cv * w2 + bv) + 16.0;
@@ -1330,30 +1339,81 @@ HOT static void line_end(aaf_t *d) {
 }
 // Finds the lines in the slots from n0 on (20 lines): the stream folded at the line length, the sync its highest part.
 static int trk_acquire(aaf_t *d, int64_t n0) {
-    enum { BW = 70, NL = 20 };
-    static float fold[1100]; static int cnt[1100];
-    double bestq = 0; int bestpal = 0, bestpos = 0; float bS = 0, bB = 0;
+    enum { BW = 70, NL = 20, CH = 1024 };
+    // (As a box per place with a division for its line and bin, which cost 55 cycles a place on the A55 - without a
+    // signal the search runs all the time and took 300 us a frame, more than there is. The same sums in the same
+    // order: the running box in pieces of CH places that stay in the first cache, each folded into both standards'
+    // lines, whose places are consecutive bins.)
+    static float fold[2][1100]; static int cnt[2][1100], cnt_ok[2]; static int32_t sb[CH + 8];   // (cnt: how many places fall in a bin, the same every time)
+    struct { int on, nb, n, line, i0, i1, b1; double L; } F[2];
+    double bestq = 0; int bestpal = 0, bestpos = 0, nmax = 0; float bS = 0, bB = 0;
+    const int16_t *p = slot(d, n0);
     for (int pal = 0; pal < 2; pal++) {
-        if ((d->std_mode == 1 && pal) || (d->std_mode == 2 && !pal)) continue;
-        const double L = (pal ? 64.0 : 63.5555556) * US; const int nb = (int)L, n = (int)(NL * L);
-        memset(fold, 0, sizeof fold); memset(cnt, 0, sizeof cnt);
-        const int16_t *p = slot(d, n0); int32_t s = 0;
-        for (int i = 0; i < BW; i++) s += p[i];
-        for (int i = 0; i < n; i++) {
-            const int line = (int)(i / L); int bin = (int)(i - line * L); if (bin >= nb) bin = nb - 1;
-            fold[bin] += (float)s; cnt[bin]++; s += p[i + BW] - p[i];
+        F[pal].on = !((d->std_mode == 1 && pal) || (d->std_mode == 2 && !pal));
+        if (!F[pal].on) continue;
+        F[pal].L = (pal ? 64.0 : 63.5555556) * US; F[pal].nb = (int)F[pal].L; F[pal].n = (int)(NL * F[pal].L); F[pal].line = -1; F[pal].i0 = F[pal].i1 = 0; F[pal].b1 = 0;
+        memset(fold[pal], 0, sizeof fold[pal]);
+        if (F[pal].n > nmax) nmax = F[pal].n;
+        if (!cnt_ok[pal]) {
+            memset(cnt[pal], 0, sizeof cnt[pal]);
+            for (int i = 0; i < F[pal].n; i++) { const int line = (int)(i / F[pal].L); int bin = (int)(i - line * F[pal].L); if (bin >= F[pal].nb) bin = F[pal].nb - 1; cnt[pal][bin]++; }
+            cnt_ok[pal] = 1;
         }
-        double mean = 0; int mx = 0;
-        for (int i = 0; i < nb; i++) { fold[i] = d->foff - fold[i] / ((float)(cnt[i] ? cnt[i] : 1) * BW); mean += fold[i]; if (fold[i] > fold[mx]) mx = i; }
+    }
+    int32_t s = 0;
+    for (int i = 0; i < BW; i++) s += p[i];
+    for (int c0 = 0; c0 < nmax; c0 += CH) {
+        const int c1 = c0 + CH < nmax ? c0 + CH : nmax;
+        for (int i = c0; i < c1; i++) { sb[i - c0] = s; s += p[i + BW] - p[i]; }
+        for (int pal = 0; pal < 2; pal++) {
+            if (!F[pal].on) continue;
+            const double L = F[pal].L; const int nb = F[pal].nb, n = F[pal].n, end = c1 < n ? c1 : n; int pos = c0;
+            float *const fl = fold[pal];
+            while (pos < end) {
+                if (pos == F[pal].i1) {                             // a line's first place
+                    const int line = ++F[pal].line, i0 = pos; int i1 = (int)((line + 1) * L);   // the first place of the line after: where (int)(i / L) steps
+                    while ((int)(i1 / L) <= line) i1++;
+                    while (i1 > i0 + 1 && (int)((i1 - 1) / L) > line) i1--;
+                    if (i1 > n) i1 = n;
+                    F[pal].i0 = i0; F[pal].i1 = i1;
+                    // (apart: where the division rounded up to the line, its bin is 0 and so is the next place's)
+                    int b = (int)(i0 - line * L); if (b >= nb) b = nb - 1;
+                    fl[b] += (float)sb[pos - c0];
+                    F[pal].b1 = (int)((i0 + 1) - line * L); pos++;
+                    continue;
+                }
+                const int e = F[pal].i1 < end ? F[pal].i1 : end, bb = F[pal].b1 + (pos - (F[pal].i0 + 1)); int m = e - pos, mt = 0;
+                if (bb + m > nb) { mt = bb + m - nb; if (mt > m) mt = m; m -= mt; }   // (past the last bin: into the last one)
+                float *restrict fo = fl + bb; const int32_t *restrict sv = sb + (pos - c0);
+                int k = 0;
+#ifdef AAF_NEON
+                if (!d->ref) for (; k + 4 <= m; k += 4) vst1q_f32(fo + k, vaddq_f32(vld1q_f32(fo + k), vcvtq_f32_s32(vld1q_s32(sv + k))));
+#endif
+                for (; k < m; k++) fo[k] += (float)sv[k];
+                for (k = m; k < m + mt; k++) fl[nb - 1] += (float)sv[k];
+                pos = e;
+            }
+        }
+    }
+    for (int pal = 0; pal < 2; pal++) {
+        if (!F[pal].on) continue;
+        const int nb = F[pal].nb; float *const fl = fold[pal]; const int *const ct = cnt[pal];
+        double mean = 0; int mx = 0, i = 0;
+#ifdef AAF_NEON
+        if (!d->ref) for (const float32x4_t fo4 = vdupq_n_f32(d->foff), bw4 = vdupq_n_f32((float)BW); i + 4 <= nb; i += 4)
+            vst1q_f32(fl + i, vsubq_f32(fo4, vdivq_f32(vld1q_f32(fl + i), vmulq_f32(vcvtq_f32_s32(vmaxq_s32(vld1q_s32(ct + i), vdupq_n_s32(1))), bw4))));
+#endif
+        for (; i < nb; i++) fl[i] = d->foff - fl[i] / ((float)(ct[i] ? ct[i] : 1) * BW);
+        for (i = 0; i < nb; i++) { mean += fl[i]; if (fl[i] > fl[mx]) mx = i; }
         mean /= nb;
-        const double q = fold[mx] - mean;
-        if (q > bestq) { bestq = q; bestpal = pal; bestpos = mx; bS = fold[mx]; bB = fold[(mx + 80) % nb]; }
+        const double q = fl[mx] - mean;
+        if (q > bestq) { bestq = q; bestpal = pal; bestpos = mx; bS = fl[mx]; bB = fl[(mx + 80) % nb]; }
     }
     if (bestq * KF < 0.8 || (bS - bB) * KF < 0.8) return 0;
     d->pal = bestpal; d->Lnom = (bestpal ? 64.0 : 63.5555556) * US; d->L = d->Lnom;
     d->S = bS; d->B = d->Bv = bB; d->g = bS - bB;
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
-    d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
+    d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vsure = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
     d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
     memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
@@ -1407,14 +1467,23 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     }
     const int base = d->pal ? 312 : 262;
     if (midp && d->mp_quiet >= 100 && d->mp_prevclear && !d->fast) {              // the line before was a field's first
-        const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first); d->last_first = d->s_lines - 1;
-        const int good = gap == base || gap == base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
-        if (d->field_line != 1 || (good && d->toggle != want)) {
+        // (As ardsp's vertical anchor: noise makes such pulses anywhere. A reading is trusted when it comes a field
+        // after the last one and exactly a frame after the one before that; the first trusted one that agrees makes
+        // the lock sure, and from then on only trusted readings count. As before, two disagreeing ones in a row
+        // move the field line, any one in the first four fields. A camera whose fields are all the same length
+        // never gives a trusted reading: for it nothing changes.)
+        const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first), gap2 = (int64_t)(d->s_lines - 1 - d->last_first2);
+        d->last_first2 = d->last_first; d->last_first = d->s_lines - 1;
+        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
+        const int differs = d->field_line != 1 || (good && d->toggle != want);
+        if (d->vdbg) fprintf(stderr, "vfirst line %llu: gap %lld gap2 %lld trusted %d | field line %d toggle %d want %d, lock %d sure %d mis %d\n", (unsigned long long)d->s_lines, (long long)gap, (long long)gap2, trusted, d->field_line, d->toggle, want, d->vlock, d->vsure, d->mp_mis);
+        if (d->vsure && !trusted) ;                             // (a sure lock: a stray pulse is nothing)
+        else if (differs) {
             if (!d->vlock || d->fields < 4 || ++d->mp_mis >= 2) {
                 if (d->field_line > 201) { d->field_line--; finish_field(d); }
-                d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1;
+                d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; if (trusted) d->vsure = 1;
             }
-        } else { d->mp_mis = 0; d->vlock = 1; }
+        } else { d->mp_mis = 0; d->vlock = 1; if (trusted) d->vsure = 1; }
     }
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
     d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found;
@@ -1471,7 +1540,15 @@ HOT static void trk_run(aaf_t *d) {
         if (!d->locked) {
             const int need = (int)(20 * 64.0 * US) + 200;
             if (d->fb_n - 16 < need) return;
-            if (!trk_acquire(d, have - need)) { d->fb_n0 += d->fb_n - 64; memmove(d->fb, d->fb + d->fb_n - 64, 64 * sizeof(int16_t)); d->fb_n = 64; return; }
+            // (Nothing found eight times in a row, 10 ms: no signal. From then on every fourth stretch of 20 lines is
+            // searched - a search is 260 us of the A55 for 1.28 ms of signal, and a signal that comes is found at
+            // most 3.8 ms later than it could be.)
+            const int look = d->acq_fail < 8 || (d->acq_skip++ & 3) == 3;
+            if (!look || !trk_acquire(d, have - need)) {
+                if (look && d->acq_fail < 1000) d->acq_fail++;
+                d->fb_n0 += d->fb_n - 64; memmove(d->fb, d->fb + d->fb_n - 64, 64 * sizeof(int16_t)); d->fb_n = 64; return;
+            }
+            d->acq_fail = 0; d->acq_skip = 0;
             continue;
         }
         const double lsi = d->ls - slip_at(d, (int64_t)(d->ls - d->slip), NULL);
@@ -1711,14 +1788,23 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     PM(2);
     // (the steps' evidence, where a unit needs it: from all its phases, in read order)
 #define EV() do { if (!have_ev) { if (!d->ph_done) { phases_unit(d, raw, d->PBf, 0, NGRP, un->ant); d->ph_done = 1; } pb_an(d, d->PBf); tl_evidence(d); have_ev = 1; } } while (0)
+    // Without a line lock nothing is drawn: the steps are counted, not placed, and the reads' phase is not followed
+    // (the searches for them cost as much as the decoding, and on noise they find nothing). The phase is taken afresh
+    // in the first unit with a lock.
+    const int live = d->locked;
     if (d->tl_v < 0) {                                           // (a stream's first unit)
         EV(); d->tl_v = tl_acquire(d, NULL); d->st.tl_acq++;
         d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125;
+    } else if (live && d->tl_stale) {
+        EV(); const int v = tl_acquire(d, NULL); d->st.tl_acq++;
+        int sh = (v - d->tl_v + 125) % 125; if (sh > 62) sh -= 125;
+        if (sh) { d->pos0 += sh; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, sh / 168.0); }
     }
+    d->tl_stale = !live;
     const int gap = !(nx->seq == un->seq + (un->idx ? 1u : 0u) && nx->idx == (un->idx ^ 1));
     int C = gap ? NOSTAMP : stamp_C(un, nx); const int known = C != NOSTAMP;
     if (known) { C += d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } } else d->st.tl_nostamp++;
-    if (known && C == 0 && (d->ucount % CHECK) == CHECK - 1) {
+    if (live && known && C == 0 && (d->ucount % CHECK) == CHECK - 1) {
         // the phase against its neighbours (a slow drift of the two clocks) and against a jump missed or made up
         static const int cand[9] = {0, -1, 1, -2, 2, -14, 14, -28, 28};
         EV(); int bc = 0, bi = 0, c0 = 0, dv = 0;
@@ -1736,7 +1822,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         }
     }
     jump_t jmp[16]; int nj = 0, rest = 0, sumc = 0;
-    if (!known || C > 0) {
+    if (!live) rest = known ? C : 0;
+    else if (!known || C > 0) {
         EV(); nj = tl_place(d, d->tl_v, known ? C : -1, jmp, &rest); d->st.tl_dp++;
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) { fprintf(stderr, "tl C %d nj %d rest %d :", C, nj, rest); for (int i = 0; i < nj; i++) fprintf(stderr, " %d/%d", jmp[i].b, jmp[i].c); fprintf(stderr, "\n"); }
@@ -1752,11 +1839,13 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             if (un->r < U && nx->r < U && du < 4000) pos0n = d->pos0 + 7 * (int64_t)(uint32_t)(nx->mc - un->mc) - 168 * (int64_t)(SLq[nx->r] - SLq[un->r]);
             else pos0n = d->pos0 + 168 * (int64_t)2270 * (du ? du : 1);
         }
-        // its phase from its own signal, the place moved by less than a native sample
-        phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
-        const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
-        int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
-        pos0n += sh;
+        if (live) {
+            // its phase from its own signal, the place moved by less than a native sample
+            phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
+            const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
+            int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
+            pos0n += sh;
+        }
     }
     if (d->prof) d->st.ns_tl += now_ns() - t0;
     if (un->r < U) {                                             // (the stamp: the radio's cycle count at read r)
@@ -1794,7 +1883,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;

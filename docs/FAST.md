@@ -78,10 +78,34 @@ radio's clock (within 0.1 us of the classic's on the same recordings) and the re
 measurement step (48 found where the classic finds 46, 45 where it finds 46, 0 where it finds 0). Live, the engine
 stopped the holes within 2 s and they stayed away.
 
+### Without a signal
+
+Measured on 2026-12-10 after the owner saw the menu freeze when changing to an empty channel. Without a line lock
+the decoder searched every 20 lines for sync pulses, with a division for every place, and searched for the reads'
+jumps in noise. On the box that came to more time than a frame lasts, so the reader thread fell behind, the radio
+dropped half the reads and the key thread on the same core stalled for up to a second at a time.
+
+| Without a signal, on the box | before | now |
+|---|---|---|
+| Decoder bench, recording of an empty channel (2000 frames) | 450 .. 494 us a frame | 90 .. 101 |
+| Live, VTX moved off the channel: decoder | 470 .. 571 us a frame | 76 .. 124 |
+| Live: reads kept | 7.96 of 16.67 MS/s | all (8.32 MS/s picture rate, lost count unchanged) |
+| Live: key thread stalls logged | 43 in 190 s | 0 |
+| Live: whole receiver | not measured | 53.2 % of 400 %, reader thread 44.6 % |
+
+(Bench figures taken while the receiver was running on the same box, one run each.) What changed: the search folds
+the same sums in the same order without the divisions (every bin proved equal, x86 and box); after eight searches
+without a find only every fourth stretch is searched, so a signal that appears is found at most 3.8 ms later than
+it could be; the jump and phase searches stop while there is no line lock and the phase is taken afresh in the
+first unit with one; the highlight curve's fit is kept instead of being redone at every false lock. With a signal
+the fields differ from the build before in at most a few bytes after a lock (0 .. 46 of 450 000 in two live
+recordings), and the NTSC recording's checksum is unchanged.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, both builds.
-- 61 recordings of the stream: all lock, 0 lock losses; holes reported only in the two that have them.
+- 61 recordings of the stream: all lock, 0 lock losses; holes reported only in the two that have them. The
+  recording of an empty channel does not lock.
 - `make apptest`, the tests unchanged: 0 failed.
 
 ## Not done
