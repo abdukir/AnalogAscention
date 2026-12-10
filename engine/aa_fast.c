@@ -310,7 +310,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     aaf_stats_t a; aaf_stats(fd, &a);
     const double sb = a.share_b < 0 ? 0 : a.share_b > 1 ? 1 : a.share_b;       // (the antennas as the radio reads them now, not since the start: aaf_stats)
     st->samples = a.units * 1134; st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
-    st->hlost = a.lock_losses; st->locked = a.locked && a.vlock; st->pal = a.pal; st->last_field_lines = a.pal ? 312 : 262; st->lev_ok = a.lev_ok;
+    st->hlost = a.lock_losses; st->locked = a.locked && a.vlock; st->pal = a.pal; st->last_field_lines = a.pal ? 312 : 262; st->lev_ok = a.lev_ok; st->weak_active = a.weak_stage > 0;
     st->solid = st->locked && a.lev_ok; st->line_us = a.line_us; st->sync_mhz = a.sync_mhz; st->gap_mhz = a.sync_mhz - a.blank_mhz;
     st->wrap_mhz = 11.2; st->burst_mhz = a.burst_gain * 0.5 * (a.sync_mhz - a.blank_mhz); st->cn_db = a.cn_db;
     st->amp = (1.0 - sb) * a.env_a + sb * a.env_b; st->fade = a.fade; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
@@ -333,6 +333,6 @@ void aa_fast_info(aa_fast_info_t *i) {
     i->frames = n_frames; i->dropped = n_dropped; i->restarts = a.restarts; i->cpu_us = cpu_us; i->lat_us = lat_us; i->lat_max_us = lat_max; lat_max = 0;
     i->prof[0] = pv_frame; i->prof[1] = pv_adapt; i->prof[2] = pv_line; i->prof[3] = pv_field;
     i->queued = (int)(__atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
-    i->holes = a.holes; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b;
+    i->holes = a.holes; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
     for (int k = 0; k < 2; k++) { i->iq_a[k] = a.iq_a[k]; i->iq_b[k] = a.iq_b[k]; }
 }

@@ -20,7 +20,7 @@ typedef struct {
     double lat_us, lat_max_us;                        // read() returned -> frame decoded: running mean, largest since the last call
     int queued;                                       // frames waiting now
     double prof[4];                                   // AA_FAST_PROF=1, us a frame: the whole decode call; of it the 720-column rows, the application's row call, its field call
-    double video_snr_db, burst_noise, cn_a, cn_b, iq_a[2], iq_b[2];
+    double video_snr_db, burst_noise, cn_a, cn_b, iq_a[2], iq_b[2], sc_hz; int colour, weak_stage;
 } aa_fast_info_t;
 #ifdef AA_FAST
 // Start the decoding thread (core, real-time priority as the engine's own pin / priority calls take them). 0 = running.

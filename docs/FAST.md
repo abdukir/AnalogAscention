@@ -72,6 +72,10 @@ out; transfer and computing time are not in it), offline on two recordings, `fas
 146 - 417 us (1st percentile - maximum), the same to the microsecond for the commits a721eff, 85a9df4 and this
 one: the changes of 2026-12-10 do not hold a row back.
 
+Measured again on 2026-12-11 after the weak-signal work, the two decoders in turn, twice each, 25 s each on the
+live strong signal (sh/lat2.sh, out/lat_v32_*): fast 6.30 and 6.32 ms median (p99 7.07 and 7.21), classic 9.33 and
+10.08 ms (p99 9.57 and 10.38).
+
 ## The same picture?
 
 Checked on the HDMI capture card, same scene, one decoder after the other: the colours agree, no torn rows.
@@ -196,11 +200,59 @@ synthetic carrier: PAL aliases -14.4 -> -28.5 dB, NTSC -15.6 -> -44.4 dB. On rec
 0.033, cell noise 10.2 -> 5.7; the luma peaks at 2.60 and 2.95 MHz in a coloured area fall (3.88 -> 3.36, 3.35 ->
 2.04 rms units) but the luma above 1.5 MHz is still about twice the classic's. Cost on the box: +7.8 us a frame.
 
+## Weak signals (2026-12-10 / 11)
+
+Asked by the owner after a pit-mode test: "sometimes when the signal is low it locks to a weird mid frame", and the
+weak picture was harsh black-and-white noise under a NO SIGNAL panel where the classic decoder kept a picture.
+What was wrong, and what the decoder does now (all of it acts only below about 11 dB of true C/N; recordings of a
+strong signal decode bit for bit as before, see Checks):
+
+| What | Before | Now |
+|---|---|---|
+| A line's sync on a weak signal | plain means; one FM click in the window and the pulse is not found | the same, then once more with every slot held to the sync's range |
+| Field start | one 16-slot pulse in the middle of a line, none in the 100 lines before: at 2 dB noise makes such pulses every few lines; the picture stood split in the middle for 28 fields of 32 | the broad pulses: 2.5 lines at sync level (2 000 slots), read every field at 2 dB |
+| Dots | every click a black or white dot | median of 5 along the row (stage 1); below about 7 dB also the median with the two rows above and (1 2 1)/4 (stage 2). Only rows already there: no row waits |
+| Brightness | scaled by the sync depth as read, which shrinks under the FM threshold (0.94 MHz for 1.85): the picture came out white | the depth this channel had while it was strong |
+| A lock made on noise | lasted: after 4000 lines only 200 lines in a row without a pulse end it | ends when nothing bears it out: no field start in six fields and a pulse on fewer than 55 lines in 100 |
+| The demodulator's window | followed any lock's sync tip - a noise lock took it 2 MHz away and the picture was never found again | only a lock that is surely a picture's moves it |
+| Colour after a weak spell | the subcarrier loop's rate walked off in the noise (5.4 kHz) and the colour stayed away | the rate is held within 2 kHz, the loop stays quick while there is no colour |
+| NO SIGNAL panel | shown over any weak picture | not shown while field starts are being read (an empty channel has none) |
+| AFC | - | does not act on a weak lock's levels (they are 1 - 2 MHz off the carrier's) |
+
+`AAF_WEAK=0` switches the row filter off, `2` / `3` force stage 1 / 2.
+
+White noise added to a recording of a still scene (rec/nz, py/addnoise.py), the picture's correlation with the
+clean decode (py/wkscore.py; 1 = the same picture):
+
+| C/N | classic, offline tool | fast before | fast now |
+|---|---|---|---|
+| 12 dB | 0.81 | 0.92 | 0.92 |
+| 10 dB | 0.79 | 0.87 | 0.91 |
+| 8 dB | 0.77 | 0.77 | 0.85 |
+| 6 dB | 0.54 | 0.55 | 0.81 |
+| 4 dB | 0.50 | 0.41 | 0.73 |
+| 2 dB | 0.38 | 0.29 | 0.61 |
+
+(The offline classic tool is not the live classic receiver; it is here as a reference only.)
+
+On the capture card, VTX in pit mode: with a pit-mode signal that still carries a picture (live/weak_b) the fast
+decoder shows a whole, steady frame with the on-screen text readable, the classic a torn, rolling one in colour
+noise. With the weakest pit-mode signal (the same samples for both: the stream recorded while the classic's frames
+were captured, rec/same_a, out/same_a/sheet.png) neither shows a picture; the fast decoder's locks lost in those
+4.3 s: 188 -> 60 with the last change. The pit-mode signal's strength differs from run to run by more than the
+difference between the decoders, so single live runs do not compare them.
+
+Cost on the box (us a frame, three runs each, receiver stopped): strong t1 108.2 before, 108.1 now; empty channel
+113 / 113; many jumps 146 / 146; weak (4 dB) 110 -> 132. The weak stage costs 22 us a frame while it is on.
+
 ## Checks
 
-- NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, both builds.
-- 61 recordings of the stream: all lock, 0 lock losses; holes reported only in the two that have them. The
-  recording of an empty channel does not lock.
+- NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
+  and weak recordings (ns, t1, p5, j1, n10, n4, n2, sw_n2).
+- 81 recordings of the stream (67 as before, 14 new weak ones): 78 lock with a vertical lock; the two of an empty
+  channel do not lock; lock losses only in the two pit-mode recordings that have stretches without a signal. Of the
+  67 earlier recordings one result line changed (pit1, its stretch of snow).
+- Strong recordings decode to the same checksum as before the weak-signal work (live5, RO1, t1, p5, ns).
 - `make apptest`, the tests unchanged: 0 failed.
 
 ## Not done

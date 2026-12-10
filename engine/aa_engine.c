@@ -2219,7 +2219,10 @@ static double afc_median(const float *x, int n) {
 }
 static void afc_tick(const ardsp_stats_t *st, int pic) {
     static int afc_n, afc_hold, afc_tn, afc_tall, afc_bn, afc_other, zri, zrn; static float zr[20], dv[10];
-    if (!afc_on || !st->lev_ok) {                                     // (no levels: the zone counts leak, at C/N 7 they come and go)
+    // (The lean decoder shows a weak signal's picture and says so, lev_ok with weak_active: its levels are then the
+    // demodulator's under the FM threshold, 1 to 2 MHz off the carrier's - not for the AFC. Live, 2026-12-10: after pit
+    // mode the AFC had taken the tip for the other side of the LO and held it at -0.97 MHz for the strong signal.)
+    if (!afc_on || !st->lev_ok || (fast_dec && st->weak_active)) {    // (no levels: the zone counts leak, at C/N 7 they come and go)
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
@@ -2670,8 +2673,8 @@ static void *tracker(void *arg) {
             ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
             if (fast_dec) {                                         // (the lean decoder's own line)
                 aa_fast_info_t fi; aa_fast_info(&fi);
-                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
-                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
+                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
+                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
                 if (fi.prof[0] > 0) fprintf(stderr, "%6.1fs fast prof | decode call %.1f us a frame: decoder %.1f, 720-column rows %.1f, the application's row call %.1f, its field call %.1f\n",
                                             now - t0, fi.prof[0], fi.prof[0] - fi.prof[1] - fi.prof[2] - fi.prof[3], fi.prof[1], fi.prof[2], fi.prof[3]);
             }
