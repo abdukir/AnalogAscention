@@ -3076,7 +3076,7 @@ void aa_set_narrow(int mode) { narrow_want = mode < 0 ? 0 : mode > 2 ? 2 : mode;
 void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
-void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); }
+void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
 // Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
 void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); }
 int  aa_audio_khz(void) { return ardsp_audio_khz(); }
@@ -3086,7 +3086,7 @@ void aa_audio_info(aa_audio_info_t *ai) { ardsp_audio_stat_t as; ardsp_audio_sta
 void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)
-void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); }
+void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }
 void aa_set_colour(int on) { if (dsp) ardsp_set_colour(dsp, on); aa_fast_set_colour(on); }
 void aa_set_picture(const aa_picture_t *p) {
     const ardsp_picture_t q = {p->mode, p->setup, p->brightness, p->contrast, p->saturation, p->hue, p->gamma, p->highlights,

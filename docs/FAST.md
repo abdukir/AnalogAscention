@@ -5,6 +5,11 @@ row and field callbacks through `engine/aa_fast.c`. The classic decoder (`ardsp.
 the fast one is chosen with the environment variable `AA_DECODER=fast` and needs the build flag `-DAA_FAST` (the
 application's Makefile sets it; the test builds do not, and compile unchanged).
 
+On an installed unit: a line `AA_DECODER=fast` in `analogascention.env` on the recordings card
+(`/media/dvr/analogascention.env`, or `/etc/analogascention.env`), read by `analogascention-ctl` at each start of the
+receiver; the receiver's log then says `aa: decoder: FAST`. Take the line out for the classic decoder. The menu's
+Sharpness, DMA detail and Noise reduction act on both.
+
 Everything below was measured on 2026-12-10 on a Caddx Ascent VRX Pro (RK3568, 4 x Cortex-A55 at 1.992 GHz,
 performance governor), branch `fast20`.
 
@@ -75,6 +80,10 @@ one: the changes of 2026-12-10 do not hold a row back.
 Measured again on 2026-12-11 after the weak-signal work, the two decoders in turn, twice each, 25 s each on the
 live strong signal (sh/lat2.sh, out/lat_v32_*): fast 6.30 and 6.32 ms median (p99 7.07 and 7.21), classic 9.33 and
 10.08 ms (p99 9.57 and 10.38).
+
+And once more the same day with the picture settings below (noise reduction and the classic's luma response in the
+fast decoder; out/lat_v42_*): fast 6.33 and 6.29 ms median (p99 7.30 and 6.90), classic 9.21 and 9.71 ms (p99 9.47
+and 9.96). A row's end on air to the row handed out: 0.45 and 0.44 ms median. Nothing moved.
 
 ## The same picture?
 
@@ -275,6 +284,56 @@ most 1.70; a dotted frame has 3.3); and a start found in the stretching state (t
 150 us against 120), 20 frames, measure 1.33 - 1.44. Cost: none where the radio does not stretch (t1 108.4 -> 109.4
 us a frame on the box, within the runs' spread; j1 147 -> 146); in the stretching state 155 -> 145.
 
+## The classic's picture settings (2026-12-11)
+
+On a strong signal the fast picture was grainier than the classic's on the capture card: 20 frames a second apart
+of a still scene, each decoder in turn (sh/stillab.sh, py/abstat.py), the frame-to-frame deviation of the luma in a
+still area 6.80 and 6.85 levels against 4.81. Two things the classic does and the fast decoder did not:
+
+- **Noise reduction** (the menu's setting, on by default): a recursive filter over the fields, a pixel moves 6/16 of
+  the way to its new value while the change is small (up to 6 levels), all the way from 18. The fast decoder ignored
+  the setting. It has the filter now, with the classic's rule, in the 780 -> 720 column step of `aa_fast.c`, where
+  the row of the field before is the row about to be overwritten: no second copy of the picture, 1.4 us a frame
+  live (in the decoder itself, with a copy of its own, it cost 8 to 11). The colour rows get the same rule.
+  `AA_FAST_NRCHK=1` checks every row against the plain rule: 368 453 rows live, none differ. `AA_FAST_NR=0`: off
+  whatever the menu says.
+- **The luma response.** At the same Sharpness the classic's picture is softer: its five-tap response (0.70 to 1.6
+  times at 2 MHz for Sharpness 0 to 7, a null at the subcarrier) times the loss of its tracker's linear
+  interpolation (sinc^2(f / 8.4 MHz): 0.83 at 2 MHz, 0.64 at 3 MHz), and its window design lets the band fall a
+  little earlier still. The fast decoder's response was flat to the band's edge: 1.7 to 2 times the classic's
+  amplitude at 2 - 3.5 MHz, the picture's detail and the noise alike. It now follows the menu's **DMA detail**:
+  STANDARD and FINE the classic's on-screen response (the five taps, the interpolation loss, and the early fall as
+  measured against the classic on the capture card), CRISP the five taps alone. `AA_FAST_DETAIL=3`: the response
+  as it was (the widest; decodes to the same checksum as before this change).
+
+The same scene after each step, luma deviation fast (two runs) / classic:
+
+| | fast | classic |
+|---|---|---|
+| before | 6.80, 6.85 | 4.81 |
+| noise reduction | 6.23, 5.83 | 4.77 |
+| and the classic's response | 4.85, 5.14 | 4.61 |
+| and the early fall, the filter on the colour rows | 4.68, 4.67 | 4.53 |
+
+Picture amplitude fast / classic by band, the last step: 0.99 (0 - 0.5 MHz), 1.03 - 1.06 (0.5 - 1), 1.06 - 1.09
+(1 - 1.5), 1.04 - 1.10 (1.5 - 2), 1.01 - 1.05 (2 - 2.5), 1.04 - 1.06 (2.5 - 3), 1.08 - 1.11 (3 - 3.5), 0.98 - 1.06
+(3.5 - 4). The colour of the 40-pixel blocks, fast against classic over the picture: Cr 0.96 - 0.97 times, Cb 1.02
+times, correlation 0.96 - 0.98: the same saturation.
+
+What is left, and it is the classic's **colour gate**: the classic lets a colour through only where the subcarrier
+band holds one tone (dma_wide.inc dmaw_gate), which takes away the colour that small bright things and sharp edges
+leave in the band (and a real colour that is small or on a textured surface). In this scene two small lights and an
+edge come and go in colour with the fast decoder; with the classic they are white. Pixels whose colour is more
+than 12 levels from the still scene's median, a frame: fast 1 825, classic 250, and the classic with its gate
+switched off (`ARDSP_DMAW_GTH=0,0`) 10 074 - the colour is in the signal, the fast decoder's averages over lines,
+cells and fields take most of it, the gate the rest. The mean colour size of the picture: 11.0 fast, 11.5 classic
+without the gate, 7.5 with it. A gate over three lines was tried and did not do it (these colours are the same on
+the lines; fast20 exp3/aaf_gate3.c). The fast decoder has no gate yet.
+
+Checks of this step: decoder time on the box, receiver stopped, 111.5 - 111.8 us a frame (110.0 - 112.0 before);
+the 84 recordings, no result line changed; NEON against the C reference on the box with the filter on and off;
+`make apptest` 0 failed; latency as above.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
@@ -286,6 +345,8 @@ us a frame on the box, within the runs' spread; j1 147 -> 146); in the stretchin
 - `make apptest`, the tests unchanged: 0 failed.
 
 ## Not done
+
+- The classic's colour gate (above): small bright things and sharp edges keep a colour that comes and goes.
 
 - The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
   the 33 MB/s stream is not known.

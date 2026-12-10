@@ -43,6 +43,8 @@ void aa_fast_set_colour(int on);
 void aa_fast_set_sharpness(int level);
 void aa_fast_set_standard(int mode);
 void aa_fast_set_nosignal(int mode);
+void aa_fast_set_noise_reduction(int on);
+void aa_fast_set_detail(int mode);
 void aa_fast_info(aa_fast_info_t *i);
 #else
 // (a build without the lean decoder, as the engine's own tests are: nothing starts, every frame goes the usual way)
@@ -61,6 +63,8 @@ static inline void aa_fast_set_colour(int on) { (void)on; }
 static inline void aa_fast_set_sharpness(int level) { (void)level; }
 static inline void aa_fast_set_standard(int mode) { (void)mode; }
 static inline void aa_fast_set_nosignal(int mode) { (void)mode; }
+static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
+static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }
 #endif
 #endif

@@ -37,6 +37,7 @@ int aaf_frame(aaf_t *d, const uint8_t *p, size_t len);
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p);
 void aaf_set_colour(aaf_t *d, int on);
 void aaf_set_sharpness(aaf_t *d, int level);          // 0 soft .. 7 (2)
+void aaf_set_detail(aaf_t *d, int mode);              // the luma response (the menu's DMA detail): 0, 1 the classic decoder's picture, 2 its Sharpness response as designed (CRISP), 3 flat to the pass edge (tests)
 void aaf_set_standard(aaf_t *d, int mode);            // 0 automatic, 1 NTSC, 2 PAL
 void aaf_set_prof(aaf_t *d, int on);                  // stage timing (clock calls per unit and line)
 void aaf_set_ref(aaf_t *d, int on);                   // 1 = the kernels in plain C (the reference the NEON ones are checked against)
@@ -48,7 +49,7 @@ void aaf_set_csmooth(aaf_t *d, int on);
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb);
 // The filter tables of both standards for a colour and sharpness setting, worked out ahead (50 ms each on a
 // Cortex-A55; any thread): the decoder then takes them from a store instead of holding the stream up for it.
-void aaf_prepare(int colour, int sharpness);
+void aaf_prepare(int colour, int sharpness, int detail);
 // For the engine's hold on the radio, as ardsp gives them (ardsp.h: ardsp_line_timing, ardsp_hole); these three may be
 // called from another thread. Line timing: the start of the tracker's last line on the radio's cycle counter (the
 // units' stamps, made 64-bit), cycles a line, the line's number in its field (-1: no vertical lock); returns 0 while
@@ -68,6 +69,8 @@ uint64_t aaf_mc64(const aaf_t *d, uint32_t mc);
 void aaf_set_iqbal(aaf_t *d, int mode);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
 // picture as it is.
+void aaf_set_noise_reduction(aaf_t *d, int on);      // the classic decoder's noise filter over time, on the decoder's own rows (default off, AAF_NR=1 on: the receiver filters in aa_fast.c)
+const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step towards the new value for a difference of -128 .. 127 (index + 128, int8); 1: |difference| 0 .. 31 less that step
 void aaf_set_nosignal(aaf_t *d, int mode);
 // The stream was started again (aaf_frame does it itself when the frame count goes back).
 void aaf_restart(aaf_t *d);

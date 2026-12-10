@@ -48,7 +48,8 @@ static volatile double cpu_us, lat_us, lat_max;
 static int prof_on; static int64_t pr_frame, pr_adapt, pr_line, pr_field; static volatile double pv_frame, pv_adapt, pv_line, pv_field;
 // settings: wanted values and a count that says they changed
 static ardsp_picture_t w_pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_gen = 1;
+static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_gen = 1;
+static int detail_now(void) { return getenv("AA_FAST_DETAIL") ? atoi(getenv("AA_FAST_DETAIL")) : w_detail > 2 ? 2 : w_detail; }   // (AA_FAST_DETAIL: a test's value holds; the menu's modes past CRISP are the classic's tests)
 
 static long futex_(int *w, int op, int v) { return syscall(SYS_futex, w, op, v, NULL, NULL, 0); }
 
@@ -96,7 +97,13 @@ static int maps_init(void) {
     return bad ? -1 : 0;
 }
 static inline int tap(const uint8_t *s, int i) { return (unsigned)i < 32 ? s[i] : 0; }   // (as the table look-up: 0 beyond its 32 bytes)
-static void luma_720(const lblk_t *m, const uint8_t *in, uint8_t *out) {
+// nr: the noise reduction over time (the menu's "Noise reduction"; the classic decoder's rule, aaf.c nr_row): out
+// holds the row as the field before showed it, and the new value moves only part of a small difference towards it.
+static const uint8_t *nr_step, *nr_rest;
+static void luma_720(const lblk_t *m, const uint8_t *in, uint8_t *out, int nr) {
+#ifdef FAST_NEON
+    const uint8x16x2_t T = vld1q_u8_x2(nr_rest);
+#endif
     for (int b = 0; b < NB; b++, m++) {
         const uint8_t *s = in + m->base;
 #ifdef FAST_NEON
@@ -106,16 +113,25 @@ static void luma_720(const lblk_t *m, const uint8_t *in, uint8_t *out) {
         const uint8x16_t w0 = vld1q_u8(m->w[0]), w1 = vld1q_u8(m->w[1]), w2 = vld1q_u8(m->w[2]), w3 = vld1q_u8(m->w[3]);
         const uint16x8_t pl = vmlal_u8(vmull_u8(vget_low_u8(p), vget_low_u8(w1)), vget_low_u8(q), vget_low_u8(w2)), ph = vmlal_high_u8(vmull_high_u8(p, w1), q, w2);
         const uint16x8_t nl = vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(w0)), vget_low_u8(d), vget_low_u8(w3)), nh = vmlal_high_u8(vmull_high_u8(a, w0), d, w3);
-        vst1q_u8(out + 16 * b, vqrshrn_high_n_u16(vqrshrn_n_u16(vqsubq_u16(pl, nl), 7), vqsubq_u16(ph, nh), 7));
+        uint8x16_t v = vqrshrn_high_n_u16(vqrshrn_n_u16(vqsubq_u16(pl, nl), 7), vqsubq_u16(ph, nh), 7);
+        if (nr) { const uint8x16_t old = vld1q_u8(out + 16 * b), e = vqtbl2q_u8(T, vabdq_u8(v, old)); v = vbslq_u8(vcgtq_u8(v, old), vsubq_u8(v, e), vaddq_u8(v, e)); }
+        vst1q_u8(out + 16 * b, v);
 #else
         for (int k = 0; k < 16; k++) {
             const int i = m->idx[k], P = tap(s, i) * m->w[1][k] + tap(s, i + 1) * m->w[2][k], N = tap(s, i - 1) * m->w[0][k] + tap(s, i + 2) * m->w[3][k];
-            const int r = ((P > N ? P - N : 0) + 64) >> 7; out[16 * b + k] = (uint8_t)(r > 255 ? 255 : r);
+            int r = ((P > N ? P - N : 0) + 64) >> 7; if (r > 255) r = 255;
+            if (nr) { const int old = out[16 * b + k], df = r - old; if (df >= -128 && df <= 127) r = old + (int8_t)nr_step[df + 128]; }
+            out[16 * b + k] = (uint8_t)r;
         }
 #endif
     }
 }
-static void chroma_720(const cblk_t *m, const uint8_t *in, uint8_t *out) {
+// (nr: the same rule on the colour row, Cb and Cr each against its own value of the field before: the classic
+// decoder quiets its colour another way, with a gate on the subcarrier band's coherence, which this decoder has not)
+static void chroma_720(const cblk_t *m, const uint8_t *in, uint8_t *out, int nr) {
+#ifdef FAST_NEON
+    const uint8x16x2_t T = vld1q_u8_x2(nr_rest);
+#endif
     for (int b = 0; b < NB; b++, m++) {
         const uint8_t *s = in + m->base;
 #ifdef FAST_NEON
@@ -123,9 +139,15 @@ static void chroma_720(const cblk_t *m, const uint8_t *in, uint8_t *out) {
         const uint8x16_t ia = vld1q_u8(m->ia), wb = vld1q_u8(m->wb), wa = vsubq_u8(vdupq_n_u8(128), wb);
         const uint8x16_t a = vqtbl2q_u8(t, ia), c = vqtbl2q_u8(t, vaddq_u8(ia, vdupq_n_u8(4)));
         const uint16x8_t l = vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(wa)), vget_low_u8(c), vget_low_u8(wb)), h = vmlal_high_u8(vmull_high_u8(a, wa), c, wb);
-        vst1q_u8(out + 16 * b, vrshrn_high_n_u16(vrshrn_n_u16(l, 7), h, 7));
+        uint8x16_t v = vrshrn_high_n_u16(vrshrn_n_u16(l, 7), h, 7);
+        if (nr) { const uint8x16_t old = vld1q_u8(out + 16 * b), e = vqtbl2q_u8(T, vabdq_u8(v, old)); v = vbslq_u8(vcgtq_u8(v, old), vsubq_u8(v, e), vaddq_u8(v, e)); }
+        vst1q_u8(out + 16 * b, v);
 #else
-        for (int k = 0; k < 16; k++) out[16 * b + k] = (uint8_t)((tap(s, m->ia[k]) * (128 - m->wb[k]) + tap(s, m->ia[k] + 4) * m->wb[k] + 64) >> 7);
+        for (int k = 0; k < 16; k++) {
+            int r = (tap(s, m->ia[k]) * (128 - m->wb[k]) + tap(s, m->ia[k] + 4) * m->wb[k] + 64) >> 7;
+            if (nr) { const int old = out[16 * b + k], df = r - old; if (df >= -128 && df <= 127) r = old + (int8_t)nr_step[df + 128]; }
+            out[16 * b + k] = (uint8_t)r;
+        }
 #endif
     }
 }
@@ -148,9 +170,31 @@ static inline void row_claim(uint8_t *row) {
     (void)row;
 #endif
 }
+// (With the noise reduction the luma row is read, not claimed: the next row's lines are asked for a line ahead.
+// AA_FAST_NRCHK=1: every row also by the plain rule from the unfiltered row, the rows that differ counted.)
+static int nr_now, nr_chk; static uint64_t nr_rows, nr_bad;
 static inline void rows_720(int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
-    row_claim(y720[row]); luma_720(lm[pal], luma, y720[row]);
-    if (!(row & 1)) { row_claim(c720[row]); chroma_720(cm[pal], chroma, c720[row]); }
+    if (!nr_now) { row_claim(y720[row]); luma_720(lm[pal], luma, y720[row], 0); }
+    else {
+        if (row + 1 < ROWS) for (int k = 0; k < COLS; k += 64) __builtin_prefetch(y720[row + 1] + k, 1);
+        if (nr_chk) {
+            uint8_t old[COLS], plain[COLS]; memcpy(old, y720[row], COLS);
+            luma_720(lm[pal], luma, y720[row], 1); luma_720(lm[pal], luma, plain, 0);
+            int bad = 0; for (int x = 0; x < COLS; x++) { const int df = plain[x] - old[x], r = df >= -128 && df <= 127 ? old[x] + (int8_t)nr_step[df + 128] : plain[x]; bad |= r != y720[row][x]; }
+            nr_rows++; nr_bad += (uint64_t)bad;
+        } else luma_720(lm[pal], luma, y720[row], 1);
+    }
+    if (row & 1) return;
+    if (!nr_now) { row_claim(c720[row]); chroma_720(cm[pal], chroma, c720[row], 0); }
+    else {
+        if (row + 2 < ROWS) for (int k = 0; k < COLS; k += 64) __builtin_prefetch(c720[row + 2] + k, 1);
+        if (nr_chk) {
+            uint8_t old[COLS], plain[COLS]; memcpy(old, c720[row], COLS);
+            chroma_720(cm[pal], chroma, c720[row], 1); chroma_720(cm[pal], chroma, plain, 0);
+            int bad = 0; for (int x = 0; x < COLS; x++) { const int df = plain[x] - old[x], r = df >= -128 && df <= 127 ? old[x] + (int8_t)nr_step[df + 128] : plain[x]; bad |= r != c720[row][x]; }
+            nr_rows++; nr_bad += (uint64_t)bad;
+        } else chroma_720(cm[pal], chroma, c720[row], 1);
+    }
 }
 
 // ---------------------------------------------------------------- the decoder's rows and fields
@@ -189,7 +233,8 @@ static void take_settings(int *gen) {
     const int g = w_gen; if (g == *gen) return;
     *gen = g;
     aaf_picture_t p; memcpy(&p, &w_pic, sizeof p);            // (the same fields in the same order: aaf.h)
-    aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig);
+    aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_detail(fd, detail_now()); aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig);
+    nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
 static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
 static inline void decode_one(fq_t *f, int *gen) {
@@ -245,10 +290,11 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     zva_init();
     fq = aligned_alloc(64, FQ * sizeof *fq); y720 = aligned_alloc(64, (size_t)ROWS * COLS); c720 = aligned_alloc(64, (size_t)ROWS * COLS);
     fd = aaf_new(on_field, NULL);
+    nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
     if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
     memset(fq, 0, FQ * sizeof *fq); memset(y720, 16, (size_t)ROWS * COLS); memset(c720, 128, (size_t)ROWS * COLS);
     aaf_set_line_cb(fd, on_line);
-    aaf_prepare(w_colour, w_sharp);                               // (the filter tables of the settings it will be given)
+    aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
@@ -271,6 +317,7 @@ void aa_fast_stop(void) {
         __atomic_add_fetch(&fq_word, 1, __ATOMIC_SEQ_CST); futex_(&fq_word, FUTEX_WAKE_PRIVATE, 1);
         pthread_join(f_th, NULL);
     }
+    if (nr_chk) fprintf(stderr, "fast: noise reduction check: %llu rows, %llu differ from the plain rule\n", (unsigned long long)nr_rows, (unsigned long long)nr_bad);
     aaf_free(fd); fd = NULL; free(fq); fq = NULL; free(y720); free(c720); y720 = c720 = NULL;
 }
 int aa_fast_on(void) { return f_on; }
@@ -297,10 +344,12 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
 const uint8_t *aa_fast_chroma(void) { return c720 ? &c720[0][0] : NULL; }
 void aa_fast_set_picture(const ardsp_picture_t *p) { w_pic = *p; w_gen++; }
 // (the new setting's filter tables are worked out here, on the caller's thread, before the decoder is told)
-void aa_fast_set_colour(int on) { w_colour = on != 0; if (f_on) aaf_prepare(w_colour, w_sharp); w_gen++; }
-void aa_fast_set_sharpness(int level) { w_sharp = level; if (f_on) aaf_prepare(w_colour, w_sharp); w_gen++; }
+void aa_fast_set_colour(int on) { w_colour = on != 0; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
+void aa_fast_set_sharpness(int level) { w_sharp = level; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
+void aa_fast_set_detail(int mode) { w_detail = mode < 0 ? 0 : mode; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
 void aa_fast_set_standard(int mode) { w_std = mode; w_gen++; }
 void aa_fast_set_nosignal(int mode) { w_nosig = mode; w_gen++; }
+void aa_fast_set_noise_reduction(int on) { w_nr = on != 0; w_gen++; }
 
 // The decoder's figures as the engine's loops read ardsp's. samples: reads decoded (the stream's watchdog compares
 // them with the reads that came; ardsp counts picture samples on its 8.40 MS/s grid, 9/16 of the reads); cn_db: the envelope's spread as ardsp takes it; amp: the mean read size.

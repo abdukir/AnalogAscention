@@ -92,7 +92,9 @@ struct aaf {
     aaf_stats_t st; int prof, ref, csmooth, cnz;
     aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak;
     float g_hold;                           // the sync's depth while the signal was strong (0: not seen on this channel)
-    int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];   // the weak-signal row filter: setting, stage wanted, stage of this field, the last row filtered, rows of history, which is the newest
+    int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];
+    int nr_on; uint8_t nr_ok[AAF_MAX_FIELD_LINES], nr_prev[AAF_MAX_FIELD_LINES][AAF_COLS];   // the noise reduction: the row as the field before showed it
+      // the weak-signal row filter: setting, stage wanted, stage of this field, the last row filtered, rows of history, which is the newest
     int64_t fade_end; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
     int rhist[2][64], rtot[2], rip_ok[2];
     float iq[2][2]; int16_t iqq[2][2]; double iq_r[2], iq_x[2]; int iq_mode, iq_n[2];   // I / Q balance per antenna: Q' = Q + a Q + b I (and x 32768); measured power ratio, correlation
@@ -128,11 +130,11 @@ struct aaf {
     int ln_n8, ln_n8ok, ln_ci1, ln_cw1, ln_cok, ln_crok;     // the last group's place in the line (the next is 64 pixels on)
     int16_t ln_rc[8] AL16, ln_rs[8] AL16, c72, s72;          // the lanes' colour reference, a group's turn of it
     // picture
-    aaf_picture_t pic; int pic_dirty, pic_pal, colour, sharp, half;
+    aaf_picture_t pic; int pic_dirty, pic_pal, colour, sharp, detail, half;
     double black_g, span_g, ygain, ybias; float cg_u, cg_v, off_u, off_v, hue_t;
     uint16_t kn_w1, kn_w2; int16_t kn_c1, kn_c2; int lut_on; uint8_t lut[256];
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
-    int tab_pal, tab_colour, tab_sharp;
+    int tab_pal, tab_colour, tab_sharp, tab_detail;
     // colour
     int16_t kx[3][8] AL16, kz[3][8] AL16, cmv[8] AL16, smv[8] AL16, uh[8] AL16, vh[8] AL16;
     int16_t bcr[32], bci[32]; int boff; uint32_t f32; double fsc_slot;
@@ -265,7 +267,15 @@ static void gi_tables(void) {
         }
     }
 }
+static uint8_t NR8[256] AL16, NRE[32] AL16;   // nr_row: the step towards the new value for a difference of -128 .. 127 (index + 128); the rest of |difference| 0 .. 31
 static void tabs_init(void) {
+    for (int i = 0; i < 256; i++) {                                   // (ardsp.c's table, ARDSP_TNR 6 / _LO 6 / _HI 18)
+        const int df = i - 128, a = df < 0 ? -df : df; const double k = a <= 6 ? 6 / 16.0 : a >= 18 ? 1.0 : 6 / 16.0 + (1.0 - 6 / 16.0) * (a - 6) / 12.0;
+        const double o = k * df; int oi = (int)(o < 0 ? o - 0.5 : o + 0.5);
+        if (df != 0 && oi == 0) oi = df < 0 ? -1 : 1;                 // (always creeps towards the new value)
+        NR8[i] = (uint8_t)(int8_t)oi;
+        if (df >= 0 && df < 32) NRE[df] = (uint8_t)(df - oi);
+    }
     if (tabs_done) return;
     for (int q = 0; q < U; q++) { SLq[q] = (int16_t)(q + q / 8); Rq[q] = (uint8_t)((168 * SLq[q]) % 125); }
     for (int d0 = 0; d0 < 125; d0++) {
@@ -953,7 +963,7 @@ static const int LS0[8] = {2, 3, 4, 5, 7, 8, 9, 10};
 // kept (process-wide, under a lock), and aaf_prepare works out both standards' ahead (aaf_new does, for its first
 // setting; whoever changes the colour or sharpness setting can, on its own thread), so that the first PAL line or a
 // change in the menu does not hold the stream up for that long.
-typedef struct { int ok, pal, colour, sharp; int16_t lco[NPH][8][24], kx[3][8], kz[3][8], cmv[8], smv[8], bcr[32], bci[32], c72, s72; int boff; uint32_t f32; double fsc_slot; } design_t;
+typedef struct { int ok, pal, colour, sharp, detail; int16_t lco[NPH][8][24], kx[3][8], kz[3][8], cmv[8], smv[8], bcr[32], bci[32], c72, s72; int boff; uint32_t f32; double fsc_slot; } design_t;
 static design_t dkeep[8]; static unsigned dkeep_i; static volatile int dkeep_lock;
 static void design_calc(design_t *k) {
     const double fsc = k->pal ? 4.43361875 : 3.579545, fs = FS_SLOT * 1e-6;
@@ -968,9 +978,37 @@ static void design_calc(design_t *k) {
     // down (micro/lresp.c in the fast20 notes measures it).
     const double pe = k->colour ? fsc - 1.58 : 4.2, se = k->colour ? fsc - 0.38 : 5.4;
     const double boost = 0.12 * (k->sharp - 2);
+    // With colour (detail 0 .. 2, the menu's "DMA detail"): the classic decoder's picture for the same Sharpness
+    // setting, so that one setting is one look and one grain in both decoders. Its target is the five-tap response of
+    // ardsp.c (v3_calc_l5: 1 at 0, the level's gain G at 2 MHz, a null at 3.58 MHz, frequencies x 4.434 / 3.580 for
+    // PAL), and on the screen its tracker's linear interpolation takes sinc^2(f / 8.4) off that (dma_wide.inc: 0.83
+    // at 2 MHz, 0.64 at 3): detail 0 and 1 (STANDARD, FINE) are that product, detail 2 (CRISP) the target itself.
+    // Near the subcarrier the fall of the filter before is kept (nothing from the subcarrier - 0.38 MHz on), where
+    // the classic leaves a little chroma in the luma. Detail 3 (a test's, AAF_DETAIL=3) and colour off: the filter
+    // before, flat to the pass edge - on the capture card it showed 1.7 to 2 times the classic's amplitude at 2 to
+    // 3.5 MHz, detail and noise alike (frame-to-frame noise 6.8 levels against 4.8).
+    static const double g8[8] = {0.70, 0.78, 0.85, 1.0, 1.15, 1.3, 1.45, 1.6};
+    const int cls = k->colour && k->detail != 3;
+    const double fsr5 = 400.0 / 46.0, sc5 = k->pal ? 4.43361875 / 3.579545 : 1.0, w0 = 2 * M_PI * 3.579545 / fsr5, w1 = 2 * M_PI * 2.0 / fsr5;
+    const double p0 = 2 - 2 * cos(w0), q0 = 2 - 2 * cos(2 * w0), p1 = 2 - 2 * cos(w1), q1 = 2 - 2 * cos(2 * w1);
+    const double a5 = ((1 - g8[k->sharp & 7]) * p0 - p1) / (q1 * p0 - q0 * p1), b5 = (1 - q0 * a5) / p0;
     for (int i = 0; i < NF; i++) {
         const double f = (i + 0.5) / NF * 0.5, fm = f * fs, x = M_PI * f, sinc = sin(x) / x;
-        if (fm <= pe) { D[i] = (1.0 + boost * (fm / pe) * (fm / pe)) / sinc; W[i] = 1.0 + 30.0 * exp(-(fm / 1.2) * (fm / 1.2)); }
+        if (cls) {
+            const double fx = fm / sc5, w = 2 * M_PI * fx / fsr5, gx = M_PI * fm / 8.4, sg = sin(gx) / gx;
+            if (fx < 3.579545 && fm < se) {
+                double t = 1 - b5 * (2 - 2 * cos(w)) - a5 * (2 - 2 * cos(2 * w));
+                if (k->detail < 2) {
+                    // (and its window design lets the band fall early: against the classic on the capture card the
+                    // product above still showed 1.05 times the amplitude at 1 - 1.5 MHz, 1.15 at 1.5 - 2 and 1.2 to
+                    // 1.3 from 2 MHz on, PAL, 2026-12-11; that taken off, over 0.8 - 2 MHz of the NTSC scale)
+                    const double u = fx <= 0.8 ? 0 : fx >= 2.0 ? 1 : (fx - 0.8) / 1.2;
+                    t *= sg * sg / (1.0 + 0.25 * u * u * (3 - 2 * u));
+                }
+                if (fm > se - 0.6) t *= 0.5 * (1 + cos(M_PI * (fm - (se - 0.6)) / 0.6));
+                D[i] = t / sinc; W[i] = 1.0 + 30.0 * exp(-(fm / 1.2) * (fm / 1.2));
+            } else { D[i] = 0; W[i] = fm < fsc + 0.5 ? 4.0 : 1.0; }
+        } else if (fm <= pe) { D[i] = (1.0 + boost * (fm / pe) * (fm / pe)) / sinc; W[i] = 1.0 + 30.0 * exp(-(fm / 1.2) * (fm / 1.2)); }
         else if (fm < se) { D[i] = 0.5 * (1 + cos(M_PI * (fm - pe) / (se - pe))) / sinc; W[i] = 0.3; }
         else { D[i] = 0; W[i] = k->colour && fm < fsc + 0.5 ? 4.0 : 1.0; }
     }
@@ -1013,27 +1051,27 @@ static void design_calc(design_t *k) {
     k->c72 = (int16_t)lrint(32767.0 * cos(2 * M_PI * k->fsc_slot * 72)); k->s72 = (int16_t)lrint(32767.0 * sin(2 * M_PI * k->fsc_slot * 72));
     k->ok = 1;
 }
-static void design_for(int pal, int colour, int sharp, design_t *k) {
+static void design_for(int pal, int colour, int sharp, int detail, design_t *k) {
     while (__atomic_exchange_n(&dkeep_lock, 1, __ATOMIC_ACQUIRE)) ;
-    for (int i = 0; i < 8; i++) if (dkeep[i].ok && dkeep[i].pal == pal && dkeep[i].colour == colour && dkeep[i].sharp == sharp) { *k = dkeep[i]; __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE); return; }
+    for (int i = 0; i < 8; i++) if (dkeep[i].ok && dkeep[i].pal == pal && dkeep[i].colour == colour && dkeep[i].sharp == sharp && dkeep[i].detail == detail) { *k = dkeep[i]; __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE); return; }
     __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE);
-    memset(k, 0, sizeof *k); k->pal = pal; k->colour = colour; k->sharp = sharp; design_calc(k);
+    memset(k, 0, sizeof *k); k->pal = pal; k->colour = colour; k->sharp = sharp; k->detail = detail; design_calc(k);
     while (__atomic_exchange_n(&dkeep_lock, 1, __ATOMIC_ACQUIRE)) ;
     dkeep[dkeep_i++ & 7] = *k;
     __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE);
 }
-void aaf_prepare(int colour, int sharpness) {
+void aaf_prepare(int colour, int sharpness, int detail) {
     design_t *k = malloc(sizeof *k); if (!k) return;
-    colour = colour != 0; sharpness = sharpness < 0 ? 0 : sharpness > 7 ? 7 : sharpness;
-    design_for(0, colour, sharpness, k); design_for(1, colour, sharpness, k);
+    colour = colour != 0; sharpness = sharpness < 0 ? 0 : sharpness > 7 ? 7 : sharpness; detail = detail < 0 ? 0 : detail > 3 ? 3 : detail;
+    design_for(0, colour, sharpness, detail, k); design_for(1, colour, sharpness, detail, k);
     free(k);
 }
 static void design(aaf_t *d) {
     design_t *k = malloc(sizeof *k); if (!k) return;
-    design_for(d->pal, d->colour, d->sharp, k);
+    design_for(d->pal, d->colour, d->sharp, d->detail, k);
     memcpy(d->lco, k->lco, sizeof d->lco); memcpy(d->kx, k->kx, sizeof d->kx); memcpy(d->kz, k->kz, sizeof d->kz); memcpy(d->cmv, k->cmv, sizeof d->cmv); memcpy(d->smv, k->smv, sizeof d->smv);
     memcpy(d->bcr, k->bcr, sizeof d->bcr); memcpy(d->bci, k->bci, sizeof d->bci); d->c72 = k->c72; d->s72 = k->s72; d->boff = k->boff; d->f32 = k->f32; d->fsc_slot = k->fsc_slot;
-    d->tab_pal = d->pal; d->tab_colour = d->colour; d->tab_sharp = d->sharp;
+    d->tab_pal = d->pal; d->tab_colour = d->colour; d->tab_sharp = d->sharp; d->tab_detail = d->detail;
     free(k);
 }
 
@@ -1496,6 +1534,43 @@ static void weak_row(aaf_t *d, int row) {
     d->wk_h = (d->wk_h + 1) % 3; if (d->wk_n < 2) d->wk_n++;
 }
 // the line that was being drawn is over: what its groups left open, the picture curve, the row's colour
+// Noise reduction over time (the menu's "Noise reduction"), the classic decoder's rule and table
+// (ardsp.c, trk_luma): where a pixel differs little from what the field before showed in that row it moves only part
+// of the way - 6/16 of a difference up to 6 levels, all of one from 18 on, so that movement is not smeared. It uses
+// the field before only: no row waits for it. (Without it the fast decoder's picture had 1.4 times the classic's
+// frame-to-frame noise on the capture card, 6.8 against 4.8 levels: the classic had this filter and it had not.)
+// In the receiver the filter runs where the row is written to the 720-column field (aa_fast.c, luma_720: the row
+// of the field before is in that buffer already, and no second copy of the field goes through the cache - here it
+// cost 7.7 us a frame on the box, 4 in this routine and the rest in what the copy pushed out; there see FAST.md).
+// This one is the rule's reference, off unless AAF_NR=1 or aaf_set_noise_reduction: for recordings and for the
+// check of the vector form against the plain one.
+HOT static void nr_row(aaf_t *d, int row) {
+    uint8_t *restrict y = d->field[row], *restrict o = d->nr_prev[row];
+    if (!d->nr_ok[row]) { memcpy(o, y, AAF_COLS); d->nr_ok[row] = 1; return; }
+    int x = 0;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        // (The table is odd and is the whole difference from 18 on. So: the part of the difference NOT gone,
+        // NRE[|difference|], 0 from 18 on - and from 32 on by the lookup itself - taken back from the new value
+        // towards the old one. Two vectors at a time: the cores in question run one instruction chain after the
+        // other, in order. The last 16 columns overlap the vectors before: worked out first, stored last.)
+        const uint8x16x2_t T = vld1q_u8_x2(NRE);
+#define NRV(nv, old, r) { const uint8x16_t e_ = vqtbl2q_u8(T, vabdq_u8(nv, old)); r = vbslq_u8(vcgtq_u8(nv, old), vsubq_u8(nv, e_), vaddq_u8(nv, e_)); }
+        const uint8x16_t nt = vld1q_u8(y + AAF_COLS - 16), ot = vld1q_u8(o + AAF_COLS - 16); uint8x16_t rt; NRV(nt, ot, rt);
+        for (; x + 32 <= AAF_COLS; x += 32) {
+            const uint8x16_t n0 = vld1q_u8(y + x), o0 = vld1q_u8(o + x), n1 = vld1q_u8(y + x + 16), o1 = vld1q_u8(o + x + 16);
+            const uint8x16_t e0 = vqtbl2q_u8(T, vabdq_u8(n0, o0)), e1 = vqtbl2q_u8(T, vabdq_u8(n1, o1));
+            const uint8x16_t g0 = vcgtq_u8(n0, o0), g1 = vcgtq_u8(n1, o1);
+            const uint8x16_t r0 = vbslq_u8(g0, vsubq_u8(n0, e0), vaddq_u8(n0, e0)), r1 = vbslq_u8(g1, vsubq_u8(n1, e1), vaddq_u8(n1, e1));
+            vst1q_u8(y + x, r0); vst1q_u8(o + x, r0); vst1q_u8(y + x + 16, r1); vst1q_u8(o + x + 16, r1);
+        }
+        vst1q_u8(y + AAF_COLS - 16, rt); vst1q_u8(o + AAF_COLS - 16, rt); x = AAF_COLS;
+#undef NRV
+    }
+#endif
+    for (; x < AAF_COLS; x++) { const int df = (int)y[x] - (int)o[x]; const uint8_t r = df >= -128 && df <= 127 ? (uint8_t)(o[x] + NR8[df + 128]) : y[x]; y[x] = r; o[x] = r; }
+    if (row + 1 < AAF_MAX_FIELD_LINES) for (int k = 0; k < AAF_COLS; k += 64) __builtin_prefetch(d->nr_prev[row + 1] + k, 1);   // (the next row's: a line from now)
+}
 HOT static void line_end(aaf_t *d) {
     if (!d->ln_on) return;
     d->ln_on = 0;
@@ -1510,6 +1585,7 @@ HOT static void line_end(aaf_t *d) {
     } else if (d->ln_col < AAF_COLS) luma_fill(d, d->ln_col, AAF_COLS);
     if (d->lut_on) { uint8_t *p = d->field[row]; for (int x = 0; x < AAF_COLS; x++) p[x] = d->lut[p[x]]; }
     if (d->wk_want | d->wk_st) weak_row(d, row);
+    if (d->nr_on) nr_row(d, row);
     if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
     if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
     PM(8);
@@ -1622,7 +1698,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
 HOT static void line_begin(aaf_t *d, double lsi) {
     line_end(d);
     if (d->pic_dirty || d->pic_pal != d->pal) pic_apply(d);
-    if (d->tab_pal != d->pal || d->tab_colour != d->colour || d->tab_sharp != d->sharp) design(d);
+    if (d->tab_pal != d->pal || d->tab_colour != d->colour || d->tab_sharp != d->sharp || d->tab_detail != d->detail) design(d);
     // the sync's leading edge: the share of sync level in +-12 slots around where it is expected
     const float g = d->g > MHZ(0.3) ? d->g : MHZ(0.3);
     const int64_t n0 = (int64_t)floor(lsi + 0.5); int found; float err; double ls = lsi;
@@ -1920,6 +1996,7 @@ static void nosig_run(aaf_t *d, int64_t have) {
         const int row = d->ns_row++;
         if (row >= 16 && row < AAF_MAX_FIELD_LINES) {
             if (d->nosig != 2) nosig_row(d, row, d->ns_t);
+            if (d->nr_on) nr_row(d, row);
             if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->ns_pal);
         }
         d->ns_t += d->ns_L;
@@ -2359,12 +2436,13 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
     memset(d->field, 16, sizeof d->field); memset(d->fieldc, 128, sizeof d->fieldc);
-    aaf_prepare(d->colour, d->sharp);                            // (both standards' tables: see design)
+    d->detail = getenv("AAF_DETAIL") ? atoi(getenv("AAF_DETAIL")) & 3 : 0;
+    aaf_prepare(d->colour, d->sharp, d->detail);                            // (both standards' tables: see design)
     pic_apply(d); design(d);
     return d;
 }
@@ -2372,6 +2450,7 @@ void aaf_free(aaf_t *d) { if (!d) return; free(d->fb); free(d->atab[0]); free(d-
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }
+void aaf_set_detail(aaf_t *d, int mode) { d->detail = mode < 0 ? 0 : mode > 3 ? 3 : mode; }
 void aaf_set_standard(aaf_t *d, int mode) { d->std_mode = mode; }
 void aaf_set_prof(aaf_t *d, int on) { d->prof = on; }
 void aaf_set_ref(aaf_t *d, int on) { d->ref = on; }
@@ -2379,6 +2458,8 @@ void aaf_set_half(aaf_t *d, int on) { d->half = on != 0; }
 void aaf_set_csmooth(aaf_t *d, int on) { d->csmooth = on != 0; }
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb) { d->lcb = cb; }
 void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 : mode; iq_init(d); }
+const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest ? NRE : NR8; }
+void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }
 void aaf_set_nosignal(aaf_t *d, int mode) { d->nosig = mode < 0 || mode > 2 ? 0 : mode; }
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
