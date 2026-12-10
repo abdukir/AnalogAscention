@@ -308,12 +308,12 @@ void aa_fast_stats(ardsp_stats_t *st) {
     memset(st, 0, sizeof *st); st->lost_why = "";
     if (!f_on || !fd) return;
     aaf_stats_t a; aaf_stats(fd, &a);
-    const int useb = a.units_b * 2 > a.units;
+    const double sb = a.share_b < 0 ? 0 : a.share_b > 1 ? 1 : a.share_b;       // (the antennas as the radio reads them now, not since the start: aaf_stats)
     st->samples = a.units * 1134; st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
     st->hlost = a.lock_losses; st->locked = a.locked && a.vlock; st->pal = a.pal; st->last_field_lines = a.pal ? 312 : 262; st->lev_ok = a.lev_ok;
     st->solid = st->locked && a.lev_ok; st->line_us = a.line_us; st->sync_mhz = a.sync_mhz; st->gap_mhz = a.sync_mhz - a.blank_mhz;
     st->wrap_mhz = 11.2; st->burst_mhz = a.burst_gain * 0.5 * (a.sync_mhz - a.blank_mhz); st->cn_db = a.cn_db;
-    st->amp = useb ? a.env_b : a.env_a; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
+    st->amp = (1.0 - sb) * a.env_a + sb * a.env_b; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
 }

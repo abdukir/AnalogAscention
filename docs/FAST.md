@@ -67,6 +67,11 @@ out. Script: `fast20/py/lat_e2e.py`.
 The fast decoder is not later anywhere. Rows come out sooner and more evenly, so the display lock, which follows
 when fields become ready, sits 3.2 ms closer.
 
+The wait the decoder itself adds (a row's end on air to the newest read it had been given when it handed the row
+out; transfer and computing time are not in it), offline on two recordings, `fast20/exp3/rowlag.c`: 280 us median,
+146 - 417 us (1st percentile - maximum), the same to the microsecond for the commits a721eff, 85a9df4 and this
+one: the changes of 2026-12-10 do not hold a row back.
+
 ## The same picture?
 
 Checked on the HDMI capture card, same scene, one decoder after the other: the colours agree, no torn rows.
@@ -138,6 +143,37 @@ at the unit change or before one of its bursts up to the stamped one, wherever i
 two such spots looked at in RO1 are clean now. A rest of a slot or more still goes to the unit change (carried the
 same way it made RO1 worse; where those lie is not known yet), and a second kind of damage, several rows of dots
 at one place, is not explained yet.
+
+### A picture that stayed split after the signal came back (2026-12-10)
+
+The owner's test: transmitter into pit mode and out again; sometimes the picture came back split in the middle and
+stayed so, with the signal strong, until the lock happened to be lost. On the capture card, 14 returns from pit
+mode each: the build before 4 stuck (correlation with the locked picture 0.13 - 0.45), this one 0
+(0.95 - 0.97); frames in `fast20/live/pit_aa12`, `pit_aa13`, script `fast20/sh/pitcycle.sh`, `py/pitcmp.py`.
+
+Cause: the lock's levels. A line counted for the levels only within 0.3 of the sync's depth of the ones the lock
+held, and those followed a drift line by line. A lock made on the noise or in the moment the carrier returns holds
+levels that are off by more (seen: sync tip -0.57 MHz held, 0.4 - 0.6 MHz true): the sync edge was still found, on
+93 % of the lines for 1.3 s, but no line counted ever again, so the lock drew nothing and found no field start, and
+the picture stayed on the raster without a lock, wherever that stood. Now twelve lines in a row whose pulse is
+found and whose tip and porch agree with each other give the levels anew (counted in `relevel`). Offline on the
+recording of such a return (`fast20/rec/pit1.bin`, the path that got stuck, `fast20/out/pit/level_fix.png`):
+before, no vertical lock for the remaining 20000 lines; after, levels renewed 220 lines into the lock, vertical
+lock at line 280 (18 ms).
+
+Also: a vertical lock that had been called sure took no reading that was not trusted (a field after the last
+reading and exactly a frame after the one before); it now moves on three readings at the same new place.
+
+### The gain control was given the wrong antenna's amplitude (2026-12-10)
+
+Seen on the capture card after some returns from pit mode: the picture covered in short dashes for about 10 s
+(2 of 14 returns, `fast20/live/pit_aa13/c6.png`). The receiver's log of one: gain 0, the reads 2 - 3 of 127 in
+size, the amplitude given to the gain control 150 and not moving. `aaf_stats` named as the antenna in use the one
+read more since the start; with the radio on A after a long time mostly on B, the gain control saw B's last
+envelope (150, from the moment of clipping when the carrier returned) for as long as B was not read, and took the
+gain down to nothing. Now the antenna in use is the one the radio reads now (the share of B over the last 7 ms),
+and the amplitude given is the two antennas' weighted by that share. The decoded picture is the same byte for
+byte (five recordings).
 
 ### Slot boundaries from four reads (2026-12-10)
 

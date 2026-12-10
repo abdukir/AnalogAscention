@@ -90,7 +90,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
+    aaf_line_cb lcb; float levSc, levBc; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
     int rhist[2][64], rtot[2], rip_ok[2];
     float iq[2][2]; int16_t iqq[2][2]; double iq_r[2], iq_x[2]; int iq_mode, iq_n[2];   // I / Q balance per antenna: Q' = Q + a Q + b I (and x 32768); measured power ratio, correlation
     // phase
@@ -1520,7 +1520,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
     d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vprov = 0; d->v_conf = d->v_altn = d->v_offn = 0; d->vsure = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
     d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
-    d->hits = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
+    d->hits = 0; d->levbad = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
     memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
 }
@@ -1569,6 +1569,21 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // the windows follow the sync tip: 1.4 MHz above it (in turns of a native sample)
         double wtop = ((double)d->S * KF + 1.4) / 22.4; wtop = wtop < 0.03 ? 0.03 : wtop > 0.2 ? 0.2 : wtop;
         const int T1 = (int)(wtop * 65536.0) & ~3; if (abs(T1 - d->T1w) > 96) d->T1w = T1;      // (in steps: the kernel's tables are made for it)
+        d->levbad = 0;
+    } else if (found) {
+        // The levels after a step. They follow a drift line by line, but a line counts only within 0.3 of the sync's
+        // depth of them: when the carrier moves further at once (a transmitter leaving pit mode or changing power:
+        // recording pit1, 2026-12-10) no line counted ever again - the sync was found on 93 % of the lines for 1.3 s,
+        // yet with levels called bad the lock drew nothing and found no field start; the picture stayed on the
+        // raster without a lock, split wherever that stood, until the lock was lost by chance. So: twelve lines in
+        // a row with a pulse whose tip and porch agree with each other give the levels anew. (The vertical
+        // interval's lines do not agree for that long, and noise does not find twelve pulses in a row.)
+        const float gc = d->levSc - d->levBc;
+        if (d->levbad && St - Bp > MHZ(0.5) && fabsf(St - d->levSc) < 0.25f * gc && fabsf(Bp - d->levBc) < 0.25f * gc) {
+            d->levSc += 0.25f * (St - d->levSc); d->levBc += 0.25f * (Bp - d->levBc);
+            if (++d->levbad >= 12) { d->S = d->levSc; d->B = d->Bv = d->levBc; d->g = d->S - d->B; d->levbad = 0; d->st.relevel++; }
+        } else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; }
+        else d->levbad = 0;
     }
     // a sync pulse in the middle of the line before: the vertical interval (seen one line late, no row before the
     // 16th is drawn)
@@ -1610,8 +1625,11 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // field off for a quarter of the time.) On a clean signal every reading is exact and nothing changes.
         int off = d->field_line - 1; if (off > base / 2) off -= base + d->toggle;
         int move = 0;
-        if (d->vsure && !trusted) ;                             // (a sure lock: a stray pulse is nothing)
-        else if (!d->vlock || d->vprov) move = differs || !d->vlock || d->vprov;
+        // (A sure lock used to take no reading that was not trusted. A camera whose fields are all the same length
+        // gives none, yet on a weak signal a line of jitter makes one look trusted and the lock sure: from then on
+        // nothing moved the picture until the lock was lost - the owner's pit mode test, 2026-12-10: the picture
+        // stayed split in the middle with the signal back. Now a sure lock asks for three readings at the new place.)
+        if (!d->vlock || d->vprov) move = differs || !d->vlock || d->vprov;
         else if (off >= -2 && off <= 2) {
             if (d->v_conf < 8) d->v_conf++;
             d->v_altn = 0;
@@ -1622,11 +1640,11 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             const int64_t ga = (int64_t)(d->s_lines - 1) - d->v_alt; int same = 0;
             for (int k = 1; k <= 3 && d->v_altn; k++) if (ga - (int64_t)k * base >= -2 && ga - (int64_t)k * base <= k + 2) same = 1;
             d->v_altn = same ? d->v_altn + 1 : 1; d->v_alt = (int64_t)(d->s_lines - 1);
-            if (d->v_altn >= (d->v_conf >= 3 ? 3 : 2)) move = 1;
+            if (d->v_altn >= (d->vsure || d->v_conf >= 3 ? 3 : 2)) move = 1;
         }
         if (move) {
             if (d->field_line > 201) { d->field_line--; finish_field(d); }
-            d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; d->vprov = 0; d->v_conf = 0; d->v_altn = 0; d->v_offn = 0; if (trusted) d->vsure = 1;
+            d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; d->vprov = 0; d->v_conf = 0; d->v_altn = 0; d->v_offn = 0; d->vsure = trusted;
         }
     }
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
@@ -1919,6 +1937,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
     {   // carrier amplitude per antenna (8 reads)
         const double am = sqrt(amp / 8.0);
         if (ant) { d->st.amp_b += 0.05 * (am - d->st.amp_b); d->st.units_b++; } else d->st.amp_a += 0.05 * (am - d->st.amp_a);
+        d->st.share_b += 0.02 * ((double)ant - d->st.share_b);                 // (which antenna the radio reads now: the last 7 ms)
     }
     d->ph_done = 0;
     if (reset) d->dm_init = 0;
@@ -2166,7 +2185,10 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     st->snr_db = d->tipn2 > 0 && d->g > 0 ? 20 * log10(d->span_g * d->g / sqrt((double)d->tipn2)) : 0;
     st->sc_hz = d->bl_on ? d->bl_dph / (d->L / FS_SLOT) : 0;
     {
-        const uint64_t ub = d->st.units_b, ua = d->st.units > ub ? d->st.units - ub : 0; const int a = ub > ua;   // (the antenna read more)
+        // (The antenna read now. It was the one read more since the start: with the radio on A after an hour mostly on B,
+        // the receiver's gain control was given B's last envelope, 150 from a moment of clipping, for as long as B was
+        // not read - it took the gain to 0 and held it there for 10 s, the reads 2 of 127 in size (box log 2026-12-10).)
+        const int a = d->st.share_b > 0.5;
         st->cn_db_a = d->rip[0] > 0.002f ? -20.0 * log10((double)d->rip[0]) - 3.0 : 0; st->cn_db_b = d->rip[1] > 0.002f ? -20.0 * log10((double)d->rip[1]) - 3.0 : 0;
         for (int i = 0; i < 2; i++) { st->iq_a[i] = d->iq[i][0]; st->iq_b[i] = d->iq[i][1]; st->iq_ratio[i] = d->iq_r[i]; st->iq_corr[i] = d->iq_x[i]; }
         st->cn_db = a ? st->cn_db_b : st->cn_db_a; st->env_a = d->envm[0]; st->env_b = d->envm[1]; st->clip_pct = 100.0 * d->clipq;
