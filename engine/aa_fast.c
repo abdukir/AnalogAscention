@@ -248,6 +248,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
     memset(fq, 0, FQ * sizeof *fq); memset(y720, 16, (size_t)ROWS * COLS); memset(c720, 128, (size_t)ROWS * COLS);
     aaf_set_line_cb(fd, on_line);
+    aaf_prepare(w_colour, w_sharp);                               // (the filter tables of the settings it will be given)
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
@@ -295,8 +296,9 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
 }
 const uint8_t *aa_fast_chroma(void) { return c720 ? &c720[0][0] : NULL; }
 void aa_fast_set_picture(const ardsp_picture_t *p) { w_pic = *p; w_gen++; }
-void aa_fast_set_colour(int on) { w_colour = on != 0; w_gen++; }
-void aa_fast_set_sharpness(int level) { w_sharp = level; w_gen++; }
+// (the new setting's filter tables are worked out here, on the caller's thread, before the decoder is told)
+void aa_fast_set_colour(int on) { w_colour = on != 0; if (f_on) aaf_prepare(w_colour, w_sharp); w_gen++; }
+void aa_fast_set_sharpness(int level) { w_sharp = level; if (f_on) aaf_prepare(w_colour, w_sharp); w_gen++; }
 void aa_fast_set_standard(int mode) { w_std = mode; w_gen++; }
 void aa_fast_set_nosignal(int mode) { w_nosig = mode; w_gen++; }
 

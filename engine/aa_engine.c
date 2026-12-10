@@ -104,7 +104,9 @@ static long futex_op(volatile uint32_t *a, int op, uint32_t v, const struct time
 // again and sleeps only if the word has not moved; the waker makes the work visible, bumps the word, looks whether
 // anybody sleeps. Everything sequentially consistent, so one of the two always sees the other. The sleeps have a
 // 2 ms timeout: the loops still see `running` and do their housekeeping when no frames come.)
-static const struct timespec wake_to = {0, 2000000};
+// (With the lean decoder nothing is ever queued for them: the workers then look every 50 ms, the tracker, for its
+// housekeeping (the stream's watchdog four times a second, the lock once), every 20 ms: at 2 ms the four cost 5 % of a core.)
+static const struct timespec wake_to = {0, 2000000}, wake_to_idle_w = {0, 50000000}, wake_to_idle_t = {0, 20000000};
 static void work_queued(void) {                     // (reader) a block was queued: one sleeping worker, if any
     if (!wake_on_work) return;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -115,7 +117,7 @@ static void wait_for_job(void) {                    // (worker) nothing queued
     const uint32_t w = __atomic_load_n(&job_word, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&job_seq, __ATOMIC_SEQ_CST) >= __atomic_load_n(&head_seq, __ATOMIC_SEQ_CST) && running)
-        futex_op(&job_word, FUTEX_WAIT_PRIVATE, w, &wake_to);
+        futex_op(&job_word, FUTEX_WAIT_PRIVATE, w, fast_dec ? &wake_to_idle_w : &wake_to);
     __atomic_sub_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
 }
 static void block_done(uint64_t j) {                // (worker, or the reader for a fill block) block j is in state 2
@@ -133,7 +135,7 @@ static void wait_for_block(uint64_t t) {            // (tracker) block t is not 
     const uint32_t w = __atomic_load_n(&trk_word, __ATOMIC_SEQ_CST);
     __atomic_store_n(&trk_waiting, 1, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!block_ready(t) && running) futex_op(&trk_word, FUTEX_WAIT_PRIVATE, w, &wake_to);
+    if (!block_ready(t) && running) futex_op(&trk_word, FUTEX_WAIT_PRIVATE, w, fast_dec ? &wake_to_idle_t : &wake_to);
     __atomic_store_n(&trk_waiting, 0, __ATOMIC_SEQ_CST);
 }
 // AA_PMQOS=1: hold the CPU latency request at 0 us while the engine runs (/dev/cpu_dma_latency), so that a core

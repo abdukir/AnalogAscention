@@ -817,8 +817,14 @@ static void pic_apply(aaf_t *d) {
 // burst's start, Hann weighted, the sums made zero (no luma level in the colour); the line's burst the same over
 // 32 slots from the line's anchor slot.
 static const int LS0[8] = {2, 3, 4, 5, 7, 8, 9, 10};
-static void design(aaf_t *d) {
-    const double fsc = d->pal ? 4.43361875 : 3.579545, fs = FS_SLOT * 1e-6;
+// The tables of a standard and setting take 50 ms of a Cortex-A55 to work out (280 thousand cosines): the last few are
+// kept (process-wide, under a lock), and aaf_prepare works out both standards' ahead (aaf_new does, for its first
+// setting; whoever changes the colour or sharpness setting can, on its own thread), so that the first PAL line or a
+// change in the menu does not hold the stream up for that long.
+typedef struct { int ok, pal, colour, sharp; int16_t lco[NPH][8][24], kx[3][8], kz[3][8], cmv[8], smv[8], bcr[32], bci[32], c72, s72; int boff; uint32_t f32; double fsc_slot; } design_t;
+static design_t dkeep[8]; static unsigned dkeep_i; static volatile int dkeep_lock;
+static void design_calc(design_t *k) {
+    const double fsc = k->pal ? 4.43361875 : 3.579545, fs = FS_SLOT * 1e-6;
     enum { NF = 256 };
     static double R[NTL][NTL]; double W[NF], D[NF];
     // The luma filter's target: flat to pe, a raised cosine down to se, nothing at the subcarrier. 17 slots are short
@@ -828,20 +834,20 @@ static void design(aaf_t *d) {
     // and the pass band dipped by 10 % at 1 MHz. Now the low frequencies weigh 30 times more (falling off around
     // 1.2 MHz) and the transition is wider: 2.7 % and 4 ns, flat within 2 % to 1.7 MHz, the subcarrier 4 dB further
     // down (micro/lresp.c in the fast20 notes measures it).
-    const double pe = d->colour ? fsc - 1.58 : 4.2, se = d->colour ? fsc - 0.38 : 5.4;
-    const double boost = 0.12 * (d->sharp - 2);
+    const double pe = k->colour ? fsc - 1.58 : 4.2, se = k->colour ? fsc - 0.38 : 5.4;
+    const double boost = 0.12 * (k->sharp - 2);
     for (int i = 0; i < NF; i++) {
         const double f = (i + 0.5) / NF * 0.5, fm = f * fs, x = M_PI * f, sinc = sin(x) / x;
         if (fm <= pe) { D[i] = (1.0 + boost * (fm / pe) * (fm / pe)) / sinc; W[i] = 1.0 + 30.0 * exp(-(fm / 1.2) * (fm / 1.2)); }
         else if (fm < se) { D[i] = 0.5 * (1 + cos(M_PI * (fm - pe) / (se - pe))) / sinc; W[i] = 0.3; }
-        else { D[i] = 0; W[i] = d->colour && fm < fsc + 0.5 ? 4.0 : 1.0; }
+        else { D[i] = 0; W[i] = k->colour && fm < fsc + 0.5 ? 4.0 : 1.0; }
     }
     double rr[NTL];
     for (int k = 0; k < NTL; k++) { rr[k] = 0; for (int i = 0; i < NF; i++) rr[k] += W[i] * cos(2 * M_PI * (i + 0.5) / NF * 0.5 * k); }
     for (int k = 0; k < NTL; k++) for (int l = 0; l < NTL; l++) R[k][l] = rr[abs(k - l)] + (k == l ? 1e-9 * NF : 0);
     for (int i = 0; i < NTL; i++)                              // Cholesky, in place (lower)
         for (int j = 0; j <= i; j++) { double s = R[i][j]; for (int k = 0; k < j; k++) s -= R[i][k] * R[j][k]; R[i][j] = i == j ? sqrt(s) : s / R[j][j]; }
-    memset(d->lco, 0, sizeof d->lco);
+    memset(k->lco, 0, sizeof k->lco);
     for (int ph = 0; ph < NPH; ph++) for (int j = 0; j < 8; j++) {
         const double dl = 9.0 + PC0 + PXS * (j + ph / 8.0) - LS0[j];        // the pixel's place from the first tap's slot start
         double h[NTL], sum = 0;
@@ -849,31 +855,54 @@ static void design(aaf_t *d) {
         for (int i = 0; i < NTL; i++) { double y = h[i]; for (int k = 0; k < i; k++) y -= R[i][k] * h[k]; h[i] = y / R[i][i]; }
         for (int i = NTL - 1; i >= 0; i--) { double y = h[i]; for (int k = i + 1; k < NTL; k++) y -= R[k][i] * h[k]; h[i] = y / R[i][i]; }
         for (int k = 0; k < NTL; k++) sum += h[k];
-        int isum = 0, imax = 0; int16_t *o = d->lco[ph][j];
+        int isum = 0, imax = 0; int16_t *o = k->lco[ph][j];
         for (int k = 0; k < NTL; k++) { int v = (int)lrint(h[k] / sum * 32768.0); v = v > 32767 ? 32767 : v; o[k] = (int16_t)v; isum += v; if (abs(v) > abs(o[imax])) imax = k; }
         { const int v = o[imax] + 32768 - isum; o[imax] = (int16_t)(v > 32767 ? 32767 : v); }      // (the level exact)
     }
     // colour cells and burst
-    d->fsc_slot = fsc / fs; d->f32 = (uint32_t)llrint(d->fsc_slot * 4294967296.0);
+    k->fsc_slot = fsc / fs; k->f32 = (uint32_t)llrint(k->fsc_slot * 4294967296.0);
     {
         double wr[18], wi[18], ww[18], sw = 0, sr = 0, si = 0;
-        for (int q = 0; q < 18; q++) { const double x = q + 0.5 - 9, wn = 0.5 * (1 + cos(2 * M_PI * x / 18)), th = 2 * M_PI * d->fsc_slot * x; ww[q] = wn; wr[q] = wn * cos(th); wi[q] = -wn * sin(th); sw += wn; sr += wr[q]; si += wi[q]; }
-        memset(d->kx, 0, sizeof d->kx); memset(d->kz, 0, sizeof d->kz);
-        for (int q = 0; q < 18; q++) { d->kx[q >> 3][q & 7] = (int16_t)lrint((wr[q] - ww[q] * sr / sw) * 2 / sw * 32768.0); d->kz[q >> 3][q & 7] = (int16_t)lrint((wi[q] - ww[q] * si / sw) * 2 / sw * 32768.0); }
-        for (int m = 0; m < 8; m++) { d->cmv[m] = (int16_t)lrint(32767.0 * cos(2 * M_PI * d->fsc_slot * 9 * m)); d->smv[m] = (int16_t)lrint(32767.0 * sin(2 * M_PI * d->fsc_slot * 9 * m)); }
+        for (int q = 0; q < 18; q++) { const double x = q + 0.5 - 9, wn = 0.5 * (1 + cos(2 * M_PI * x / 18)), th = 2 * M_PI * k->fsc_slot * x; ww[q] = wn; wr[q] = wn * cos(th); wi[q] = -wn * sin(th); sw += wn; sr += wr[q]; si += wi[q]; }
+        memset(k->kx, 0, sizeof k->kx); memset(k->kz, 0, sizeof k->kz);
+        for (int q = 0; q < 18; q++) { k->kx[q >> 3][q & 7] = (int16_t)lrint((wr[q] - ww[q] * sr / sw) * 2 / sw * 32768.0); k->kz[q >> 3][q & 7] = (int16_t)lrint((wi[q] - ww[q] * si / sw) * 2 / sw * 32768.0); }
+        for (int m = 0; m < 8; m++) { k->cmv[m] = (int16_t)lrint(32767.0 * cos(2 * M_PI * k->fsc_slot * 9 * m)); k->smv[m] = (int16_t)lrint(32767.0 * sin(2 * M_PI * k->fsc_slot * 9 * m)); }
     }
     {
         const int n = 32; const double c = 6.55 * US; const int o = (int)floor(c) - n / 2;
         double wr[32], wi[32], ww[32], sw = 0, sr = 0, si = 0;
         for (int t = 0; t < n; t++) {
-            const double x = o + t + 0.5 - c, wn = fabs(x) < n / 2.0 ? 0.5 * (1 + cos(2 * M_PI * x / n)) : 0, th = 2 * M_PI * d->fsc_slot * (o + t + 0.5);
+            const double x = o + t + 0.5 - c, wn = fabs(x) < n / 2.0 ? 0.5 * (1 + cos(2 * M_PI * x / n)) : 0, th = 2 * M_PI * k->fsc_slot * (o + t + 0.5);
             ww[t] = wn; wr[t] = wn * cos(th); wi[t] = -wn * sin(th); sw += wn; sr += wr[t]; si += wi[t];
         }
-        for (int t = 0; t < n; t++) { d->bcr[t] = (int16_t)lrint((wr[t] - ww[t] * sr / sw) * 2 / sw * 32768.0); d->bci[t] = (int16_t)lrint((wi[t] - ww[t] * si / sw) * 2 / sw * 32768.0); }
-        d->boff = o;
+        for (int t = 0; t < n; t++) { k->bcr[t] = (int16_t)lrint((wr[t] - ww[t] * sr / sw) * 2 / sw * 32768.0); k->bci[t] = (int16_t)lrint((wi[t] - ww[t] * si / sw) * 2 / sw * 32768.0); }
+        k->boff = o;
     }
-    d->c72 = (int16_t)lrint(32767.0 * cos(2 * M_PI * d->fsc_slot * 72)); d->s72 = (int16_t)lrint(32767.0 * sin(2 * M_PI * d->fsc_slot * 72));
+    k->c72 = (int16_t)lrint(32767.0 * cos(2 * M_PI * k->fsc_slot * 72)); k->s72 = (int16_t)lrint(32767.0 * sin(2 * M_PI * k->fsc_slot * 72));
+    k->ok = 1;
+}
+static void design_for(int pal, int colour, int sharp, design_t *k) {
+    while (__atomic_exchange_n(&dkeep_lock, 1, __ATOMIC_ACQUIRE)) ;
+    for (int i = 0; i < 8; i++) if (dkeep[i].ok && dkeep[i].pal == pal && dkeep[i].colour == colour && dkeep[i].sharp == sharp) { *k = dkeep[i]; __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE); return; }
+    __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE);
+    memset(k, 0, sizeof *k); k->pal = pal; k->colour = colour; k->sharp = sharp; design_calc(k);
+    while (__atomic_exchange_n(&dkeep_lock, 1, __ATOMIC_ACQUIRE)) ;
+    dkeep[dkeep_i++ & 7] = *k;
+    __atomic_store_n(&dkeep_lock, 0, __ATOMIC_RELEASE);
+}
+void aaf_prepare(int colour, int sharpness) {
+    design_t *k = malloc(sizeof *k); if (!k) return;
+    colour = colour != 0; sharpness = sharpness < 0 ? 0 : sharpness > 7 ? 7 : sharpness;
+    design_for(0, colour, sharpness, k); design_for(1, colour, sharpness, k);
+    free(k);
+}
+static void design(aaf_t *d) {
+    design_t *k = malloc(sizeof *k); if (!k) return;
+    design_for(d->pal, d->colour, d->sharp, k);
+    memcpy(d->lco, k->lco, sizeof d->lco); memcpy(d->kx, k->kx, sizeof d->kx); memcpy(d->kz, k->kz, sizeof d->kz); memcpy(d->cmv, k->cmv, sizeof d->cmv); memcpy(d->smv, k->smv, sizeof d->smv);
+    memcpy(d->bcr, k->bcr, sizeof d->bcr); memcpy(d->bci, k->bci, sizeof d->bci); d->c72 = k->c72; d->s72 = k->s72; d->boff = k->boff; d->f32 = k->f32; d->fsc_slot = k->fsc_slot;
     d->tab_pal = d->pal; d->tab_colour = d->colour; d->tab_sharp = d->sharp;
+    free(k);
 }
 
 // ---------------------------------------------------------------- luma
@@ -1770,6 +1799,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
     memset(d->field, 16, sizeof d->field); memset(d->fieldc, 128, sizeof d->fieldc);
+    aaf_prepare(d->colour, d->sharp);                            // (both standards' tables: see design)
     pic_apply(d); design(d);
     return d;
 }

@@ -46,6 +46,9 @@ void aaf_set_half(aaf_t *d, int on);
 // hardly changes, with the fields before. Takes out colour speckle (noise, fine luma detail read as colour).
 void aaf_set_csmooth(aaf_t *d, int on);
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb);
+// The filter tables of both standards for a colour and sharpness setting, worked out ahead (50 ms each on a
+// Cortex-A55; any thread): the decoder then takes them from a store instead of holding the stream up for it.
+void aaf_prepare(int colour, int sharpness);
 // For the engine's hold on the radio, as ardsp gives them (ardsp.h: ardsp_line_timing, ardsp_hole); these three may be
 // called from another thread. Line timing: the start of the tracker's last line on the radio's cycle counter (the
 // units' stamps, made 64-bit), cycles a line, the line's number in its field (-1: no vertical lock); returns 0 while
