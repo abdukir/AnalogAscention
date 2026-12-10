@@ -101,6 +101,42 @@ first unit with one; the highlight curve's fit is kept instead of being redone a
 the fields differ from the build before in at most a few bytes after a lock (0 .. 46 of 450 000 in two live
 recordings), and the NTSC recording's checksum is unchanged.
 
+### Without a lock: snow, not grey (2026-12-10)
+
+The owner saw the screen flash flat grey on an empty channel and asked that a fading signal keep showing its noisy
+picture. Until then the fast decoder painted grey rows whenever it had no line lock or no vertical lock, and it gave
+a lock up after 24 lines without a sync pulse (1.5 ms). Now:
+
+- Without a lock the rows show the demodulated signal on a free-running raster, as the classic decoder and an analog
+  receiver do: snow on an empty channel, a black-and-white picture when a signal is there but its sync is not found.
+  The raster carries on from the lost lock's line timing and row, so the picture stays where it was.
+- A lock that has held for 4000 lines rides out 200 lines without a sync pulse (13 ms) before it is given up.
+- A new lock draws its lines at once on the raster's rows, before the first vertical sync is seen, once 40 of its
+  sync pulses were found and its levels hold. A lock made by noise does not get that far: it ends at its 48th line
+  if fewer than 20 had a pulse, and the timeline searches wait for the 40 pulses.
+- The vertical lock takes a reading within two lines of the field's start as agreeing, and moves only for two
+  readings at the same new place (three once readings have agreed three times). Before, any two disagreeing readings
+  in a row moved the picture: recording pR1 (7 dB C/N) sat half a field off in a quarter of its fields and now holds.
+
+Checked: 64 recordings, 62 lock with no lock losses (the two empty-channel ones do not lock); NEON equals the C
+reference on the box for t1, p5, j1 and the empty channel; app tests unchanged, 0 failed. Decode time on the box
+(governor fixed, best of 3): empty channel 76.6 us a frame (52.5 before, with grey rows), t1 87.8, p5 90.6, j1 125.1.
+Capture card, VTX moved off the channel: snow under the NO SIGNAL panel.
+
+Still open here: on a weak signal the fast picture is black and white and more speckled than the classic's (no click
+repair, wider luma filter), and the noise-made locks on an empty channel still cost time (live 143 us a frame before
+the early end of such locks; not measured again after it).
+
+### Slot boundaries from four reads (2026-12-10)
+
+The phase at a slot boundary was taken on a straight line between the two reads around it. For the colour subcarrier
+that gives a gain that depends on the slot (PAL carrier 3.4 dB low) and aliases at 2.6, 1.3, 3.0 and 0.7 MHz at
+-14 dB in all: the diagonal hatch in coloured areas. The boundary now takes four reads, with weights fitted per
+standard (tables GI*, `AAF_INTERP=0` gives the straight line back, bit for bit). On the decoder's own tables with a
+synthetic carrier: PAL aliases -14.4 -> -28.5 dB, NTSC -15.6 -> -44.4 dB. On recording RO1: burst noise 0.078 ->
+0.033, cell noise 10.2 -> 5.7; the luma peaks at 2.60 and 2.95 MHz in a coloured area fall (3.88 -> 3.36, 3.35 ->
+2.04 rms units) but the luma above 1.5 MHz is still about twice the classic's. Cost on the box: +7.8 us a frame.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, both builds.

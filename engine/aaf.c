@@ -90,7 +90,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; int nosig, ns_row, ns_tog, ns_on; double ns_next; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
+    aaf_line_cb lcb; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
     int rhist[2][64], rtot[2], rip_ok[2];
     float iq[2][2]; int16_t iqq[2][2]; double iq_r[2], iq_x[2]; int iq_mode, iq_n[2];   // I / Q balance per antenna: Q' = Q + a Q + b I (and x 32768); measured power ratio, correlation
     // phase
@@ -115,6 +115,7 @@ struct aaf {
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
     int tl_stale;                       // units went by without a line lock: the reads' phase was not followed
+    int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
     uint64_t last_first2; int vsure, vdbg;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
     // the line being drawn
@@ -168,8 +169,99 @@ static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOT
 static int16_t SLq[U]; static uint8_t Rq[U], ktab[125][8], NofD[125]; static int tabs_done;
 static int16_t KM[125][8] AL16;         // -1 where a burst's step is the longer of its two lengths, by its first read's phase
 static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m2[133]; static uint8_t G_k[133], G_kg[133];
+// The phase at a slot boundary from the reads around it, as weights on three steps (Q15), three sets: 0 the straight
+// line between the two reads next to it (one weight, the others 0), 1 and 2 four reads, for NTSC and PAL.
+//   GI0: the boundary after a burst's first read, on its steps 0, 1, 2 (by the first read's phase);
+//   GIN: the boundary after read i = 1 .. 5, on the steps i - 1, i, i + 1 (by read i's phase);
+//   GI6: the boundary after read 6, on the steps 5, 6 and the gap's (by read 6's phase);
+//   GI8: the boundary before the next burst, on step 6, the gap's and the next burst's first (by read 7's phase);
+//   GIH: the empty slot, on the same three.
+// Why four reads: a step is the mean of the video over 45, 89 or 134 ns, and a straight phase between two reads
+// keeps that mean for every slot the step touches. At the colour subcarrier (a period of 226 or 279 ns) that is a
+// gain that changes from slot to slot with the pattern of the steps: the carrier came out 3.4 dB low, and 14 % of
+// it (-17 dB) at other frequencies, most at fsc - 1.85 and fsc - 3.14 MHz, in the picture as a hatch on coloured
+// areas. Four reads with weights that are exact for a constant frequency and fitted to the band and the carrier:
+// -36 dB (PAL), -47 dB (NTSC), the carrier 0.2 dB low (py/zoh_sim3.py in the fast20 notes; micro/gitab.c checks
+// these tables against it).
+static int16_t GI0[3][3][133], GIN[3][3][133], GI6[3][3][133], GI8[3][3][133], GIH[3][3][133];
 static int16_t CT[66];
 static inline int kk(int dl) { return dl < 82 ? 1 : 2; }
+// Weights c on K reads at pos (native samples) for the phase at b: sum c = 1, sum c pos = b (exact for a constant
+// frequency), the rest by least squares over 0 .. 5.8 MHz with 60 times the weight around the subcarrier, a little on
+// the weights' own size (lam0: noise). fsc 0: the straight line between the two reads around b.
+static void gi_weights(const double *pos, int K, double b, double fsc, double lam0, double *c) {
+    int j = 1; while (j < K - 1 && pos[j] < b) j++;
+    for (int i = 0; i < K; i++) c[i] = 0;
+    c[j - 1] = (pos[j] - b) / (pos[j] - pos[j - 1]); c[j] = (b - pos[j - 1]) / (pos[j] - pos[j - 1]);
+    if (fsc <= 0 || K < 3) return;
+    enum { NFQ = 96, ND = 2 };
+    double N[ND][4] = {{0}}, M[ND][ND] = {{0}}, rhs[ND] = {0}, sw = 0; const int nd = K - 2;
+    for (int v = 0; v < nd; v++) for (int a = 0; a < 3; a++) {     // (second differences: nothing for a line)
+        double q = 1; for (int o = 0; o < 3; o++) if (o != a) q *= pos[v + a] - pos[v + o];
+        N[v][v + a] = 1.0 / q;
+    }
+    for (int i = 0; i < NFQ; i++) {
+        const double f = (i + 0.5) / NFQ * 5.8, w = 1.0 + 60.0 * exp(-((f - fsc) / 0.45) * ((f - fsc) / 0.45)), om = 2 * M_PI * f / 22.4;
+        double r0r = -1, r0i = 0, er[ND] = {0}, ei[ND] = {0};
+        for (int k = 0; k < K; k++) { const double cr = cos(om * (pos[k] - b)), si = sin(om * (pos[k] - b)); r0r += c[k] * cr; r0i += c[k] * si; for (int v = 0; v < nd; v++) { er[v] += N[v][k] * cr; ei[v] += N[v][k] * si; } }
+        for (int v = 0; v < nd; v++) { rhs[v] -= w * (er[v] * r0r + ei[v] * r0i); for (int u = 0; u < nd; u++) M[v][u] += w * (er[v] * er[u] + ei[v] * ei[u]); }
+        sw += w;
+    }
+    const double lam = lam0 * sw;
+    for (int v = 0; v < nd; v++) for (int u = 0; u < nd; u++) { double nn = 0; for (int k = 0; k < K; k++) nn += N[v][k] * N[u][k]; M[v][u] += lam * nn; }
+    for (int v = 0; v < nd; v++) { double nc = 0; for (int k = 0; k < K; k++) nc += N[v][k] * c[k]; rhs[v] -= lam * nc; }
+    double s[ND] = {0};
+    if (nd == 1) s[0] = rhs[0] / M[0][0];
+    else { const double det = M[0][0] * M[1][1] - M[0][1] * M[1][0]; s[0] = (rhs[0] * M[1][1] - rhs[1] * M[0][1]) / det; s[1] = (M[0][0] * rhs[1] - M[1][0] * rhs[0]) / det; }
+    for (int k = 0; k < K; k++) for (int v = 0; v < nd; v++) c[k] += N[v][k] * s[v];
+}
+// three weights (on steps of ks native samples) to Q15, their sum over the steps' lengths kept at x (the boundary's
+// distance from the read the phase is counted from): a constant frequency stays constant
+static void gi_q15(const double *w, const int *ks, double x, int16_t (*T)[133], int n) {
+    int q[3], sum = 0, adj = -1;
+    for (int i = 0; i < 3; i++) { q[i] = (int)lrint(w[i] * 32768.0); sum += q[i] * ks[i]; if (ks[i] == 1 && (adj < 0 || fabs(w[i]) > fabs(w[adj]))) adj = i; }
+    if (adj >= 0) q[adj] += (int)lrint(x * 32768.0) - sum;
+    for (int i = 0; i < 3; i++) T[i][n] = (int16_t)(q[i] > 32767 ? 32767 : q[i] < -32768 ? -32768 : q[i]);
+}
+static void gi_tables(void) {
+    static const double FSC[3] = {0, 3.579545, 4.43361875};
+    for (int set = 0; set < 3; set++) for (int n = 0; n < 133; n++) {
+        const int d = (12 * n) % 125, km = kk((d + 82) % 125), k0 = kk(d), dn = (d + 43) % 125, k1 = kk(dn), k2 = kk((dn + 43) % 125);
+        const double x = (dn - OP) / 125.0; double c[4], w[3];
+        if (!set) {                                                // (exactly what the one weight was)
+            const double e = G_ce[n] / 32768.0, e6 = G_ce6[n] / 32768.0, e8 = G_ce8[n] / 32768.0;
+            GI0[0][0][n] = x < 0 ? G_ce[n] : 0; GI0[0][1][n] = x < 0 ? 0 : G_ce[n]; GI0[0][2][n] = 0;
+            GIN[0][0][n] = 0; GIN[0][1][n] = x < 0 ? G_ce[n] : 0; GIN[0][2][n] = x < 0 ? 0 : G_ce[n];
+            GI6[0][0][n] = 0; GI6[0][1][n] = x < 0 ? G_ce6[n] : 0; GI6[0][2][n] = x < 0 ? 0 : G_ce6[n];
+            GI8[0][0][n] = 0; GI8[0][1][n] = G_ce8[n] < 0 ? G_ce8[n] : 0; GI8[0][2][n] = G_ce8[n] < 0 ? 0 : G_ce8[n];
+            GIH[0][0][n] = 0; GIH[0][1][n] = G_h7a[n]; GIH[0][2][n] = G_h7b[n];
+            (void)e; (void)e6; (void)e8;
+            continue;
+        }
+        // after read i (phase d), next to read i + 1: reads i - 1 .. i + 2, the phase counted from read i + 1
+        { const double pos[4] = {-km, 0, k0, k0 + k1}; const int ks[3] = {km, k0, k1}; gi_weights(pos, 4, k0 + x, FSC[set], 0.01, c); w[0] = -c[0]; w[1] = -(c[0] + c[1]); w[2] = c[3]; gi_q15(w, ks, x, GIN[set], n); }
+        // after the burst's first read: reads 0 .. 3, from read 1
+        { const double pos[4] = {0, k0, k0 + k1, k0 + k1 + k2}; const int ks[3] = {k0, k1, k2}; gi_weights(pos, 4, k0 + x, FSC[set], 0.01, c); w[0] = -c[0]; w[1] = c[2] + c[3]; w[2] = c[3]; gi_q15(w, ks, x, GI0[set], n); }
+        // after read 6: reads 5, 6, 7 and the next burst's first
+        { const int kg = (dn + 336) / 125; const double pos[4] = {-km, 0, k0, k0 + kg}; const int ks[3] = {km, k0, kg}; gi_weights(pos, 4, k0 + x, FSC[set], 0.01, c); w[0] = -c[0]; w[1] = -(c[0] + c[1]); w[2] = c[3]; gi_q15(w, ks, x, GI6[set], n); }
+        // d as read 7's phase: reads 6, 7, the next burst's first two, from its first; the boundary before that burst
+        // and the one a slot earlier, in the gap
+        {
+            const int kg = (d + 336) / 125, d0n = (d + 336) % 125, k0n = kk(d0n); const double x8 = (d0n - OP) / 125.0, pos[4] = {-km, 0, kg, kg + k0n}; const int ks[3] = {km, kg, k0n};
+            double m[4], w8[3], wh[3];
+            gi_weights(pos, 4, kg + x8, FSC[set], 0.01, c); w8[0] = -c[0]; w8[1] = -(c[0] + c[1]); w8[2] = c[3]; gi_q15(w8, ks, x8, GI8[set], n);
+            // (the middle of a gap of 134 ns from reads on both sides, at a carrier with a period of 226 ns: where the
+            // fit wants weights near 1 and beyond - noise times that, and past the Q15 range - it is held back)
+            for (double lam = 0.01; ; lam *= 1.5) {
+                double big = 0;
+                gi_weights(pos, 4, kg + x8 - 1.344, FSC[set], lam, m);
+                for (int i = 0; i < 3; i++) { wh[i] = GI8[set][i][n] / 32768.0 - (i == 0 ? -m[0] : i == 1 ? -(m[0] + m[1]) : m[3]); if (fabs(wh[i]) > big) big = fabs(wh[i]); }
+                if (big <= 0.8 || lam > 100) break;
+            }
+            gi_q15(wh, ks, 1.344, GIH[set], n);
+        }
+    }
+}
 static void tabs_init(void) {
     if (tabs_done) return;
     for (int q = 0; q < U; q++) { SLq[q] = (int16_t)(q + q / 8); Rq[q] = (uint8_t)((168 * SLq[q]) % 125); }
@@ -192,6 +284,7 @@ static void tabs_init(void) {
         const double cb = x8 > 0 ? x8 / 125.0 : 0.0;
         G_h7a[n] = (int16_t)lrint((1.344 - cb) / kg * 32768.0); G_h7b[n] = (int16_t)lrint(cb / k0n * 32768.0);
     }
+    gi_tables();
     for (int i = 0; i < 66; i++) CT[i] = (int16_t)lrint(32767.0 * cos(2 * M_PI * i / 64.0));
     tabs_done = 1;
 }
@@ -628,9 +721,12 @@ static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, in
         int16_t q = (int16_t)(qdmulh(A[6], G_c6h[n7]) + qdmulh(an, G_cnh[n7])); if (q > 12287) q = 12287;
         const int16_t T3 = (int16_t)(q * 2 - 8192);
         A[7] = (int16_t)(T3 + ((A7r - T3) & 16383));
-        for (int i = 0; i < 7; i++) { const int16_t c = (i < 6 ? G_ce : G_ce6)[ix[i]]; e[i] = qdmulh(c, c < 0 ? A[i] : A[i + 1]); }
-        const int16_t c8 = G_ce8[n7], e8 = qdmulh(c8, c8 < 0 ? A[7] : an);
-        const int16_t hp = (int16_t)(qdmulh(A[7], G_h7a[n7]) + qdmulh(an, G_h7b[n7]));
+        const int16_t (*const g0)[133] = GI0[d->iset], (*const gn)[133] = GIN[d->iset], (*const g6)[133] = GI6[d->iset], (*const g8)[133] = GI8[d->iset], (*const gh)[133] = GIH[d->iset];
+        e[0] = (int16_t)(qdmulh(A[0], g0[0][ix[0]]) + qdmulh(A[1], g0[1][ix[0]]) + qdmulh(A[2], g0[2][ix[0]]));
+        for (int i = 1; i < 6; i++) e[i] = (int16_t)(qdmulh(A[i - 1], gn[0][ix[i]]) + qdmulh(A[i], gn[1][ix[i]]) + qdmulh(A[i + 1], gn[2][ix[i]]));
+        e[6] = (int16_t)(qdmulh(A[5], g6[0][ix[6]]) + qdmulh(A[6], g6[1][ix[6]]) + qdmulh(A[7], g6[2][ix[6]]));
+        const int16_t e8 = (int16_t)(qdmulh(A[6], g8[0][n7]) + qdmulh(A[7], g8[1][n7]) + qdmulh(an, g8[2][n7]));
+        const int16_t hp = (int16_t)(qdmulh(A[6], gh[0][n7]) + qdmulh(A[7], gh[1][n7]) + qdmulh(an, gh[2][n7]));
         F[0][m] = (int16_t)(A[0] + e[0] - e8p);
         for (int i = 1; i < 7; i++) F[i][m] = (int16_t)(A[i] + e[i] - e[i - 1]);
         F[7][m] = (int16_t)(A[7] + e8 - e[6] - hp); F[8][m] = hp;
@@ -659,10 +755,14 @@ KRN void demod_neon(const aaf_t *d, const int16_t (*P)[8], int n0, int p0n, int 
     q = vminq_s16(q, vdupq_n_s16(12287));
     const int16x8_t T3 = vsubq_s16(vshlq_n_s16(q, 1), vdupq_n_s16(8192));
     A[7] = vaddq_s16(T3, vandq_s16(vsubq_s16(A7r, T3), vdupq_n_s16(16383)));
+    const int16_t (*const g0)[133] = GI0[d->iset], (*const gn)[133] = GIN[d->iset], (*const g6)[133] = GI6[d->iset], (*const g8)[133] = GI8[d->iset], (*const gh)[133] = GIH[d->iset];
+#define E3(a, b, c, T, n) vaddq_s16(vaddq_s16(vqdmulhq_s16(a, vld1q_s16(T[0] + (n))), vqdmulhq_s16(b, vld1q_s16(T[1] + (n)))), vqdmulhq_s16(c, vld1q_s16(T[2] + (n))))
+    e[0] = E3(A[0], A[1], A[2], g0, ix[0]);
 #pragma GCC unroll 8
-    for (int i = 0; i < 7; i++) { const int16x8_t c = vld1q_s16((i < 6 ? G_ce : G_ce6) + ix[i]); e[i] = vqdmulhq_s16(c, vbslq_s16(vcltzq_s16(c), A[i], A[i + 1])); }
-    const int16x8_t c8 = vld1q_s16(G_ce8 + n7), e8 = vqdmulhq_s16(c8, vbslq_s16(vcltzq_s16(c8), A[7], wx0));
-    const int16x8_t hp = vaddq_s16(vqdmulhq_s16(A[7], vld1q_s16(G_h7a + n7)), vqdmulhq_s16(wx0, vld1q_s16(G_h7b + n7)));
+    for (int i = 1; i < 6; i++) e[i] = E3(A[i - 1], A[i], A[i + 1], gn, ix[i]);
+    e[6] = E3(A[5], A[6], A[7], g6, ix[6]);
+    const int16x8_t e8 = E3(A[6], A[7], wx0, g8, n7), hp = E3(A[6], A[7], wx0, gh, n7);
+#undef E3
     vst1q_s16(F[0], vsubq_s16(vaddq_s16(A[0], e[0]), vextq_s16(e8p, e8, 7)));
 #pragma GCC unroll 8
     for (int i = 1; i < 7; i++) vst1q_s16(F[i], vsubq_s16(vaddq_s16(A[i], e[i]), e[i - 1]));
@@ -683,7 +783,10 @@ HOT static void demod_fix(const aaf_t *d, const int16_t (*P)[8], int m, int d0, 
     if (!hole) { const int T = (int)lrint(A7) - 8192, raw = (uint16_t)(P[7][m] + kg * T1 - p0n) >> 2; A7 = T + ((raw - T) & 16383); }
     const double r7 = A7 / kg;
     const int x5 = d6 - OP, x6 = d7 - OP, x8 = d0n - OP;
-    const double e5 = x5 / 125.0 * (x5 < 0 ? r5 : r6), e6 = x6 / 125.0 * (x6 < 0 ? r6 : r7), pb8 = (d7 + 168 - OP) / 125.0 * r7, e8n = x8 / 125.0 * (x8 < 0 ? r7 : r0n);
+    // (the boundary after read 5 as the kernel left it in row 5; from there on the straight line: this gap is not the tables')
+    const int n5 = NofD[d5];
+    const double e5 = d->iset ? (double)(int16_t)(qdmulh(st_a(P, m, 4, T1, d0), GIN[d->iset][0][n5]) + qdmulh(A5, GIN[d->iset][1][n5]) + qdmulh(A6, GIN[d->iset][2][n5])) : x5 / 125.0 * (x5 < 0 ? r5 : r6);
+    const double e6 = x6 / 125.0 * (x6 < 0 ? r6 : r7), pb8 = (d7 + 168 - OP) / 125.0 * r7, e8n = x8 / 125.0 * (x8 < 0 ? r7 : r0n);
     const int16_t old = e8[m];
     F[6][m] = sat16(lrint(A6 + e6 - e5)); F[7][m] = sat16(lrint(pb8 - e6)); F[8][m] = sat16(lrint((A7 + e8n - pb8) * 168.0 / (G - 168)));
     e8[m] = sat16(lrint(e8n));
@@ -743,8 +846,9 @@ static inline int32_t ssq(const int16_t *p, int n, int m) {
 }
 static inline float fmean(const aaf_t *d, int64_t a, int64_t b) { return d->foff - (float)ssum(slot(d, a), (int)(b - a)) / (float)(b - a); }
 static inline void fb_room(aaf_t *d, int need) {
-    if (d->locked ? d->fb_n <= FB_KEEP : d->fb_n + need <= FB_N) return;
-    int keep = d->locked ? FB_KEEP : FB_N / 2;
+    const int kl = d->vlock ? FB_KEEP : 3 * FB_KEEP;
+    if (d->locked ? d->fb_n <= kl : d->fb_n + need <= FB_N) return;
+    int keep = d->locked ? kl : FB_N / 2;
     if (keep > d->fb_n) keep = d->fb_n;
     memmove(d->fb, d->fb + d->fb_n - keep, (size_t)keep * sizeof(int16_t));
     d->fb_n0 += d->fb_n - keep; d->fb_n = keep;
@@ -1413,8 +1517,9 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
     d->pal = bestpal; d->Lnom = (bestpal ? 64.0 : 63.5555556) * US; d->L = d->Lnom;
     d->S = bS; d->B = d->Bv = bB; d->g = bS - bB;
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
-    d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vsure = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
+    d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vprov = 0; d->v_conf = d->v_altn = d->v_offn = 0; d->vsure = 0; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
     d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
+    d->hits = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
     memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
 }
@@ -1438,8 +1543,18 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         const float a = d->fast ? 0.5f : 0.15f, b = d->fast ? 0.02f : 0.002f;
         d->ls += (double)(a * err); ls += (double)(a * err); d->L += (double)(b * err);
         if (d->L < d->Lnom * 0.997) d->L = d->Lnom * 0.997; else if (d->L > d->Lnom * 1.003) d->L = d->Lnom * 1.003;
-        d->miss = 0; if (d->fast) d->fast--; d->st.hsyncs++;
-    } else if (++d->miss > 24) { d->locked = 0; d->vlock = 0; d->st.lock_losses++; d->ln_emit = d->ln_cuse = 0; return; }
+        d->miss = 0; if (d->fast) d->fast--; d->st.hsyncs++; d->hits++;
+    } else d->miss++;
+    if (d->miss > (d->age > 4000 ? 200 : 24) || (d->age == 48 && d->hits < 20)) {
+        // (A lock that has held for a quarter of a second rides out 200 lines without a sync pulse, 13 ms, the lines
+        // drawn where the flywheel puts them; a fresh one, which noise can make, 24 as before, and it ends at its
+        // 48th line if fewer than 20 of them had a pulse: on noise one line in five has, at 7 dB C/N three in four.) Lost: the raster
+        // without a lock (nosig_run) goes on from this line, in step with the picture that was there.
+        d->ns_on = 1; d->ns_t = lsi; d->ns_L = d->L; d->ns_row = d->vlock ? d->field_line - d->toggle : 0; d->ns_tog = d->vlock ? d->toggle : 0;
+        if (d->ns_row < 0) d->ns_row = 0;
+        d->ns_pal = d->pal; d->ns_lev = d->age > 4000 && d->g > MHZ(0.3); d->ns_lev_end = n0 + (int64_t)(2.0e6 * US);
+        d->locked = 0; d->vlock = 0; d->vprov = 0; d->st.lock_losses++; d->ln_emit = d->ln_cuse = 0; return;
+    }
     if (d->age < 1000000) d->age++;
     const int64_t a = (int64_t)floor(ls);
     // levels: sync tip, back porch (not on the vertical interval's lines, whose porch is at sync level)
@@ -1466,6 +1581,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         clear = !midp && d->found_prev;
     }
     const int base = d->pal ? 312 : 262;
+    if (!d->vlock && d->ns_on && !d->fast && d->levq > 0.5f && d->ns_pal == d->pal) {
+        // The picture at once: a lock whose lines and levels hold draws its lines on the rows the raster without a
+        // lock was at (after a fade: where the picture was), until the first vertical sync says where a field starts.
+        long k = lrint((lsi - d->ns_t) / d->ns_L); int row = d->ns_row + (int)(k < -400 ? -400 : k > 400 ? 400 : k), tog = d->ns_tog;
+        while (row < 0) { tog ^= 1; row += base + tog; }
+        while (row >= base + tog) { row -= base + tog; tog ^= 1; }
+        d->field_line = row; d->toggle = tog; d->vlock = 1; d->vprov = 1; d->vsure = 0; d->mp_mis = 0; d->ns_on = 0;
+    }
     if (midp && d->mp_quiet >= 100 && d->mp_prevclear && !d->fast) {              // the line before was a field's first
         // (As ardsp's vertical anchor: noise makes such pulses anywhere. A reading is trusted when it comes a field
         // after the last one and exactly a frame after the one before that; the first trusted one that agrees makes
@@ -1477,13 +1600,33 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
         const int differs = d->field_line != 1 || (good && d->toggle != want);
         if (d->vdbg) fprintf(stderr, "vfirst line %llu: gap %lld gap2 %lld trusted %d | field line %d toggle %d want %d, lock %d sure %d mis %d\n", (unsigned long long)d->s_lines, (long long)gap, (long long)gap2, trusted, d->field_line, d->toggle, want, d->vlock, d->vsure, d->mp_mis);
+        // On a weak signal the pulse is found a line or two early or late (noise before it, its first pulses missed)
+        // and noise makes pulses anywhere in the field. So, once there is a lock: a reading within two lines of the
+        // field's start agrees with it (the same offset three times in a row moves the count by it); one elsewhere
+        // counts only with a second at the same place one to three fields later, a third if readings have agreed
+        // with the lock three times or more; a reading that agrees forgets them. (Until 2026-12-10 any reading in
+        // the first four fields and any two disagreeing ones in a row moved the picture: at 7 dB C/N it sat half a
+        // field off for a quarter of the time.) On a clean signal every reading is exact and nothing changes.
+        int off = d->field_line - 1; if (off > base / 2) off -= base + d->toggle;
+        int move = 0;
         if (d->vsure && !trusted) ;                             // (a sure lock: a stray pulse is nothing)
-        else if (differs) {
-            if (!d->vlock || d->fields < 4 || ++d->mp_mis >= 2) {
-                if (d->field_line > 201) { d->field_line--; finish_field(d); }
-                d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; if (trusted) d->vsure = 1;
-            }
-        } else { d->mp_mis = 0; d->vlock = 1; if (trusted) d->vsure = 1; }
+        else if (!d->vlock || d->vprov) move = differs || !d->vlock || d->vprov;
+        else if (off >= -2 && off <= 2) {
+            if (d->v_conf < 8) d->v_conf++;
+            d->v_altn = 0;
+            if (off) { if (off == d->v_off) { if (++d->v_offn >= 3) move = 1; } else { d->v_off = off; d->v_offn = 1; } } else d->v_offn = 0;
+            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted) d->mp_mis = 0;
+            if (!off && trusted && d->toggle == want) d->vsure = 1;
+        } else {
+            const int64_t ga = (int64_t)(d->s_lines - 1) - d->v_alt; int same = 0;
+            for (int k = 1; k <= 3 && d->v_altn; k++) if (ga - (int64_t)k * base >= -2 && ga - (int64_t)k * base <= k + 2) same = 1;
+            d->v_altn = same ? d->v_altn + 1 : 1; d->v_alt = (int64_t)(d->s_lines - 1);
+            if (d->v_altn >= (d->v_conf >= 3 ? 3 : 2)) move = 1;
+        }
+        if (move) {
+            if (d->field_line > 201) { d->field_line--; finish_field(d); }
+            d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; d->vprov = 0; d->v_conf = 0; d->v_altn = 0; d->v_offn = 0; if (trusted) d->vsure = 1;
+        }
     }
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
     d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found;
@@ -1514,20 +1657,66 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     chroma_begin(d, n0, row);
     d->ls += d->L;
 }
-// No picture (no lock, or lines without a vertical lock): rows and fields go on at the standard's pace, so that
-// whoever shows them has something to show: flat grey (0), black (1), or the last picture as it is (2).
-static void nosig_run(aaf_t *d, int64_t have) {
-    const double L = (d->pal ? 64.0 : 63.5555556) * US; const int base = d->pal ? 312 : 262;
-    if (!d->ns_on || (double)have - d->ns_next > 400 * L) { d->ns_on = 1; d->ns_next = (double)have; d->ns_row = 0; }
-    while ((double)have >= d->ns_next) {
-        const int row = d->ns_row++; d->ns_next += L;
-        if (row >= 16 && row < AAF_MAX_FIELD_LINES) {
-            if (d->nosig != 2) { memset(d->field[row], d->nosig ? 16 : 96, AAF_COLS); if (!(row & 1)) { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
-            if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
+// No picture (no lock, or lines without a vertical lock): rows and fields go on at the standard's pace, or from a lost
+// lock at its pace and place, and show what an analog receiver shows then: the demodulator's output on that raster.
+// With no signal that is snow; with one too weak or too disturbed for its sync pulses to be found, the picture itself,
+// black and white, drifting as the two clocks do. (Setting 1: black; 2: the last picture as it is. 0 was a flat grey
+// until 2026-12-10: every loss of lock in a fade flashed the screen grey.) A pixel is the mean of the slot stream at
+// its place and two slots on: nothing at 4.17 MHz, so the subcarrier of a picture stays out of it.
+static void nosig_row(aaf_t *d, int row, double t0) {
+    uint8_t *px = d->field[row];
+    if (!(row & 1)) { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; }
+    if (d->nosig == 1) { memset(px, 16, AAF_COLS); return; }
+    const double Ln = (d->ns_pal ? 64.0 : 63.5555556) * US, ta = t0 + (d->ns_pal ? 9.775 : 8.975) * US * (d->ns_L / Ln);
+    const int64_t w0 = (int64_t)floor(ta);
+    if (w0 < d->fb_n0 || w0 + (int64_t)(AAF_COLS * PXS) + 16 > d->fb_n0 + d->fb_n) return;      // (its slots are gone, the stream broke off: the row stays as it was)
+    const int16_t *sp = slot(d, w0);
+    // the levels: the lock's, while it holds or for 2 s after it; else 7 MHz from black to white around the row's mean
+    const int lev = d->locked ? d->levq > 0.5f && d->g > MHZ(0.3) : d->ns_lev && w0 < d->ns_lev_end;
+    double K, black;
+    if (lev) { K = 255.0 / (d->span_g * (double)d->g) * d->ygain; black = (double)d->foff - ((double)d->Bv - d->black_g * (double)d->g) - (d->ybias + 0.5) / K; }
+    else { int32_t m = 0; for (int i = 0; i < 832; i += 4) m += sp[i]; K = 255.0 / 7.0 * KF; black = (double)m / 208.0 - 128.0 / K; }
+    const int16_t kq = (int16_t)(K * 32768.0 > 32767.0 ? 32767 : lrint(K * 32768.0)), bq = sat16((int64_t)lrint(black));
+    // pixel x: the stream at 1.125 (x + 0.5) slots after the first, between two slots by 1/256: 8 pixels are 9 slots
+    const int f0 = (int)((ta - (double)w0) * 256.0) + 144; int x = 0; const int B0 = f0 >> 8, fr = f0 & 255;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        int16_t wa[8], wb[8]; uint16_t mk[8];
+        for (int k = 0; k < 8; k++) { const int t = fr + 32 * k; wb[k] = (int16_t)(t & 255); wa[k] = (int16_t)(256 - (t & 255)); mk[k] = t >> 8 ? 0xffff : 0; }
+        const int16x8_t WA = vld1q_s16(wa), WB = vld1q_s16(wb), BQ = vdupq_n_s16(bq), KQ = vdupq_n_s16(kq); const uint16x8_t M = vld1q_u16(mk);
+        for (; x + 8 <= AAF_COLS; x += 8) {
+            const int16_t *q = sp + B0 + 9 * (x >> 3);
+            const int16x8_t S2 = vld1q_s16(q + 2), H0 = vhaddq_s16(vld1q_s16(q), S2), H1 = vhaddq_s16(vld1q_s16(q + 1), vld1q_s16(q + 3)), H2 = vhaddq_s16(S2, vld1q_s16(q + 4));
+            const int16x8_t a = vbslq_s16(M, H1, H0), b = vbslq_s16(M, H2, H1);
+            const int32x4_t lo = vmlal_s16(vmull_s16(vget_low_s16(a), vget_low_s16(WA)), vget_low_s16(b), vget_low_s16(WB));
+            const int32x4_t hi = vmlal_high_s16(vmull_high_s16(a, WA), b, WB);
+            const int16x8_t v = vcombine_s16(vshrn_n_s32(lo, 8), vshrn_n_s32(hi, 8));
+            vst1_u8(px + x, vqmovun_s16(vqdmulhq_s16(vqsubq_s16(v, BQ), KQ)));
         }
+    }
+#endif
+    for (; x < AAF_COLS; x++) {
+        const int t = fr + 32 * (x & 7), f = t & 255; const int16_t *q = sp + B0 + 9 * (x >> 3) + (x & 7) + (t >> 8);
+        const int a = (q[0] + q[2]) >> 1, b = (q[1] + q[3]) >> 1;
+        const int o = qdmulh(sat16(((a * (256 - f) + b * f) >> 8) - bq), kq);
+        px[x] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+    }
+}
+static void nosig_run(aaf_t *d, int64_t have) {
+    if (!d->ns_on || (double)have - d->ns_t > 400.0 * 1100.0 || (double)have < d->ns_t - 4400.0) {
+        d->ns_on = 1; d->ns_t = (double)have; d->ns_pal = d->pal; d->ns_L = (d->pal ? 64.0 : 63.5555556) * US; d->ns_row = 0; d->ns_lev = 0;
+    }
+    const int base = d->ns_pal ? 312 : 262;
+    while ((double)have >= d->ns_t + d->ns_L + 8) {
+        const int row = d->ns_row++;
+        if (row >= 16 && row < AAF_MAX_FIELD_LINES) {
+            if (d->nosig != 2) nosig_row(d, row, d->ns_t);
+            if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->ns_pal);
+        }
+        d->ns_t += d->ns_L;
         if (d->ns_row >= base + d->ns_tog) {
             d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
-            if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->pal, L / US, d->ns_tog, d->fields);
+            if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
             d->ns_row = 0; d->ns_tog ^= 1;
         }
     }
@@ -1536,7 +1725,7 @@ HOT static void trk_run(aaf_t *d) {
     d->trk_at = 0;
     for (;;) {
         const int64_t have = d->fb_n0 + d->fb_n;
-        if (!(d->locked && d->vlock)) nosig_run(d, have); else d->ns_on = 0;
+        if (!(d->locked && d->vlock)) nosig_run(d, have);
         if (!d->locked) {
             const int need = (int)(20 * 64.0 * US) + 200;
             if (d->fb_n - 16 < need) return;
@@ -1546,7 +1735,9 @@ HOT static void trk_run(aaf_t *d) {
             const int look = d->acq_fail < 8 || (d->acq_skip++ & 3) == 3;
             if (!look || !trk_acquire(d, have - need)) {
                 if (look && d->acq_fail < 1000) d->acq_fail++;
-                d->fb_n0 += d->fb_n - 64; memmove(d->fb, d->fb + d->fb_n - 64, 64 * sizeof(int16_t)); d->fb_n = 64; return;
+                int keep = 64;                                    // (and the row the raster is at)
+                if (d->ns_on) { const int64_t k2 = have - (int64_t)floor(d->ns_t) + 8; if (k2 > keep && k2 < 2400 && k2 <= d->fb_n) keep = (int)k2; }
+                d->fb_n0 += d->fb_n - keep; memmove(d->fb, d->fb + d->fb_n - keep, (size_t)keep * sizeof(int16_t)); d->fb_n = keep; return;
             }
             d->acq_fail = 0; d->acq_skip = 0;
             continue;
@@ -1591,7 +1782,7 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dn
     demod_neon(d, P, NofD[dg], p0n, a0n, d->e8c, F);
     PM(4);
     const int fn = d->fb_n; const int64_t tg = d->fb_n0 + fn, T = d->trk_at;
-    if (!d->locked || d->miss || tg + 72 > T - 190 || (tg + 72 > T - 712 && tg < T - 616)) rows_out_neon((const int16_t (*)[8])F, d->fb + fn);
+    if (!d->locked || !d->vlock || d->miss || tg + 72 > T - 190 || (tg + 72 > T - 712 && tg < T - 616)) rows_out_neon((const int16_t (*)[8])F, d->fb + fn);
     d->fb_n = fn + 72;
     const double Sg = d->slip; const uint32_t sphg = d->sph;
     if (tg + 72 >= T) { PM(8); trk_run(d); }
@@ -1684,7 +1875,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         if (!g) for (int r = 0; r < 9; r++) { Fp[r][6] = d->fb_n >= 18 ? fo[r - 18] : 0; Fp[r][7] = d->fb_n >= 9 ? fo[r - 9] : 0; }   // the 18 slots before the unit as the two bursts before its first
         if (!lv) {
             const int64_t T = d->trk_at;
-            int want = !d->locked || d->miss || !g || g == 30 || special || jprev || tg + 72 > T - 190 || (tg + 72 > T - 712 && tg < T - 616);
+            int want = !d->locked || !d->vlock || d->miss || !g || g == 30 || special || jprev || tg + 72 > T - 190 || (tg + 72 > T - 712 && tg < T - 616);
 #ifdef AAF_DEBUG
             want = 1;
 #endif
@@ -1791,7 +1982,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // Without a line lock nothing is drawn: the steps are counted, not placed, and the reads' phase is not followed
     // (the searches for them cost as much as the decoding, and on noise they find nothing). The phase is taken afresh
     // in the first unit with a lock.
-    const int live = d->locked;
+    const int live = d->locked && !d->fast;                      // (a lock counts once 40 of its sync pulses were found: noise makes locks too, and they cost)
+    d->iset = d->imode ? 1 + (d->pal != 0) : 0;
     if (d->tl_v < 0) {                                           // (a stream's first unit)
         EV(); d->tl_v = tl_acquire(d, NULL); d->st.tl_acq++;
         d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125;
@@ -1883,7 +2075,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
