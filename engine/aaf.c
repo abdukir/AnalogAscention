@@ -652,7 +652,7 @@ static int tl_acquire(const aaf_t *d, int *cmin) {
 }
 // The jumps inside a unit: states s = 0 .. S (stretch so far, never falling), bursts in turn. C: the stretch total by
 // the stamps (-1: unknown); what is left over is the unit change's. Returns the jumps (burst, c) and *rest.
-HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *jmp, int *rest) {
+HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *jmp, int *rest, int32_t *cost) {
     const int S = C < 0 ? 8 : C > 8 ? 8 : C;
     int32_t best[9], nb[9]; static uint8_t bp[NBUR][9];
     for (int s = 0; s <= S; s++) best[s] = 1 << 29;
@@ -676,7 +676,7 @@ HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *j
     const int send = s; int nj = 0; jump_t tmp[9];
     for (int b = NBUR - 1; b > 0 && s > 0; b--) { const int ps = bp[b][s]; if (ps != s) { tmp[nj].b = b; tmp[nj].c = s - ps; nj++; s = ps; } }
     for (int i = 0; i < nj; i++) jmp[i] = tmp[nj - 1 - i];
-    *rest = C < 0 ? 0 : C - send;
+    *rest = C < 0 ? 0 : C - send; *cost = best[send];
     return nj;
 }
 static int stamp_C(const struct unit *un, const struct unit *nx) {
@@ -2259,7 +2259,39 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     jump_t jmp[16]; int nj = 0, rest = 0, sumc = 0;
     if (!live) rest = known ? C : 0;
     else if (!known || C > 0) {
-        EV(); nj = tl_place(d, d->tl_v, known ? C : -1, fjb, fjc, jmp, &rest); d->st.tl_dp++;
+        int32_t tc0; EV(); nj = tl_place(d, d->tl_v, known ? C : -1, fjb, fjc, jmp, &rest, &tc0); d->st.tl_dp++;
+        // A stretch the stamps count and the search does not find in the unit: carried on (below) - or the unit's
+        // start is placed that stretch too late, and the stretch lies where it always did. That happens when the
+        // phase was taken (tl_acquire) on a unit with a stretch in it: the larger part's phase wins, the stamps'
+        // stretch comes on top, and from then on every stretch is put a unit late. Where the radio stretches every
+        // frame at the same burst that never ends (2 steps at the 24th burst of every frame's first unit, after some
+        // starts): the search in that unit starts 2 steps late and finds nothing, the stretch is carried to the next
+        // unit, and that one is decoded 2 steps (4 cycles) off - rows of dots over every other pair of lines, the
+        // owner's "rows of dots time to time" (recording dots1, 2026-12-11: 20 000 disturbed pixels a field against
+        // 900, in 150 fields of 204). So: do the unit's first bursts fit the earlier start better? Then the search
+        // once more from there, and its result when
+        //   - all of the stretch is found inside, the first of it not in the first 8 bursts (near the unit change
+        //     the two readings differ by a few bursts' evidence: recording r7a 1288 -> 3196 disturbed pixels a field
+        //     without this),
+        //   - the unit fits its signal there (cost below 0: a unit of noise or of the weak antenna fits nowhere;
+        //     recording pR1 14 501 -> 15 127 without this),
+        //   - the fit is better by four jumps' price (by one: RO1 5347 -> 8477).
+        // With all three: RO1, pR1, pR3, b1, r7a, TO2 as before, a1 3815 -> 1739, dots1 14 405 -> 560.
+        if (known && rest > 0 && C <= 8) {
+            const int back = (125 - (14 * rest) % 125) % 125; int ph = d->tl_v; int32_t D = 0, Dm = 0;
+            for (int b = 0; b < 48; b++) { int32_t a, m; bcosts(d, b, ph, 1, &a); bcosts(d, b, (ph + back) % 125, 1, &m); D += a - m; if (D > Dm) Dm = D; ph += 12; ph -= 125 & -(ph >= 125); }
+            if (Dm > 4 * LAM) {
+                jump_t j2[16]; int r2; int32_t tc1; const int n2 = tl_place(d, (d->tl_v + back) % 125, C, fjb, fjc, j2, &r2, &tc1); d->st.tl_dp++;
+#ifdef AAF_DEBUG
+                if (getenv("AAF_TLSTAT")) { fprintf(stderr, "back u %lld idx %d C %d rest %d Dm %d tc0 %d tc1 %d r2 %d nj0 %d n2 %d :", (long long)d->ucount, (int)un->idx, C, rest, Dm, tc0, tc1, r2, nj, n2); for (int i = 0; i < n2; i++) fprintf(stderr, " %d/%d", j2[i].b, j2[i].c); fprintf(stderr, "\n"); }
+#endif
+                if (r2 == 0 && n2 > 0 && j2[0].b > 8 && tc1 < 0 && tc1 + 4 * LAM < tc0) {
+                    d->pos0 -= 14 * (int64_t)rest; d->tl_v = (int)(d->pos0 % 125);
+                    if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, -14.0 * rest / 168.0);
+                    nj = n2; for (int i = 0; i < n2; i++) jmp[i] = j2[i]; rest = 0; d->st.tl_back++;
+                }
+            }
+        }
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) { fprintf(stderr, "tl C %d nj %d rest %d :", C, nj, rest); for (int i = 0; i < nj; i++) fprintf(stderr, " %d/%d", jmp[i].b, jmp[i].c); fprintf(stderr, "\n"); }
 #endif

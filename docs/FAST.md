@@ -245,11 +245,41 @@ difference between the decoders, so single live runs do not compare them.
 Cost on the box (us a frame, three runs each, receiver stopped): strong t1 108.2 before, 108.1 now; empty channel
 113 / 113; many jumps 146 / 146; weak (4 dB) 110 -> 132. The weak stage costs 22 us a frame while it is on.
 
+## Rows of dots after some starts (2026-12-11)
+
+The owner saw rows of black and white dots "time to time" on a good signal. Caught on the capture card right after
+a receiver start (live/still_a: 13 frames of 20 dotted) and recorded (rec/dots1.bin). What it is: after some starts
+the radio stretches every frame by 2 or 3 steps of 2 cycles at the same place, the 24th burst of the frame's first
+unit. The decoder takes its read phase once, from a whole unit (tl_acquire); on a unit with a stretch in it the
+larger part's phase wins, the stamps' stretch is added on top, and the decoder is one stretch ahead of the reads.
+From there it did not get back: the search in the first unit started 2 steps late and found nothing, the stretch
+was carried to the second unit, and that unit was decoded 4 cycles (10 ns) off, frame after frame - every other
+pair of lines covered in dots, until something else moved the phase.
+
+Now, when a unit's stretch is not found inside it, the unit's first 48 bursts are tried against the start one
+stretch earlier; if they fit it, the search runs once more from there, and its place is taken when all of the
+stretch is then found inside (not in the first 8 bursts), the unit fits its signal, and the fit is better by four
+jumps' price. The three conditions are from recordings where a looser rule made things worse (r7a, pR1, RO1).
+
+Pixels more than 50 levels from the still scene's median, a field (py/tmed.py):
+
+| Recording | before | after |
+|---|---|---|
+| dots1 (the dotted state) | 14 405 | 560 |
+| st_live (the same state, another start, 3 steps) | 1 648 | 577 |
+| a1 (two antennas, NTSC) | 3 815 | 1 739 |
+| RO1, pR1, pR3, b1, TO2, r7a, still7, live5 | | the same |
+
+Live, the fixed build: 8 starts, 192 capture-card frames over the first 40 s of each, none dotted (dot measure at
+most 1.70; a dotted frame has 3.3); and a start found in the stretching state (the decoder's time a frame shows it:
+150 us against 120), 20 frames, measure 1.33 - 1.44. Cost: none where the radio does not stretch (t1 108.4 -> 109.4
+us a frame on the box, within the runs' spread; j1 147 -> 146); in the stretching state 155 -> 145.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
-  and weak recordings (ns, t1, p5, j1, n10, n4, n2, sw_n2).
-- 81 recordings of the stream (67 as before, 14 new weak ones): 78 lock with a vertical lock; the two of an empty
+  and weak recordings (ns, t1, p5, j1, n10, n4, n2, sw_n2; after the dots fix ns, t1, p5, j1, n4, dots1).
+- 82 recordings of the stream (67 as before, 14 new weak ones, the dotted one): 79 lock with a vertical lock; the two of an empty
   channel do not lock; lock losses only in the two pit-mode recordings that have stretches without a signal. Of the
   67 earlier recordings one result line changed (pit1, its stretch of snow).
 - Strong recordings decode to the same checksum as before the weak-signal work (live5, RO1, t1, p5, ns).

@@ -75,7 +75,7 @@ void aaf_restart(aaf_t *d);
 typedef struct {
     int locked, vlock, pal, colour_locked, weak_stage;      // weak_stage: the weak-signal row filter's stage now (0 off, 1, 2)
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
-    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
+    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double share_b;                                // the share of the units read on antenna B, over the last 7 ms
     int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
