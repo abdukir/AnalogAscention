@@ -89,7 +89,9 @@ struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref;
     // phase
-    float dcx, dcy; int have_dc; int16_t *atab; int atab_ok; int16_t dcq[2];    // (dcq: the zero x 256)
+    // the reads' zero, per antenna (the two receive chains have their own): sums of I and Q over units, x 256 in steps
+    // of 1/16 (dcq: what the phases use); the reference's table of each
+    int16_t dcq[2][2]; int64_t dcs[2][2]; int dcw[2], dck[2], dca[2]; int16_t *atab[2]; int atab_ok[2];
     int16_t P2[2][8][8] AL16;           // the phases of the group in work and of the one after: read of the burst, burst
     int16_t PBf[NGRP][8][8] AL16;       // a whole unit's phases, where the timeline asks for them (ph_done)
     int16_t PBs[NGRP][8][8];            // (the next unit's, after a gap in the stream)
@@ -98,7 +100,7 @@ struct aaf {
     int tl_v, tl_pend; int64_t pos0; uint32_t ucount;
     int16_t dl[NBUR][8] AL16, an[U + 16]; int32_t ev_lo;   // per step: the longer length's price less the shorter's; the shorter ones' sum
     // demodulator
-    int dm_init, T1, T1w, foffi; float foff; int16_t tk[136], tkg[136];
+    int dm_init, T1, T1w, foffi; float foff; int16_t tkg[136];
     int16_t hrow[2][9][8] AL16; int hcur;      // the group's slot rows and those of the group before
     int16_t e8c[8] AL16;                       // (the last slot boundary of each burst of the group before)
     int16_t *fb; int64_t fb_n0; int fb_n;      // the slots in time order; fb[0] is slot fb_n0
@@ -142,15 +144,15 @@ static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOT
 // For the demodulator, per phase d of a read (bins mod 125), stored in the order n = 73 d mod 125 (n + 1 is the
 // burst after: 12 bins on; n + 14 the next read of the burst), 8 more at the end: a vector read at n holds the
 // values of 8 bursts in a row.
-//   the read as the first of an inner step (read i -> i + 1, k = 1 or 2 native samples):  G_k, G_ce (the slot
+//   the read as the first of an inner step (read i -> i + 1, k = 1 or 2 native samples):  G_k, G_m2 (-1: k = 2), G_ce (the slot
 //     boundary after it: its distance x from the next read's native instant over k of the step it lies in, Q15),
 //     G_ce6 (the same where the next step is the gap);
-//   the read as the burst's last, before the gap (kg = 2 or 3):  G_kg, G_m3 (kg = 3), G_c6h, G_cnh (3/4 over k of
-//     the steps on both sides: the gap's turn is the one nearest 3 x their mean rate), G_ce8 (the boundary before
+//   the read as the burst's last, before the gap (kg = 2 or 3):  G_kg, G_c6h, G_cnh (kg / 4 over k of
+//     the steps on both sides: the gap's turn is the one nearest kg x their mean rate), G_ce8 (the boundary before
 //     the next burst), G_h7a, G_h7b (the empty slot's share of the gap step and of the next burst's first step).
 static int16_t SLq[U]; static uint8_t Rq[U], ktab[125][8], NofD[125]; static int tabs_done;
 static int16_t KM[125][8] AL16;         // -1 where a burst's step is the longer of its two lengths, by its first read's phase
-static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m3[133]; static uint8_t G_k[133], G_kg[133];
+static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m2[133]; static uint8_t G_k[133], G_kg[133];
 static int16_t CT[66];
 static inline int kk(int dl) { return dl < 82 ? 1 : 2; }
 static void tabs_init(void) {
@@ -165,12 +167,12 @@ static void tabs_init(void) {
     }
     for (int n = 0; n < 133; n++) {
         const int dl = (12 * n) % 125, k = kk(dl), dn = (dl + 43) % 125, x = dn - OP;
-        G_k[n] = (uint8_t)k;
+        G_k[n] = (uint8_t)k; G_m2[n] = (int16_t)(k == 2 ? -1 : 0);
         G_ce[n] = (int16_t)lrint(x / 125.0 / (x < 0 ? k : kk(dn)) * 32768.0);
         G_ce6[n] = (int16_t)lrint(x / 125.0 / (x < 0 ? k : (dn + 336) / 125) * 32768.0);
         const int kg = (dl + 336) / 125, d0n = (dl + 336) % 125, k0n = kk(d0n), k6 = kk((dl + 82) % 125), x8 = d0n - OP;
-        G_kg[n] = (uint8_t)kg; G_m3[n] = (int16_t)(kg == 3 ? -1 : 0);
-        G_c6h[n] = (int16_t)lrint(0.75 / k6 * 32768.0); G_cnh[n] = (int16_t)lrint(0.75 / k0n * 32768.0);
+        G_kg[n] = (uint8_t)kg;
+        G_c6h[n] = (int16_t)lrint(0.25 * kg / k6 * 32768.0); G_cnh[n] = (int16_t)lrint(0.25 * kg / k0n * 32768.0);
         G_ce8[n] = (int16_t)lrint(x8 / 125.0 / (x8 < 0 ? kg : k0n) * 32768.0);
         const double cb = x8 > 0 ? x8 / 125.0 : 0.0;
         G_h7a[n] = (int16_t)lrint((1.344 - cb) / kg * 32768.0); G_h7b[n] = (int16_t)lrint(cb / k0n * 32768.0);
@@ -181,7 +183,7 @@ static void tabs_init(void) {
 // cos of a phase (2^32 a turn), Q15
 static inline int icos(uint32_t p) { const int i = (int)(p >> 26), fr = (int)((p >> 10) & 0xffff); return CT[i] + (((CT[i + 1] - CT[i]) * fr) >> 16); }
 static void t1_tables(aaf_t *d) {
-    for (int n = 0; n < 133; n++) { d->tk[n] = (int16_t)(G_k[n] * d->T1); d->tkg[n] = (int16_t)(uint16_t)(G_kg[n] * d->T1); }
+    for (int n = 0; n < 133; n++) d->tkg[n] = (int16_t)(uint16_t)(G_kg[n] * d->T1);
     d->foffi = (int)lrint(0.336 * d->T1); d->foff = (float)d->foffi;
 }
 
@@ -245,23 +247,23 @@ static int16_t angle_model32(int I, int Q, int dx, int dy) {
     const int q = (den < 0 ? 0x8000 : 0) | (sw ? 0x4000 : 0);
     return (int16_t)((t ^ (sw ? -1 : 0)) + q);
 }
-static void atab_build(aaf_t *d) {
-    if (!d->atab) d->atab = malloc(65536 * sizeof(int16_t));
-    if (!d->atab) return;
+static void atab_build(aaf_t *d, int ant) {
+    if (!d->atab[ant]) d->atab[ant] = malloc(65536 * sizeof(int16_t));
+    if (!d->atab[ant]) return;
 #ifdef AAF_PH32
-    for (int v = 0; v < 65536; v++) d->atab[v] = angle_model32((int8_t)(v & 255), (int8_t)(v >> 8), d->dcq[0], d->dcq[1]);
+    for (int v = 0; v < 65536; v++) d->atab[ant][v] = angle_model32((int8_t)(v & 255), (int8_t)(v >> 8), d->dcq[ant][0], d->dcq[ant][1]);
 #else
-    for (int v = 0; v < 65536; v++) d->atab[v] = angle_model((int8_t)(v & 255), (int8_t)(v >> 8), d->dcx, d->dcy);
+    for (int v = 0; v < 65536; v++) d->atab[ant][v] = angle_model((int8_t)(v & 255), (int8_t)(v >> 8), (float)d->dcq[ant][0] * (1.0f / 256.0f), (float)d->dcq[ant][1] * (1.0f / 256.0f));
 #endif
-    d->atab_ok = 1;
+    d->atab_ok[ant] = 1;
 }
-INL void phases_c(const aaf_t *d, const uint8_t *s, int16_t (*P)[8]) {
-    const int16_t *at = d->atab;
+INL void phases_c(const aaf_t *d, const uint8_t *s, int16_t (*P)[8], int ant) {
+    const int16_t *at = d->atab[ant];
     for (int m = 0; m < 8; m++) for (int j = 0; j < 8; j++) { uint16_t v; memcpy(&v, s + 2 * (8 * m + j), 2); P[j][m] = at[AAF_LE16(v)]; }
 }
 #ifdef AAF_FP16
-static inline __attribute__((always_inline)) void phases_neon(const aaf_t *d, const uint8_t *s, int16_t (*P)[8]) {
-    const float16x8_t c1 = vdupq_n_f16(AT_C1), c3 = vdupq_n_f16(AT_C3), c5 = vdupq_n_f16(AT_C5), dcx = vdupq_n_f16(d->dcx), dcy = vdupq_n_f16(d->dcy);
+static inline __attribute__((always_inline)) void phases_neon(const aaf_t *d, const uint8_t *s, int16_t (*P)[8], int ant) {
+    const float16x8_t c1 = vdupq_n_f16(AT_C1), c3 = vdupq_n_f16(AT_C3), c5 = vdupq_n_f16(AT_C5), dcx = vcvtq_n_f16_s16(vdupq_n_s16(d->dcq[ant][0]), 8), dcy = vcvtq_n_f16_s16(vdupq_n_s16(d->dcq[ant][1]), 8);
     const uint16x8_t kc = vdupq_n_u16(0xc000);
     const int16x8x4_t a = vld4q_s16((const int16_t *)s), b = vld4q_s16((const int16_t *)s + 32);
 #define EACH _Pragma("GCC unroll 4") for (int j = 0; j < 4; j++)
@@ -295,8 +297,8 @@ static inline __attribute__((always_inline)) void phases_neon(const aaf_t *d, co
 }
 #endif
 #if defined(AAF_NEON) && defined(AAF_PH32)
-INL void phases_neon(const aaf_t *d, const uint8_t *s, int16_t (*P)[8]) {
-    const int16x8_t dx = vdupq_n_s16(d->dcq[0]), dy = vdupq_n_s16(d->dcq[1]), k1 = vdupq_n_s16(A32_K1), k3 = vdupq_n_s16(A32_K3), k5 = vdupq_n_s16(A32_K5);
+INL void phases_neon(const aaf_t *d, const uint8_t *s, int16_t (*P)[8], int ant) {
+    const int16x8_t dx = vdupq_n_s16(d->dcq[ant][0]), dy = vdupq_n_s16(d->dcq[ant][1]), k1 = vdupq_n_s16(A32_K1), k3 = vdupq_n_s16(A32_K3), k5 = vdupq_n_s16(A32_K5);
     const uint16x8_t kc = vdupq_n_u16(0xc000), hi = vdupq_n_u16(0xff00);
     const int16x8x4_t a = vld4q_s16((const int16_t *)s), b = vld4q_s16((const int16_t *)s + 32);
 #define EACH _Pragma("GCC unroll 4") for (int j = 0; j < 4; j++)
@@ -328,22 +330,48 @@ INL void phases_neon(const aaf_t *d, const uint8_t *s, int16_t (*P)[8]) {
 #undef EACH
 }
 #endif
-HOT static void phases_unit(aaf_t *d, const uint8_t *s, int16_t (*PBu)[8][8], int g0, int ng) {
+HOT static void phases_unit(aaf_t *d, const uint8_t *s, int16_t (*PBu)[8][8], int g0, int ng, int ant) {
 #ifdef AAF_NEON
-    if (!d->ref) { for (int g = g0; g < ng; g++) phases_neon(d, s + 2 * 8 * (g < 31 ? 8 * g : 244), PBu[g]); return; }
+    if (!d->ref) { for (int g = g0; g < ng; g++) phases_neon(d, s + 2 * 8 * (g < 31 ? 8 * g : 244), PBu[g], ant); return; }
 #endif
-    if (!d->atab_ok) atab_build(d);
-    for (int g = g0; g < ng; g++) phases_c(d, s + 2 * 8 * (g < 31 ? 8 * g : 244), PBu[g]);
+    if (!d->atab_ok[ant]) atab_build(d, ant);
+    for (int g = g0; g < ng; g++) phases_c(d, s + 2 * 8 * (g < 31 ? 8 * g : 244), PBu[g], ant);
 }
 // a unit's phases in time order (the timeline's evidence wants them so)
 // one group's phases (g: 0 .. 30, 31 = the last 8 bursts)
-KRN void phases_k(aaf_t *d, const uint8_t *raw, int g, int16_t (*P)[8]) {
+KRN void phases_k(aaf_t *d, const uint8_t *raw, int g, int16_t (*P)[8], int ant) {
     const uint8_t *s = raw + (g < 31 ? 128 * g : 16 * 244);
 #ifdef AAF_NEON
-    if (!d->ref) { phases_neon(d, s, P); return; }
+    if (!d->ref) { phases_neon(d, s, P, ant); return; }
 #endif
-    if (!d->atab_ok) atab_build(d);
-    phases_c(d, s, P);
+    if (!d->atab_ok[ant]) atab_build(d, ant);
+    phases_c(d, s, P, ant);
+}
+// The zero of an antenna's reads: the mean of I and of Q (the carrier turns many times in a unit). Every unit at the
+// start, then one in 8; the last 2048 of them count. What the phases use moves in steps of 1/16, and seldom.
+static void dc_take(aaf_t *d, int ant, const uint8_t *raw) {
+    const int k = d->dck[ant]++;
+    if (k >= 64 && (k & 7)) return;
+    int32_t si = 0, sq = 0;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
+        for (int i = 0; i < 2 * U; i += 16) { const int16x8_t v = vreinterpretq_s16_u8(vld1q_u8(raw + i)); ai = vpadalq_s16(ai, vshrq_n_s16(vshlq_n_s16(v, 8), 8)); aq = vpadalq_s16(aq, vshrq_n_s16(v, 8)); }
+        si = vaddvq_s32(ai); sq = vaddvq_s32(aq);
+    } else
+#endif
+    for (int i = 0; i < U; i++) { si += (int8_t)raw[2 * i]; sq += (int8_t)raw[2 * i + 1]; }
+    if (d->dcw[ant] >= 2048) { d->dcs[ant][0] -= d->dcs[ant][0] / 2048; d->dcs[ant][1] -= d->dcs[ant][1] / 2048; } else d->dcw[ant]++;
+    d->dcs[ant][0] += si; d->dcs[ant][1] += sq;
+    const int n = ++d->dca[ant];
+    if (n != 1 && n != 4 && n != 16 && n != 64 && (n & 255)) return;
+    int ch = 0;
+    for (int c = 0; c < 2; c++) {
+        const int64_t den = (int64_t)d->dcw[ant] * U, num = d->dcs[ant][c] * 256;
+        const int e = (int)((num >= 0 ? num + den / 2 : num - den / 2) / den);       // the mean x 256
+        if (n == 1 || abs(e - d->dcq[ant][c]) >= 12) { const int q = (e >= 0 ? e + 8 : e - 8) / 16 * 16; if (q != d->dcq[ant][c]) { d->dcq[ant][c] = (int16_t)q; ch = 1; } }
+    }
+    if (ch) d->atab_ok[ant] = 0;
 }
 HOT static void pb_an(aaf_t *d, int16_t (*PBu)[8][8]) {
     for (int b = 0; b < NBUR; b++) { const int g = b < 248 ? b >> 3 : 31, m = b < 248 ? b & 7 : b - 244; for (int j = 0; j < 8; j++) d->an[8 * b + j] = PBu[g][j][m]; }
@@ -490,19 +518,34 @@ static int stamp_C(const struct unit *un, const struct unit *nx) {
 //   F[i] = A[i] + e[i] - e[i - 1],  e[i] = x[i] / k x A(x[i] < 0 ? this step : the next),
 // and the empty slot after a burst what the gap's step (and the next burst's first) leave to it. 16-bit lanes, A in
 // 1/16384 turn; a slot's value is (T - f) / KF: sync low, white high.
+// A step's turn (read i -> i + 1 of the burst in lane m, k native samples), counted down from the window's top T1 a
+// native sample, in quarters of the phase unit: A = k (T1 - rate) / 4.
+//   k = 1: the turn nearest the middle of the window (+-11.2 MHz around it; the picture's band lies well inside);
+//   k = 2: the turn nearest twice its neighbours' rate (they are single steps: +-5.6 MHz around what they say; a fixed
+//          window of 11.2 MHz would let noise fold the sync tip and the highlights over).
+static inline int16_t st_y1(const int16_t (*P)[8], int m, int i, int T1) { return (int16_t)(P[i][m] - P[i + 1][m] + T1 - 16384); }
+static inline int16_t st_a1(const int16_t (*P)[8], int m, int i, int T1) { return (int16_t)(4096 + (st_y1(P, m, i, T1) >> 2)); }
+static inline int16_t st_a2(const int16_t (*P)[8], int m, int i, int T1) {
+    const int16_t pred = i == 0 ? (int16_t)(2 * st_a1(P, m, 1, T1)) : i == 6 ? (int16_t)(2 * st_a1(P, m, 5, T1)) : (int16_t)(st_a1(P, m, i - 1, T1) + st_a1(P, m, i + 1, T1));
+    const int16_t z = (int16_t)(st_y1(P, m, i, T1) + T1 + 16384 - 4 * pred);
+    return (int16_t)(pred + (z >> 2));
+}
+// (dl: the phase of the burst's first read, bins)
+static inline int16_t st_a(const int16_t (*P)[8], int m, int i, int T1, int dl) { return kk((dl + 43 * i) % 125) == 2 ? st_a2(P, m, i, T1) : st_a1(P, m, i, T1); }
 static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, int p0n, int a0n, int16_t *e8io, int16_t (*F)[8]) {
+    const int T1 = d->T1;
     int16_t A0[8]; int16_t e8p = e8io[7];
-    for (int m = 0; m < 8; m++) A0[m] = (int16_t)((uint16_t)(P[0][m] + d->tk[nx[m]] - P[1][m]) >> 2);
+    for (int m = 0; m < 8; m++) A0[m] = G_m2[nx[m]] ? st_a2(P, m, 0, T1) : st_a1(P, m, 0, T1);
     for (int m = 0; m < 8; m++) {
         int ix[8]; int16_t A[8], e[7];
         for (int i = 0; i < 8; i++) ix[i] = (nx[m] + 14 * i) % 125;
         A[0] = A0[m];
-        for (int i = 1; i < 7; i++) A[i] = (int16_t)((uint16_t)(P[i][m] + d->tk[ix[i]] - P[i + 1][m]) >> 2);
+        for (int i = 1; i < 7; i++) A[i] = G_m2[ix[i]] ? st_a2(P, m, i, T1) : st_a1(P, m, i, T1);
         const int n7 = ix[7], pn = m < 7 ? P[0][m + 1] : p0n, an = m < 7 ? A0[m + 1] : a0n;
         const int16_t A7r = (int16_t)((uint16_t)(P[7][m] + d->tkg[n7] - pn) >> 2);
         int16_t q = (int16_t)(qdmulh(A[6], G_c6h[n7]) + qdmulh(an, G_cnh[n7])); if (q > 12287) q = 12287;
-        const int16_t T3 = (int16_t)(q * 2 - 8192), A3 = (int16_t)(T3 + ((A7r - T3) & 16383));
-        A[7] = G_m3[n7] ? A3 : A7r;
+        const int16_t T3 = (int16_t)(q * 2 - 8192);
+        A[7] = (int16_t)(T3 + ((A7r - T3) & 16383));
         for (int i = 0; i < 7; i++) { const int16_t c = (i < 6 ? G_ce : G_ce6)[ix[i]]; e[i] = qdmulh(c, c < 0 ? A[i] : A[i + 1]); }
         const int16_t c8 = G_ce8[n7], e8 = qdmulh(c8, c8 < 0 ? A[7] : an);
         const int16_t hp = (int16_t)(qdmulh(A[7], G_h7a[n7]) + qdmulh(an, G_h7b[n7]));
@@ -515,19 +558,25 @@ static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, in
 #ifdef AAF_NEON
 #define SHR2(x) vreinterpretq_s16_u16(vshrq_n_u16(vreinterpretq_u16_s16(x), 2))
 KRN void demod_neon(const aaf_t *d, const int16_t (*P)[8], int n0, int p0n, int a0n, int16_t *e8io, int16_t (*F)[8]) {
-    int16x8_t A[8], e[7]; int ix[8];
+    int16x8_t A[8], e[7], y1[7], a1[7]; int ix[8];
 #pragma GCC unroll 8
     for (int i = 0; i < 8; i++) { int x = n0 + 14 * i; x -= 125 & -(x >= 125); ix[i] = x; }
-    const int16x8_t P0 = vld1q_s16(P[0]), e8p = vld1q_s16(e8io); int16x8_t Pn = P0;
+    const int16x8_t P0 = vld1q_s16(P[0]), e8p = vld1q_s16(e8io), c1 = vdupq_n_s16((int16_t)(d->T1 - 16384)), c2 = vdupq_n_s16((int16_t)(d->T1 + 16384)), k4 = vdupq_n_s16(4096); int16x8_t Pn = P0;
 #pragma GCC unroll 8
-    for (int i = 0; i < 7; i++) { const int16x8_t Pc = Pn; Pn = vld1q_s16(P[i + 1]); A[i] = SHR2(vsubq_s16(vaddq_s16(Pc, vld1q_s16(d->tk + ix[i])), Pn)); }
+    for (int i = 0; i < 7; i++) { const int16x8_t Pc = Pn; Pn = vld1q_s16(P[i + 1]); y1[i] = vsubq_s16(vaddq_s16(Pc, c1), Pn); a1[i] = vsraq_n_s16(k4, y1[i], 2); }
+#pragma GCC unroll 8
+    for (int i = 0; i < 7; i++) {
+        const int16x8_t pred = i == 0 ? vshlq_n_s16(a1[1], 1) : i == 6 ? vshlq_n_s16(a1[5], 1) : vaddq_s16(a1[i - 1], a1[i + 1]);
+        const int16x8_t z = vsubq_s16(vaddq_s16(y1[i], c2), vshlq_n_s16(pred, 2));
+        A[i] = vbslq_s16(vreinterpretq_u16_s16(vld1q_s16(G_m2 + ix[i])), vsraq_n_s16(pred, z, 2), a1[i]);
+    }
     const int n7 = ix[7];
     const int16x8_t wx0 = vextq_s16(A[0], vdupq_n_s16((int16_t)a0n), 1), Pr0 = vextq_s16(P0, vdupq_n_s16((int16_t)p0n), 1);
     const int16x8_t A7r = SHR2(vsubq_s16(vaddq_s16(Pn, vld1q_s16(d->tkg + n7)), Pr0));
     int16x8_t q = vaddq_s16(vqdmulhq_s16(A[6], vld1q_s16(G_c6h + n7)), vqdmulhq_s16(wx0, vld1q_s16(G_cnh + n7)));
     q = vminq_s16(q, vdupq_n_s16(12287));
-    const int16x8_t T3 = vsubq_s16(vshlq_n_s16(q, 1), vdupq_n_s16(8192)), A3 = vaddq_s16(T3, vandq_s16(vsubq_s16(A7r, T3), vdupq_n_s16(16383)));
-    A[7] = vbslq_s16(vreinterpretq_u16_s16(vld1q_s16(G_m3 + n7)), A3, A7r);
+    const int16x8_t T3 = vsubq_s16(vshlq_n_s16(q, 1), vdupq_n_s16(8192));
+    A[7] = vaddq_s16(T3, vandq_s16(vsubq_s16(A7r, T3), vdupq_n_s16(16383)));
 #pragma GCC unroll 8
     for (int i = 0; i < 7; i++) { const int16x8_t c = vld1q_s16((i < 6 ? G_ce : G_ce6) + ix[i]); e[i] = vqdmulhq_s16(c, vbslq_s16(vcltzq_s16(c), A[i], A[i + 1])); }
     const int16x8_t c8 = vld1q_s16(G_ce8 + n7), e8 = vqdmulhq_s16(c8, vbslq_s16(vcltzq_s16(c8), A[7], wx0));
@@ -546,7 +595,7 @@ KRN void demod_neon(const aaf_t *d, const int16_t (*P)[8], int n0, int p0n, int 
 HOT static void demod_fix(const aaf_t *d, const int16_t (*P)[8], int m, int d0, int G, int hole, int p0n, int a0n, int16_t *e8, int16_t (*F)[8]) {
     const int T1 = d->T1, d5 = (d0 + 215) % 125, d6 = (d0 + 258) % 125, d7 = (d0 + 301) % 125;
     const int k5 = kk(d5), k6 = kk(d6), kg = (d7 + G) / 125, d0n = (d7 + G) % 125, k0n = kk(d0n);
-    const int A5 = (uint16_t)(P[5][m] + k5 * T1 - P[6][m]) >> 2, A6 = (uint16_t)(P[6][m] + k6 * T1 - P[7][m]) >> 2;
+    const int A5 = st_a(P, m, 5, T1, d0), A6 = st_a(P, m, 6, T1, d0);
     const double r5 = (double)A5 / k5, r6 = (double)A6 / k6, r0n = (double)a0n / k0n, mean = 0.5 * (r6 + r0n);
     double A7 = kg * mean;
     if (!hole) { const int T = (int)lrint(A7) - 8192, raw = (uint16_t)(P[7][m] + kg * T1 - p0n) >> 2; A7 = T + ((raw - T) & 16383); }
@@ -1227,13 +1276,13 @@ static inline int d0_at(int dl0, const jump_t *jmp, int nj, int b) { int s = dl0
 #ifdef AAF_NEON
 // A group with nothing special about it (a unit without jumps, groups 1 .. 29): the same steps as in unit_run, the
 // cases that cannot come left out, the line's pixels straight to their rows where the group lies inside the line.
-INL void group_fast(aaf_t *d, const uint8_t *raw, int g, int dg, int dnx) {
+INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dnx) {
     int16_t (*F)[8] = d->hrow[d->hcur], (*Fp)[8] = d->hrow[d->hcur ^ 1];
     const int16_t (*P)[8] = (const int16_t (*)[8])d->P2[g & 1]; int16_t (*Pn)[8] = d->P2[(g + 1) & 1];
     PM(1);
-    phases_k(d, raw, g + 1, Pn);
+    phases_k(d, raw, g + 1, Pn, ant);
     PM(3);
-    const int p0n = Pn[0][0], a0n = (uint16_t)(p0n + d->tk[NofD[dnx]] - Pn[1][0]) >> 2;
+    const int p0n = Pn[0][0], a0n = st_a((const int16_t (*)[8])Pn, 0, 0, d->T1, dnx);
     demod_neon(d, P, NofD[dg], p0n, a0n, d->e8c, F);
     PM(4);
     const int fn = d->fb_n; const int64_t tg = d->fb_n0 + fn, T = d->trk_at;
@@ -1267,7 +1316,7 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int g, int dg, int dnx) {
 // One unit (reads raw, first read at pos0, bins; jumps jmp) and its change to the next (reads rawn, first read at
 // pos0n): group by group the phases (of the group after: a step ahead), the slot rows, the slots in time order (where the tracker or single pixels
 // want them), the tracker, the pixels.
-HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int ant, int64_t pos0, int64_t pos0n, const jump_t *jmp, int nj) {
+HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int ant, int antn, int64_t pos0, int64_t pos0n, const jump_t *jmp, int nj) {
     const int dl0 = (int)(pos0 % 125), dln = (int)(pos0n % 125); int sumc = 0;
     for (int i = 0; i < nj; i++) sumc += jmp[i].c;
     PM(3);
@@ -1283,7 +1332,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
     fb_room(d, 2270 + nxh + 64);
     double tp = d->prof ? now_ns() : 0;
 #define LAP(f) do { if (d->prof) { const double tn = now_ns(); d->st.f += tn - tp; tp = tn; } } while (0)
-    if (!d->ph_done && !d->pn_ok) phases_k(d, raw, 0, d->P2[0]);
+    if (!d->ph_done && !d->pn_ok) phases_k(d, raw, 0, d->P2[0], ant);
     int ji = 0, dg = dl0, jprev = 1, amp = 0;                  // dg: the phase of the group's first burst (no jumps)
     for (int g = 0; g < 32; g += 4) { const int I = (int8_t)raw[128 * g], Q = (int8_t)raw[128 * g + 1]; amp += I * I + Q * Q; }
 #if defined(AAF_NEON) && !defined(AAF_DEBUG)
@@ -1291,24 +1340,23 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
 #endif
     for (int g = 0; g < NGRP; g++) {
 #if defined(AAF_NEON) && !defined(AAF_DEBUG)
-        if (fastu && g >= 1 && g < 30) { int dnx = dg + 96; dnx -= 125 & -(dnx >= 125); group_fast(d, raw, g, dg, dnx); dg = dnx; continue; }
+        if (fastu && g >= 1 && g < 30) { int dnx = dg + 96; dnx -= 125 & -(dnx >= 125); group_fast(d, raw, ant, g, dg, dnx); dg = dnx; continue; }
 #endif
         const int b0 = g < 31 ? 8 * g : 244, lv = g < 31 ? 0 : 4;
         int16_t (*F)[8] = d->hrow[d->hcur], (*Fp)[8] = d->hrow[d->hcur ^ 1];
         const int16_t (*P)[8] = (const int16_t (*)[8])(d->ph_done ? d->PBf[g] : d->P2[g & 1]), (*Pn)[8] = (const int16_t (*)[8])(d->ph_done && g < 31 ? d->PBf[g + 1] : d->P2[(g + 1) & 1]);
         PM(1);
-        if (g == 31) { phases_k(d, rawn, 0, d->P2[0]); d->pn_ok = 1; } else if (!d->ph_done) phases_k(d, raw, g + 1, d->P2[(g + 1) & 1]);
+        if (g == 31) { phases_k(d, rawn, 0, d->P2[0], antn); d->pn_ok = 1; } else if (!d->ph_done) phases_k(d, raw, g + 1, d->P2[(g + 1) & 1], ant);
         LAP(ns_ang);
         PM(3);
         while (ji < nj && jmp[ji].b <= b0) ji++;
         const int jin = ji < nj && jmp[ji].b <= b0 + 7;          // a jump inside: the lanes' table rows are not in a row
         const int special = g == 31 || (ji < nj && jmp[ji].b <= b0 + 8);
         // the burst after the group's last: its first phase and step
-        int p0n, p1n, dn, dnx = dg + 96; dnx -= 125 & -(dnx >= 125);
-        if (g < 30) { p0n = Pn[0][0]; p1n = Pn[1][0]; dn = nj ? d0_at(dl0, jmp, nj, b0 + 8) : dnx; }
-        else if (g == 30) { p0n = Pn[0][4]; p1n = Pn[1][4]; dn = nj ? d0_at(dl0, jmp, nj, 248) : dnx; }
-        else { p0n = Pn[0][0]; p1n = Pn[1][0]; dn = dln; }
-        const int a0n = (uint16_t)(p0n + d->tk[NofD[dn]] - p1n) >> 2;
+        int p0n, a0n, dn, dnx = dg + 96; dnx -= 125 & -(dnx >= 125);
+        if (g < 30) { p0n = Pn[0][0]; dn = nj ? d0_at(dl0, jmp, nj, b0 + 8) : dnx; a0n = st_a(Pn, 0, 0, d->T1, dn); }
+        else if (g == 30) { p0n = Pn[0][4]; dn = nj ? d0_at(dl0, jmp, nj, 248) : dnx; a0n = st_a(Pn, 4, 0, d->T1, dn); }
+        else { p0n = Pn[0][0]; dn = dln; a0n = st_a(Pn, 0, 0, d->T1, dn); }
         (void)jin;
 #ifdef AAF_NEON
         if (!jin && !d->ref) demod_neon(d, P, NofD[nj ? d0_at(dl0, jmp, nj, b0) : dg], p0n, a0n, d->e8c, F); else
@@ -1319,7 +1367,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
             PM(6);
             for (int j = ji; j < nj && jmp[j].b <= b0 + 8; j++) {
                 const int m = jmp[j].b - 1 - b0; int pn = p0n, an = a0n;
-                if (m < 7) { pn = P[0][m + 1]; an = (uint16_t)(pn + d->tk[NofD[d0_at(dl0, jmp, nj, b0 + m + 1)]] - P[1][m + 1]) >> 2; }
+                if (m < 7) { pn = P[0][m + 1]; an = st_a(P, m + 1, 0, d->T1, d0_at(dl0, jmp, nj, b0 + m + 1)); }
                 demod_fix(d, P, m, d0_at(dl0, jmp, nj, b0 + m), 336 + 14 * jmp[j].c, 0, pn, an, d->e8c, F);
             }
             if (g == 31) demod_fix(d, P, 7, d0_at(dl0, jmp, nj, 251), Ge, 1, p0n, a0n, d->e8c, F);
@@ -1386,7 +1434,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     const double t0 = d->prof ? now_ns() : 0;
     PM(2);
     // (the steps' evidence, where a unit needs it: from all its phases, in read order)
-#define EV() do { if (!have_ev) { if (!d->ph_done) { phases_unit(d, raw, d->PBf, 0, NGRP); d->ph_done = 1; } pb_an(d, d->PBf); tl_evidence(d); have_ev = 1; } } while (0)
+#define EV() do { if (!have_ev) { if (!d->ph_done) { phases_unit(d, raw, d->PBf, 0, NGRP, un->ant); d->ph_done = 1; } pb_an(d, d->PBf); tl_evidence(d); have_ev = 1; } } while (0)
     if (d->tl_v < 0) {                                           // (a stream's first unit)
         EV(); d->tl_v = tl_acquire(d, NULL); d->st.tl_acq++;
         d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125;
@@ -1429,13 +1477,13 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             else pos0n = d->pos0 + 168 * (int64_t)2270 * (du ? du : 1);
         }
         // its phase from its own signal, the place moved by less than a native sample
-        phases_unit(d, rawn, d->PBs, 0, NGRP); pb_an(d, d->PBs); tl_evidence(d);
+        phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
         const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
         int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
         pos0n += sh;
     }
     if (d->prof) d->st.ns_tl += now_ns() - t0;
-    unit_run(d, raw, rawn, un->ant, d->pos0, pos0n, jmp, nj);
+    unit_run(d, raw, rawn, un->ant, nx->ant, d->pos0, pos0n, jmp, nj);
     d->pos0 = pos0n; d->tl_v = (int)(pos0n % 125);
     d->ucount++; d->st.units++;
 #undef EV
@@ -1445,16 +1493,12 @@ int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;
     const uint8_t *s = p + 78;
-    if (!d->have_dc) {                                            // the reads' zero, from the first frame
-        long si = 0, sq = 0; for (int i = 0; i < 2 * U; i++) { si += (int8_t)s[2 * i]; sq += (int8_t)s[2 * i + 1]; }
-        d->dcx = (float)((double)si / (2 * U)); d->dcy = (float)((double)sq / (2 * U)); d->have_dc = 1; d->atab_ok = 0;
-        d->dcq[0] = (int16_t)lrint(256.0 * d->dcx); d->dcq[1] = (int16_t)lrint(256.0 * d->dcy);
-    }
     d->st.frames++; d->st.lost = lost;
     for (int u = 0; u < 2; u++) {
         struct unit cur; const uint8_t *q = s + 2 * U * u;
         memcpy(&cur.r, p + (u ? 54 : 44), 2); memcpy(&cur.mc, p + (u ? 50 : 46), 4);
         cur.seq = seq; cur.idx = (uint8_t)u; cur.ant = (p[25] >> u) & 1; cur.valid = 1;
+        dc_take(d, cur.ant, q);
         // the unit before is closed by this one's stamp and first reads
         if (d->pu.valid) process_unit(d, &d->pu, &cur, d->praw, q);
         d->pu = cur; d->praw = q;                                // (the frame's second unit waits for the next frame, where the caller keeps it)
@@ -1476,7 +1520,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     pic_apply(d); design(d);
     return d;
 }
-void aaf_free(aaf_t *d) { if (!d) return; free(d->fb); free(d->atab); free(d); }
+void aaf_free(aaf_t *d) { if (!d) return; free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }
