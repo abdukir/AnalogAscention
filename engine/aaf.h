@@ -24,6 +24,9 @@ typedef void (*aaf_field_cb)(void *user, const uint8_t *luma, const uint8_t *chr
                              int parity, uint64_t field_no);
 // The picture settings: the same fields and ranges as ardsp_picture_t (ardsp.h)
 typedef struct { int mode, setup, brightness, contrast, saturation, hue, gamma, highlights, white, temp, tint, levelfix; } aaf_picture_t;
+// Called once per finished row (the lowest-delay way out): its luma, the colour of its row pair (the even row's), on
+// the decoding thread; the pointers are rows of the field's buffers.
+typedef void (*aaf_line_cb)(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal);
 
 aaf_t *aaf_new(aaf_field_cb cb, void *user);
 void aaf_free(aaf_t *d);
@@ -42,14 +45,25 @@ void aaf_set_half(aaf_t *d, int on);
 // Colour smoothing (on by default): each cell averaged with its neighbours on the line and, where the colour
 // hardly changes, with the fields before. Takes out colour speckle (noise, fine luma detail read as colour).
 void aaf_set_csmooth(aaf_t *d, int on);
+void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb);
+// The reads' I / Q balance, per antenna: 0 off, 1 the built-in numbers, 2 (default) they follow what a clean carrier
+// shows, slowly and near the built-in ones.
+void aaf_set_iqbal(aaf_t *d, int mode);
+// What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
+// picture as it is.
+void aaf_set_nosignal(aaf_t *d, int mode);
+// The stream was started again (aaf_frame does it itself when the frame count goes back).
+void aaf_restart(aaf_t *d);
 
 typedef struct {
     int locked, vlock, pal, colour_locked;
-    uint64_t frames, units, lines, fields, lock_losses;
+    uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
     uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B
+    double iq_a[2], iq_b[2], iq_ratio[2], iq_corr[2];                       // the I / Q balance in use per antenna (Q' = Q + a Q + b I); measured: power ratio I / Q, correlation
+    double cn_db, cn_db_a, cn_db_b, env_a, env_b, clip_pct; int lev_ok;     // carrier to noise from the envelope's spread (of the antenna read more; each); mean read size; % of reads at a rail; sync and porch at their levels
     double ns_ang, ns_tl, ns_dem, ns_trk, ns_luma, ns_chroma;               // with aaf_set_prof: time spent, ns
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);

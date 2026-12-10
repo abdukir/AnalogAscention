@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
         if (getenv("AAF_SHARP")) aaf_set_sharpness(d, atoi(getenv("AAF_SHARP")));
         if (getenv("AAF_HALF")) aaf_set_half(d, atoi(getenv("AAF_HALF")));
         if (getenv("AAF_CSMOOTH")) aaf_set_csmooth(d, atoi(getenv("AAF_CSMOOTH")));
+        if (getenv("AAF_IQ")) aaf_set_iqbal(d, atoi(getenv("AAF_IQ")));
         quiet = r > 0; bad = 0;
         const double t0 = now();
         for (int i = 0; i < nf; i++) if (aaf_frame(d, buf + off[i], ln[i])) bad++;
@@ -61,6 +62,9 @@ int main(int argc, char **argv) {
     printf("levels: sync %.2f blank %.2f MHz, tip noise %.3f MHz rms, video SNR %.1f dB; colour %d, sc %+.1f Hz, burst gain %.2f noise %.3f\n", st.sync_mhz, st.blank_mhz, st.tip_noise_mhz, st.snr_db, st.colour_locked, st.sc_hz, st.burst_gain, st.burst_noise);
     printf("timeline: units %llu, searched %llu, acquired %llu, drift steps %llu, slips %llu, no stamp %llu, seq gaps %llu | amplitude A %.1f B %.1f, units on B %llu\n", (unsigned long long)st.units, (unsigned long long)st.tl_dp, (unsigned long long)st.tl_acq,
            (unsigned long long)st.tl_drift, (unsigned long long)st.tl_slip, (unsigned long long)st.tl_nostamp, (unsigned long long)st.seq_gaps, st.amp_a, st.amp_b, (unsigned long long)st.units_b);
+    printf("envelope: C/N A %.1f B %.1f dB (in use %.1f), size A %.1f B %.1f, at a rail %.2f %%; sync edges found %llu of %llu lines, levels ok %d; fields without a picture %llu, restarts %llu\n", st.cn_db_a, st.cn_db_b, st.cn_db, st.env_a, st.env_b, st.clip_pct,
+           (unsigned long long)st.hsyncs, (unsigned long long)st.lines, st.lev_ok, (unsigned long long)st.nosig_fields, (unsigned long long)st.restarts);
+    printf("I/Q balance: A a %+.4f b %+.4f (measured ratio %.4f corr %+.4f), B a %+.4f b %+.4f (ratio %.4f corr %+.4f)\n", st.iq_a[0], st.iq_b[0], st.iq_ratio[0], st.iq_corr[0], st.iq_a[1], st.iq_b[1], st.iq_ratio[1], st.iq_corr[1]);
     if (prof) { const double k = 1e-3 / nf; printf("stages, us/frame: phase %.2f timeline %.2f demod %.2f tracker %.2f (luma %.2f chroma %.2f)\n", st.ns_ang * k, st.ns_tl * k, st.ns_dem * k, st.ns_trk * k, st.ns_luma * k, st.ns_chroma * k); }
     return 0;
 }
