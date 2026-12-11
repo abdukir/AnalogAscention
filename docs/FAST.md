@@ -10,7 +10,7 @@ On an installed unit: a line `AA_DECODER=fast` in `analogascention.env` on the r
 receiver; the receiver's log then says `aa: decoder: FAST`. Take the line out for the classic decoder. The menu's
 Sharpness, DMA detail and Noise reduction act on both, and both have the colour gate.
 
-The branch's test image (`0.1.0-beta7-fast2`, "The test image" below) has `/etc/analogascention.env` with that
+The branch's test image (`0.1.0-beta7-fast3`, "The test image" below) has `/etc/analogascention.env` with that
 line: there the fast decoder is the default, and a line `AA_DECODER=classic` in `analogascention.env` on the
 recordings card gives the classic.
 
@@ -1097,9 +1097,9 @@ taking one of the two away leaves the other.)
 
 ## The test image (2026-12-11, evening)
 
-`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7-fast2.img.xz`: the 0.1.0-beta7 test image with the
+`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7-fast3.img.xz`: the 0.1.0-beta7 test image with the
 receiver of this branch (main's 0.1.0-beta7 merged in: documentation and the version; the code of beta7 was in
-the branch already), version `0.1.0-beta7-fast2`, commit 14a5a77 (fast1, of commit 600bc8c, was the first one, before the weak-signal work; not given out), and `/etc/analogascention.env` with
+the branch already), version `0.1.0-beta7-fast3`, commit 7493128 (fast1, of 600bc8c, came before the weak-signal work; fast2, of 14a5a77, before the merge of colorgate: its binary is the one run on the unit below), and `/etc/analogascention.env` with
 `AA_DECODER=fast` (the package's new `ANALOGASCENTION_TEST_ENV`, empty in a release). Made in the beta7 image's
 build tree with only the receiver's package built again: the kernel is the beta7 image's, byte for byte.
 
