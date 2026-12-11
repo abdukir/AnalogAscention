@@ -154,8 +154,9 @@ reference on the box for t1, p5, j1 and the empty channel; app tests unchanged, 
 (governor fixed, best of 3): empty channel 76.6 us a frame (52.5 before, with grey rows), t1 87.8, p5 90.6, j1 125.1.
 Capture card, VTX moved off the channel: snow under the NO SIGNAL panel.
 
-Still open here: on a weak signal the fast picture is black and white and more speckled than the classic's (no click
-repair, wider luma filter), and the noise-made locks on an empty channel still cost time (live 143 us a frame before
+(Closed on 2026-12-11, "A weak signal against the classic" below: the fast picture was more speckled than the
+classic's - no click repair, wider luma filter, the plain noise filter over time.) Still open here: the noise-made
+locks on an empty channel still cost time (live 143 us a frame before
 the early end of such locks; not measured again after it).
 
 ### A delay left over at a unit's end lies in the next unit (2026-12-10)
@@ -925,8 +926,8 @@ NEON = C = the build before on the box (t1, p5, j1).
 
 (The panel is read from the frames themselves, `py/sweep_an3.py` in the scratch tree: someone was in the camera's
 view, and the flight controller's OSD prints messages, so a comparison with a still scene does not work here.)
-In pit mode the fast decoder's picture at 10 dB C/N has more specks than the classic's, and on a channel where
-the classic shows NO SIGNAL (5865, 7 dB) it shows a picture in noise: the weak-signal section's findings, unchanged.
+In pit mode the fast decoder's picture at 10 dB C/N had more specks than the classic's (taken up in the next
+section), and on a channel where the classic shows NO SIGNAL (5865, 7 dB) it shows a picture in noise.
 
 ### Every field, the antennas, a channel change, latency
 
@@ -943,6 +944,69 @@ the classic shows NO SIGNAL (5865, 7 dB) it shows a picture in noise: the weak-s
 (NTSC fields have no row 259; row 180 is 59 rows before the field's last, 3.75 ms on air: from the last row the
 fast decoder's field is ready after about 2.4 ms, as with PAL's 2.6 ms. These latency figures and the three rows
 above them are from the test image's own receiver binary, below.)
+
+## A weak signal against the classic (2026-12-11, night)
+
+Pit mode on this bench leaves a steady carrier of 10 - 11 dB C/N: the same channel, antenna (B), gain (77 / 78) and
+receive filter for both decoders, a still scene, every field on the capture card for 8 s (`sh/pitq.sh`,
+`py/pitdist.py`: a pixel against the median of five fields of its parity; `py/rowjit.py`: a row's sideways shift
+against the still picture). The fast decoder's picture had 2.5 times the classic's change from field to field and
+5 times its dots. What the classic does under 15 dB C/N (off again over 16) and the fast decoder did not:
+
+| The classic, weak signal | The fast decoder before | Now |
+|---|---|---|
+| Noise reduction takes its strong table with the Weak signal assist: 2/16 of a difference up to 10 levels, all of one from 48 on | the plain table always (6/16 up to 6, all from 18) | the same strong table, under the same test of the signal (`aaf_nr_strong`, the receiver's `luma_720`; the colour rows keep the plain one) |
+| Click repair (`ARDSP_CR=3`): a step far from the median of the steps around it takes the nearest turn | none | the same rule on the fast decoder's steps (`demod_c`, `demod_neon`), switched by the menu's Click repair |
+| A softer luma filter with the assist (half the gain at 2 MHz) | the median of five along the row | then two passes of (1 2 1)/4 (`AAF_WSOFT`) |
+| - | the line loop takes 0.15 of each sync edge | 0.03 while the weak stage is on (`AAF_WLOOP=0`: as before) |
+
+Why the dots (measured; `py/fderr.py`, a clean recording with white noise added, the clean decode as the truth): at
+10 dB C/N the fast decoder lost or gained a whole turn 0.99 times in 1000 slots, about once a line, where a
+discriminator at that level should hardly ever. 73 % of those were at the gap between two bursts. A step of two or
+three native samples is put on the turn nearest what its two neighbours say; a read taken in an amplitude dip is
+off by e, the neighbour that shares it is off by e too, and from e = a quarter turn on the step lands a whole turn
+away. With the repair: on flat picture (swing under 3 MHz around the burst) 3.70 -> 0.29 bursts in 1000 with a
+slip at 10 dB, 26.6 -> 3.9 at 8 dB; at edges 37 -> 18.5 and 83 -> 40. What is left is at edges, where the median
+of the neighbours is no guide; telling a damaged read from the edge needs the carrier's amplitude (not done).
+
+The same signal on the capture card, classic against fast (two runs each with the final rule; before: one run):
+
+| | Classic | Fast before | Fast now |
+|---|---|---|---|
+| Mean change against the median of five fields (levels) | 2.00, 1.92 | 4.95 | 1.58, 1.78 |
+| Pixels more than 30 levels off | 0.34, 0.30 % | 1.73 % | 0.38, 0.48 % |
+| Pixels more than 60 levels off | 0.117, 0.104 % | 0.53 % | 0.134, 0.172 % |
+| Dots (connected, over 30) a field | 90, 91 | 385 | 90, 98 |
+| Pixels off for one field only, median field (`py/specks.py`) | 51, 50 | 212 | 99, 116 |
+| Fields with over 200 of those (of 475) | 46, 35 | 261 | 18, 36 |
+| A row's sideways shift, rms (captured pixels, 340 a row) | 0.095, 0.091 | 0.196 | 0.088, 0.087 |
+| Rows more than half a pixel off | 0.59, 0.54 % | 1.57 % | 0.06, 0.07 % |
+
+So: the classic's level in noise and in dots a field, steadier rows, and still about twice the single-field specks
+in a median field (they sit at edges). Colour frames a second apart (`sh/weakab2.sh`, 14 each): the colour
+planes' mean change 1.10 / 1.77 levels (Cr / Cb) for the classic, 0.47 / 1.23 for the fast decoder; both show the
+camera's colour. Pit mode switched on and off in a capture at 10 frames a second (`sh/pitin.sh`): frames without
+the picture, of about 100: classic 21, fast 2.
+
+What it costs and what it leaves alone:
+- Decode time on the box, receiver stopped, three runs: strong t1 114.5 -> 111.2 us a frame, many jumps j1 155.8 ->
+  152.9 (no slower); weak n10 131 -> 144, n4 136 -> 144, the pit-mode recording 134 -> 145: about 11 us a frame
+  while the signal is weak. No row waits for anything new: the filters use rows and fields already there.
+- Latency, NTSC, two starts each: a row handed out 448 / 467 us after its end on air before, 453 / 468 now; the
+  field ready 1.09 / 1.11 ms after its last row before, 1.10 / 1.12 ms now.
+- The 111 recordings: the 80 over 16 dB C/N (or without a picture) decode to the same checksum as before; the 31
+  that change are all under 16 dB. Lock losses as before except two of the weakest: chback1 18 -> 23 with 26 %
+  more lines decoded, and np_5785 (7 dB, an NTSC camera), which ended unlocked as "PAL" after 1385 lines and now
+  holds an NTSC lock over 4998.
+- NEON against the C reference on the box with all of it active (n10, n8, n4, the pit-mode recording, j1, t1): the
+  same checksums. Strong signal live, every field for 60 s: 0 fields with a faulty row in 3591, 0 dropped. A
+  channel change: 40 frames without the picture (classic 42). Application tests unchanged: 0 failed (7 suites);
+  the packaging script's: 455 passed, 0 failed.
+- An NTSC camera only (the bench's is on NTSC now); PAL by its recordings.
+
+(A first try, replacing a slot that sticks out from both neighbours by their mean, made it worse: 2.4 -> 3.4 % of
+the pixels off. The error of a bad read is in two steps with opposite signs and cancels in the picture's filter;
+taking one of the two away leaves the other.)
 
 ## The test image (2026-12-11, evening)
 
