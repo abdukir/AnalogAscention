@@ -3083,7 +3083,7 @@ int  aa_audio_khz(void) { return ardsp_audio_khz(); }
 int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
 void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }
 void aa_audio_info(aa_audio_info_t *ai) { ardsp_audio_stat_t as; ardsp_audio_stat(&as); ai->khz = as.khz; ai->playing = as.open; ai->spread = as.cv; ai->dev_khz = as.dev_khz; ai->off_khz = as.off_khz; ai->samples = as.samples; }
-void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); }
+void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); aa_fast_set_chroma_gate(lo, hi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }

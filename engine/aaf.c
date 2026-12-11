@@ -68,6 +68,7 @@
 #define NTL 17                          // luma filter: slots a pixel
 #define NC (AAF_COLS / 4)               // colour samples a line
 #define CM 24                           // (their buffers' margin)
+#define CEO 20                          // (the colour gate's energies: the same margin in cells, and the gate's reach)
 #define PXS 1.125                       // slots a pixel
 #define PC0 (69.0 / 64)                 // a group's first pixel: slots after the start of the burst before its first
 #define NOSTAMP (-100000)
@@ -146,6 +147,7 @@ struct aaf {
     int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
     float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
+    int cgate, ln_gw, ce_ok[2]; float cg_lo, cg_hi, cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
 };
@@ -1070,7 +1072,7 @@ static void design(aaf_t *d) {
     design_t *k = malloc(sizeof *k); if (!k) return;
     design_for(d->pal, d->colour, d->sharp, d->detail, k);
     memcpy(d->lco, k->lco, sizeof d->lco); memcpy(d->kx, k->kx, sizeof d->kx); memcpy(d->kz, k->kz, sizeof d->kz); memcpy(d->cmv, k->cmv, sizeof d->cmv); memcpy(d->smv, k->smv, sizeof d->smv);
-    memcpy(d->bcr, k->bcr, sizeof d->bcr); memcpy(d->bci, k->bci, sizeof d->bci); d->c72 = k->c72; d->s72 = k->s72; d->boff = k->boff; d->f32 = k->f32; d->fsc_slot = k->fsc_slot;
+    memcpy(d->bcr, k->bcr, sizeof d->bcr); memcpy(d->bci, k->bci, sizeof d->bci); d->c72 = k->c72; d->s72 = k->s72; d->boff = k->boff; d->f32 = k->f32; d->fsc_slot = k->fsc_slot; d->cg_kt = 36.0f * powf(sinf((float)(2 * M_PI) * (float)k->fsc_slot), 4.0f);
     d->tab_pal = d->pal; d->tab_colour = d->colour; d->tab_sharp = d->sharp; d->tab_detail = d->detail;
     free(k);
 }
@@ -1221,9 +1223,29 @@ static inline void cdot(const int16_t *f, const int16_t *cr, const int16_t *ci, 
     *re = sr; *im = si;
 #endif
 }
+// The colour gate (the classic decoder's: dma_wide.inc dmaw_gate). A colour is one tone in the subcarrier's band, and
+// it lasts; what a sharp edge, a small bright thing, the OSD's glyphs or noise leave in the band is short or not a
+// tone. Per burst the band's energy e: the second differences two slots apart (a band-pass about a quarter of the
+// slot rate, 4.17 MHz: -17 dB at 1 MHz, -7 dB at 2), one a slot (each slot with the ones two and four before it), an
+// eighth each, squared. Two cells next to each other (their windows, each a raised cosine over two bursts, add up to
+// a flat one as long as the classic's, 1.07 us), the two lines of a colour row as one (cgate_row): the tone they
+// share A = |their mean, a quarter|^2, the band's energy under them E = e / 2 + e + e / 2 of their three bursts. For
+// a lasting tone E = kt A (kt = 36 sin^4(2 pi fsc x 60 ns): 35.3 PAL, 32.6 NTSC); r = kt A / E falls with whatever
+// else is in the band and with a tone that fills only a part. The gate is closed below lo and open from hi, a
+// straight ramp between (0.25 and 0.55 for the classic's 0.2 and 0.35 of its own measure: aaf_set_colour_gate), one
+// value for the two cells' four colour samples. One division and no product that feeds a sum: the same bits with and
+// without fused multiply-adds. w (Q15): how much of the gate is applied on this line (less on a noisy signal, where
+// the band's noise would close it on real colours).
+static inline int cg_d2(int a, int b, int c) { return sat16(((a + c) >> 1) - b) >> 2; }
+static inline int cg_q(int ua, int ub, int va, int vb, int32_t E, float rlo, float kg, int w) {
+    const int32_t x = sat16(ua + ub) >> 3, z = (sat16(va + vb) * 181) >> 10, A = x * x + z * z;   // (V as sent: x 1.414, 181 / 128)
+    float g = ((float)A / (float)(E > 1 ? E : 1) - rlo) * kg; g = g < 0.0f ? 0.0f : g > 1.0f ? 1.0f : g;
+    const int q15 = (int)(g * 32767.0f);
+    return 32767 - (((32767 - q15) * w) >> 15);
+}
 // Per burst the chroma phasor of its cell (X + iZ about the burst's start), turned by the reference rc + i rs of the
 // lane (the subcarrier at the cell's time against the line's burst, the gain in it): U and V x 64.
-static void cells_c(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo) {
+static void cells_c(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo, int32_t *Eo) {
     const int16_t *kx = &d->kx[0][0], *kz = &d->kz[0][0];
     for (int m = 0; m < 8; m++) {
         int16_t X[4] = {0, 0, 0, 0}, Z[4] = {0, 0, 0, 0};          // (the burst before / this one, even / odd rows)
@@ -1233,6 +1255,14 @@ static void cells_c(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8
         }
         const int16_t Xs = qshl16(sat16(sat16(X[0] + X[1]) + sat16(X[2] + X[3])), d->ln_csh), Zs = qshl16(sat16(sat16(Z[0] + Z[1]) + sat16(Z[2] + Z[3])), d->ln_csh);
         Uo[m] = sat16(qdmulh(Xs, rc[m]) + qdmulh(Zs, rs[m])); Vo[m] = qdmulh(sat16(qdmulh(Zs, rc[m]) - qdmulh(Xs, rs[m])), d->ln_kv);
+        if (Eo) {                                                     // (the band's energy of this burst: each slot with the ones two and four before)
+            int32_t E = 0;
+            for (int k = 0; k < 9; k++) {
+                const int f2 = k >= 2 ? C[k - 2][m] : m ? C[k + 7][m - 1] : Pv[k + 7][7], f4 = k >= 4 ? C[k - 4][m] : m ? C[k + 5][m - 1] : Pv[k + 5][7];
+                const int h = cg_d2(C[k][m], f2, f4); E += h * h;
+            }
+            Eo[m] = E;
+        }
     }
 }
 static void rot_c(const aaf_t *d, int cg, int sg, int16_t *rc, int16_t *rs) {
@@ -1255,7 +1285,7 @@ static void cout_c(aaf_t *d, const int16_t *Uv, const int16_t *Vv, int w1, int16
     memcpy(d->uh, Uv, 16); memcpy(d->vh, Vv, 16);
 }
 #ifdef AAF_NEON
-INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo) {
+INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo, int32_t *Eo) {
     const int16x8_t kx0 = vld1q_s16(d->kx[0]), kx1 = vld1q_s16(d->kx[1]), kx2 = vld1q_s16(d->kx[2]), kz0 = vld1q_s16(d->kz[0]), kz1 = vld1q_s16(d->kz[1]), kz2 = vld1q_s16(d->kz[2]);
     int16x8_t X[4], Z[4];
 #define CR0(r, pa, pb, pl, ca, cb, cl) { const int16x8_t c = vld1q_s16(C[r]), p = vextq_s16(vld1q_s16(Pv[r]), c, 7); \
@@ -1270,6 +1300,17 @@ INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8
     const int16x8_t Xs = vqshlq_s16(vqaddq_s16(vqaddq_s16(X[0], X[1]), vqaddq_s16(X[2], X[3])), sh), Zs = vqshlq_s16(vqaddq_s16(vqaddq_s16(Z[0], Z[1]), vqaddq_s16(Z[2], Z[3])), sh);
     vst1q_s16(Uo, vqaddq_s16(vqdmulhq_s16(Xs, c), vqdmulhq_s16(Zs, s)));
     vst1q_s16(Vo, vqdmulhq_s16(vqsubq_s16(vqdmulhq_s16(Zs, c), vqdmulhq_s16(Xs, s)), vdupq_n_s16(d->ln_kv)));
+    if (Eo) {                                                         // (the bursts' band energy, for the colour gate)
+        const int16x8_t c0 = vld1q_s16(C[0]), c1 = vld1q_s16(C[1]), c2 = vld1q_s16(C[2]), c3 = vld1q_s16(C[3]), c4 = vld1q_s16(C[4]), c5 = vld1q_s16(C[5]), c6 = vld1q_s16(C[6]), c7 = vld1q_s16(C[7]), c8 = vld1q_s16(C[8]);
+        const int16x8_t p5 = vextq_s16(vld1q_s16(Pv[5]), c5, 7), p6 = vextq_s16(vld1q_s16(Pv[6]), c6, 7), p7 = vextq_s16(vld1q_s16(Pv[7]), c7, 7), p8 = vextq_s16(vld1q_s16(Pv[8]), c8, 7);
+        int32x4_t el, eh;
+#define CE0(a, f2, f4) { const int16x8_t h = vshrq_n_s16(vqsubq_s16(vhaddq_s16(a, f4), f2), 2); el = vmull_s16(vget_low_s16(h), vget_low_s16(h)); eh = vmull_high_s16(h, h); }
+#define CE(a, f2, f4) { const int16x8_t h = vshrq_n_s16(vqsubq_s16(vhaddq_s16(a, f4), f2), 2); el = vmlal_s16(el, vget_low_s16(h), vget_low_s16(h)); eh = vmlal_high_s16(eh, h, h); }
+        CE0(c0, p7, p5) CE(c1, p8, p6) CE(c2, c0, p7) CE(c3, c1, p8) CE(c4, c2, c0) CE(c5, c3, c1) CE(c6, c4, c2) CE(c7, c5, c3) CE(c8, c6, c4)
+#undef CE
+#undef CE0
+        vst1q_s32(Eo, el); vst1q_s32(Eo + 4, eh);
+    }
 }
 INL void rot_neon(const aaf_t *d, int cg, int sg, int16_t *rc, int16_t *rs) {
     const int16x8_t cm = vld1q_s16(d->cmv), sm = vld1q_s16(d->smv), vc = vdupq_n_s16((int16_t)cg), vs = vdupq_n_s16((int16_t)sg);
@@ -1290,12 +1331,12 @@ INL void cout_neon(aaf_t *d, const int16_t *Uv, const int16_t *Vv, int w1, int16
 // The group's cells and the line's colour samples between them. tg: the group's first slot, Sg / sphg: the slip
 // there (time and subcarrier phase); a jump inside turns the reference of the lanes from mj on by dph more.
 // the group's cells, turned, and the two samples each gives
-KRN void chroma_k(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], int w1, int16_t *ou, int16_t *ov) {
+KRN void chroma_k(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], int w1, int16_t *ou, int16_t *ov, int32_t *oe) {
     int16_t Uv[8] AL16, Vv[8] AL16;
 #ifdef AAF_NEON
-    if (!d->ref) { cells_neon(d, C, Pv, d->ln_rc, d->ln_rs, Uv, Vv); cout_neon(d, Uv, Vv, w1, ou, ov); return; }
+    if (!d->ref) { cells_neon(d, C, Pv, d->ln_rc, d->ln_rs, Uv, Vv, oe); cout_neon(d, Uv, Vv, w1, ou, ov); return; }
 #endif
-    cells_c(d, C, Pv, d->ln_rc, d->ln_rs, Uv, Vv); cout_c(d, Uv, Vv, w1, ou, ov);
+    cells_c(d, C, Pv, d->ln_rc, d->ln_rs, Uv, Vv, oe); cout_c(d, Uv, Vv, w1, ou, ov);
 }
 INL void chroma_group(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], int64_t tg, double Sg, uint32_t sphg, int lv, int mj, uint32_t dph, int keep) {
     int i1, w1;
@@ -1325,18 +1366,18 @@ INL void chroma_group(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], i
         }
     }
     d->ln_crok = keep;
-    int16_t *ou = d->cu[d->ln_cur] + CM, *ov = d->cv[d->ln_cur] + CM;
+    int16_t *ou = d->cu[d->ln_cur] + CM, *ov = d->cv[d->ln_cur] + CM; int32_t *oe = d->ln_gw ? d->ce[d->ln_cur] + CEO : NULL, te[8] AL16;
     const int direct = !lv && i1 >= -CM && i1 + 16 <= NC + CM, first = i1 + 2 * lv;
-    chroma_k(d, C, Pv, w1, direct ? ou + i1 : tu, direct ? ov + i1 : tv);
-    if (!direct) for (int i = 2 * lv; i < 16; i++) { const int x = i1 + i; if (x >= -CM && x < NC + CM) { ou[x] = tu[i]; ov[x] = tv[i]; } }
+    chroma_k(d, C, Pv, w1, direct ? ou + i1 : tu, direct ? ov + i1 : tv, !oe ? NULL : direct ? oe + (i1 >> 1) : te);
+    if (!direct) for (int i = 2 * lv; i < 16; i++) { const int x = i1 + i; if (x >= -CM && x < NC + CM) { ou[x] = tu[i]; ov[x] = tv[i]; if (oe) oe[x >> 1] = te[i >> 1]; } }
     if (d->ln_cnext > -CM && first > d->ln_cnext && first - d->ln_cnext < 8)         // (the grid moved on at a unit's change)
-        for (int x = d->ln_cnext; x < first && x < NC + CM; x++) { ou[x] = ou[d->ln_cnext - 1]; ov[x] = ov[d->ln_cnext - 1]; }
+        for (int x = d->ln_cnext; x < first && x < NC + CM; x++) { ou[x] = ou[d->ln_cnext - 1]; ov[x] = ov[d->ln_cnext - 1]; if (oe) oe[x >> 1] = oe[(d->ln_cnext - 1) >> 1]; }
     d->ln_cnext = i1 + 16;
 }
 // The line's burst against the subcarrier counted in time (a second-order loop follows the phase and its turn per
 // line; PAL: the burst's side gives the V switch), and from it the reference for the line's cells.
 HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
-    d->ln_cuse = 0; d->ln_cur = (int)(d->s_lines & 1); d->ln_cnext = -1000; d->ln_cok = d->ln_crok = 0;
+    d->ln_cuse = 0; d->ln_cur = (int)(d->s_lines & 1); d->ln_cnext = -1000; d->ln_cok = d->ln_crok = 0; d->ln_gw = 0; d->ce_ok[d->ln_cur] = 0;
     if (!d->colour || n0 + d->boff < d->fb_n0) return;
     if (!(row & 1) && row >= 0 && row < AAF_MAX_FIELD_LINES) {          // (the row's colour of the fields before and its place in the field: wanted at the line's end)
         const char *q = (const char *)d->fcs[row >> 1], *w = (const char *)d->fieldc[row];
@@ -1350,6 +1391,16 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     const float ph = atan2f(fi, fr) * (float)(0.5 / M_PI) - ph0, am = sqrtf(fr * fr + fi * fi);
     const int picline = row >= (d->pal ? 8 : 10) && row < (d->pal ? 311 : 261);     // (lines that have a burst)
     d->sw_par = d->sw_par > 0 ? -1 : 1;                              // (PAL: V turns over line by line)
+    if (d->cgate && picline && am > 0.05f * d->g) {
+        // (the band's energy over the burst against its tone's: what is over is noise, as a share of the tone's)
+        const int16_t *f = slot(d, n0 + d->boff); int32_t eb = 0;
+        for (int t = 0; t < 28; t++) { const int h = cg_d2(f[t], f[t + 2], f[t + 4]); eb += h * h; }
+        const float tone = d->cg_kt * am * am * (1.0f / 16.0f), nb = ((float)eb * (18.0f / 28.0f) - tone) / (tone > 1.0f ? tone : 1.0f);
+        d->cg_nb += 0.03f * (nb - d->cg_nb);
+#ifdef AAF_DEBUG
+        { static int dbg = -1; static unsigned k; if (dbg < 0) dbg = getenv("AAF_CGDBG") ? atoi(getenv("AAF_CGDBG")) : 0; if (dbg && !(k++ % 4001)) fprintf(stderr, "cg burst: am %.0f g %.0f | band energy / tone %.3f | noise share now %.3f smoothed %.3f\n", (double)am, (double)d->g, (double)((float)eb * (18.0f / 28.0f) / (tone > 1.0f ? tone : 1.0f)), (double)nb, (double)d->cg_nb); }
+#endif
+    }
     if (picline && am > 0.05f * d->g) {
         if (!d->bl_on) { d->bl_ph = ph; d->bl_dph = 0; d->bl_amp = am; d->bl_on = 1; d->bl_n = 0; d->bz_ok = 0; d->sw_q = 0; d->sw_dis = 0; }
         float pred = d->bl_ph + d->bl_dph, e = ph - pred, ce; int upd = 1; e -= floorf(e + 0.5f);
@@ -1400,6 +1451,13 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     while (sh < 10 && gq / (double)(1 << sh) >= 0.98) sh++;
     d->ln_csh = (int16_t)sh; d->ln_cgain = (int16_t)lrint(gq / (double)(1 << sh) * 32768.0); d->ln_kv = (int16_t)(23232 * (d->pal ? d->pal_sw : 1));
     d->ln_cuse = 1;
+    if (d->cgate) {
+        const float sh = d->cg_nb < 0 ? 0 : d->cg_nb, w = sh <= d->cg_n0 ? 1.0f : sh >= d->cg_n1 ? 0.0f : (d->cg_n1 - sh) / (d->cg_n1 - d->cg_n0);
+        // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
+        const float ku = fabsf(d->cg_u) > 1e-3f ? d->bl_amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
+        d->cg_rlo = kl > 0 ? d->cg_lo / kl : 0; d->cg_kg = kl / (d->cg_hi - d->cg_lo);
+        d->ln_gw = d->cg_hi > d->cg_lo && kl > 0 ? (int)(32767.0f * w) : 0; d->ce_ok[d->ln_cur] = d->ln_gw != 0;
+    }
 }
 // an even row's colour: the mean of this line and the one before (cross-colour cancels, PAL's phase errors too), as
 // (Cb, Cr) pairs, each sample twice
@@ -1411,9 +1469,57 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
 // show against the fields before (cnz: its usual size, 1/16 levels; 20 and 56 levels on a clean signal), and colour
 // smaller than the noise left after the averages goes out as none (weak signal: the snow stays grey, real colours
 // stay). smooth 0: the two lines' mean only.
+#ifdef AAF_NEON
+// (thirty-two samples a step: eight gates)
+INL void cgate_neon(const int16_t *a, const int16_t *b, const int16_t *c, const int16_t *e, const int32_t *ea, const int32_t *eb, int16_t *tu, int16_t *tv, float rlo, float kg, int w) {
+    const int32x4_t w32 = vdupq_n_s32(w), q32 = vdupq_n_s32(32767), one = vdupq_n_s32(1);
+    const float32x4_t vrlo = vdupq_n_f32(rlo), vkg = vdupq_n_f32(kg), f0 = vdupq_n_f32(0.0f), f1 = vdupq_n_f32(1.0f), fq = vdupq_n_f32(32767.0f);
+    for (int i = 0; i < NC + 29; i += 32) {
+        const int16x8_t u0 = vhaddq_s16(vld1q_s16(a + i), vld1q_s16(b + i)), u1 = vhaddq_s16(vld1q_s16(a + i + 8), vld1q_s16(b + i + 8)), u2 = vhaddq_s16(vld1q_s16(a + i + 16), vld1q_s16(b + i + 16)), u3 = vhaddq_s16(vld1q_s16(a + i + 24), vld1q_s16(b + i + 24));
+        const int16x8_t v0 = vhaddq_s16(vld1q_s16(c + i), vld1q_s16(e + i)), v1 = vhaddq_s16(vld1q_s16(c + i + 8), vld1q_s16(e + i + 8)), v2 = vhaddq_s16(vld1q_s16(c + i + 16), vld1q_s16(e + i + 16)), v3 = vhaddq_s16(vld1q_s16(c + i + 24), vld1q_s16(e + i + 24));
+        const int16x8_t ue = vuzp1q_s16(vuzp1q_s16(u0, u1), vuzp1q_s16(u2, u3)), uo = vuzp2q_s16(vuzp1q_s16(u0, u1), vuzp1q_s16(u2, u3));     // (samples i and i + 2 of each four)
+        const int16x8_t ve = vuzp1q_s16(vuzp1q_s16(v0, v1), vuzp1q_s16(v2, v3)), vo = vuzp2q_s16(vuzp1q_s16(v0, v1), vuzp1q_s16(v2, v3));
+        const int16x8_t x = vshrq_n_s16(vqaddq_s16(ue, uo), 3), zs = vqaddq_s16(ve, vo);
+        const int32x4_t zl = vshrq_n_s32(vmull_n_s16(vget_low_s16(zs), 181), 10), zh = vshrq_n_s32(vmull_high_n_s16(zs, 181), 10);
+        const int32x4_t Al = vaddq_s32(vmull_s16(vget_low_s16(x), vget_low_s16(x)), vmulq_s32(zl, zl)), Ah = vaddq_s32(vmull_high_s16(x, x), vmulq_s32(zh, zh));
+        const int ci = i >> 1;
+        const int32x4x2_t pa = vld2q_s32(ea + ci - 1), pb = vld2q_s32(ea + ci + 7), ra = vld2q_s32(eb + ci - 1), rb = vld2q_s32(eb + ci + 7);   // (val[0]: the cells before the pairs, val[1]: the pairs' first; the next val[0]: their second)
+        const int32x4_t m0 = vhaddq_s32(pa.val[0], ra.val[0]), m1 = vhaddq_s32(pa.val[1], ra.val[1]), m2 = vhaddq_s32(pb.val[0], rb.val[0]), m3 = vhaddq_s32(pb.val[1], rb.val[1]);
+        const int32x4_t m4 = vhaddq_s32(vld1q_dup_s32(ea + ci + 15), vld1q_dup_s32(eb + ci + 15));
+        const int32x4_t El = vaddq_s32(vaddq_s32(vshrq_n_s32(m0, 1), m1), vshrq_n_s32(vextq_s32(m0, m2, 1), 1)), Eh = vaddq_s32(vaddq_s32(vshrq_n_s32(m2, 1), m3), vshrq_n_s32(vextq_s32(m2, m4, 1), 1));
+#define CGQ(A, E) ({ float32x4_t g = vmulq_f32(vsubq_f32(vdivq_f32(vcvtq_f32_s32(A), vcvtq_f32_s32(vmaxq_s32(E, one))), vrlo), vkg); g = vminq_f32(vmaxq_f32(g, f0), f1); \
+        vsubq_s32(q32, vshrq_n_s32(vmulq_s32(vsubq_s32(q32, vcvtq_s32_f32(vmulq_f32(g, fq))), w32), 15)); })
+        const int32x4_t ql = CGQ(Al, El), qh = CGQ(Ah, Eh);
+#undef CGQ
+        const int16x8_t q = vcombine_s16(vmovn_s32(ql), vmovn_s32(qh));
+        const int16x8_t qa = vzip1q_s16(q, q), qb = vzip2q_s16(q, q), g0 = vzip1q_s16(qa, qa), g1 = vzip2q_s16(qa, qa), g2 = vzip1q_s16(qb, qb), g3 = vzip2q_s16(qb, qb);
+        vst1q_s16(tu + i, vqrdmulhq_s16(u0, g0)); vst1q_s16(tu + i + 8, vqrdmulhq_s16(u1, g1)); vst1q_s16(tu + i + 16, vqrdmulhq_s16(u2, g2)); vst1q_s16(tu + i + 24, vqrdmulhq_s16(u3, g3));
+        vst1q_s16(tv + i, vqrdmulhq_s16(v0, g0)); vst1q_s16(tv + i + 8, vqrdmulhq_s16(v1, g1)); vst1q_s16(tv + i + 16, vqrdmulhq_s16(v2, g2)); vst1q_s16(tv + i + 24, vqrdmulhq_s16(v3, g3));
+    }
+}
+#endif
+// The row's colour (the two lines' mean) through the gate, into tu, tv (two samples a cell; a gate for each two cells'
+// four samples; the band's energy: the two lines' mean)
+HOT static void cgate_row(aaf_t *d, const int16_t *a, const int16_t *b, const int16_t *c, const int16_t *e, const int32_t *ea, const int32_t *eb) {
+    int16_t *tu = d->cg_tu, *tv = d->cg_tv; const int w = d->ln_gw;
+#ifdef AAF_NEON
+    if (!d->ref) { cgate_neon(a, b, c, e, ea, eb, tu, tv, d->cg_rlo, d->cg_kg, w); return; }
+#endif
+    for (int i = 0; i < NC + 29; i += 4) {
+        const int ci = i >> 1; int16_t hu[4], hv[4];
+        for (int k = 0; k < 4; k++) { hu[k] = (int16_t)((a[i + k] + b[i + k]) >> 1); hv[k] = (int16_t)((c[i + k] + e[i + k]) >> 1); }
+        const int32_t E = (((ea[ci - 1] + (int64_t)eb[ci - 1]) >> 1) >> 1) + (int32_t)((ea[ci] + (int64_t)eb[ci]) >> 1) + (((ea[ci + 1] + (int64_t)eb[ci + 1]) >> 1) >> 1);
+        const int16_t q = (int16_t)cg_q(hu[0], hu[2], hv[0], hv[2], E, d->cg_rlo, d->cg_kg, w);
+        for (int k = 0; k < 4; k++) { tu[i + k] = qrdmulh(hu[k], q); tv[i + k] = qrdmulh(hv[k], q); }
+    }
+}
 HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
     const int16_t *a = d->cu[d->ln_cur] + CM, *b = d->cu[d->ln_cur ^ 1] + CM, *c = d->cv[d->ln_cur] + CM, *e = d->cv[d->ln_cur ^ 1] + CM;
     if (!have_prev) { b = a; e = c; }
+    if (d->ln_gw) {                                                   // (the colour gate: the row's two lines as one)
+        cgate_row(d, a, b, c, e, d->ce[d->ln_cur] + CEO, d->ce[have_prev && d->ce_ok[d->ln_cur ^ 1] ? d->ln_cur ^ 1 : d->ln_cur] + CEO);     // (the line before had no gate: its energies are not this field's)
+        a = b = d->cg_tu; c = e = d->cg_tv;
+    }
     uint8_t *pc = d->fieldc[row]; const int ou = 128 + (int)lrintf(d->off_u), ov = 128 + (int)lrintf(d->off_v); int i = 0;
     int16_t *su = d->fcs[row >> 1][0], *sv = d->fcs[row >> 1][1]; const int sm = d->csmooth, fresh = !d->fcs_ok[row >> 1] || !sm;
     d->fcs_ok[row >> 1] = 1;
@@ -2086,7 +2192,7 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dn
             const int i1 = d->ln_ci1 + 16;
             if (d->ln_cok && d->ln_crok && i1 == d->ln_cnext && i1 >= 0 && i1 + 16 <= NC) {
                 rstep_neon(d);
-                chroma_k(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, d->ln_cw1, d->cu[d->ln_cur] + CM + i1, d->cv[d->ln_cur] + CM + i1);
+                chroma_k(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, d->ln_cw1, d->cu[d->ln_cur] + CM + i1, d->cv[d->ln_cur] + CM + i1, d->ln_gw ? d->ce[d->ln_cur] + CEO + (i1 >> 1) : NULL);
                 d->ln_ci1 = i1; d->ln_cnext = i1 + 16;
             } else chroma_group(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, tg, Sg, sphg, 0, 0, 0, 1);
         }
@@ -2436,7 +2542,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
@@ -2451,6 +2557,14 @@ void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dir
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }
 void aaf_set_detail(aaf_t *d, int mode) { d->detail = mode < 0 ? 0 : mode > 3 ? 3 : mode; }
+// (lo, hi: the classic decoder's thresholds in hundredths of its measure, 20 and 35 its default; hi <= lo: no gate.
+// This gate works on a colour row's two lines as one, which takes a little more at the same numbers: twice the
+// classic's, less 0.15, is where the capture card showed the two alike (2026-12-11, docs/FAST.md))
+void aaf_set_colour_gate(aaf_t *d, int lo, int hi) {
+    d->cgate = hi > lo; d->cg_lo = 0.02f * (float)lo - 0.15f; d->cg_hi = 0.02f * (float)hi - 0.15f;
+    if (d->cg_lo < 0.01f) d->cg_lo = 0.01f;
+    if (d->cg_hi < d->cg_lo + 0.05f) d->cg_hi = d->cg_lo + 0.05f;
+}
 void aaf_set_standard(aaf_t *d, int mode) { d->std_mode = mode; }
 void aaf_set_prof(aaf_t *d, int on) { d->prof = on; }
 void aaf_set_ref(aaf_t *d, int on) { d->ref = on; }

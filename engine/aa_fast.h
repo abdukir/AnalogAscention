@@ -45,6 +45,7 @@ void aa_fast_set_standard(int mode);
 void aa_fast_set_nosignal(int mode);
 void aa_fast_set_noise_reduction(int on);
 void aa_fast_set_detail(int mode);
+void aa_fast_set_chroma_gate(int lo, int hi);   // the colour gate's thresholds (aa_set_dma_chroma_gate: hundredths, 20 and 35; hi <= lo: off)
 void aa_fast_info(aa_fast_info_t *i);
 #else
 // (a build without the lean decoder, as the engine's own tests are: nothing starts, every frame goes the usual way)
@@ -65,6 +66,7 @@ static inline void aa_fast_set_standard(int mode) { (void)mode; }
 static inline void aa_fast_set_nosignal(int mode) { (void)mode; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
 static inline void aa_fast_set_detail(int mode) { (void)mode; }
+static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }
 #endif
 #endif

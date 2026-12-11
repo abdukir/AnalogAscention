@@ -69,6 +69,7 @@ uint64_t aaf_mc64(const aaf_t *d, uint32_t mc);
 void aaf_set_iqbal(aaf_t *d, int mode);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
 // picture as it is.
+void aaf_set_colour_gate(aaf_t *d, int lo, int hi);  // the colour gate (the classic decoder's dmaw_gate): its thresholds in hundredths, 20 and 35 the default; hi <= lo: off. Off in a new decoder (AAF_CGATE=1 on)
 void aaf_set_noise_reduction(aaf_t *d, int on);      // the classic decoder's noise filter over time, on the decoder's own rows (default off, AAF_NR=1 on: the receiver filters in aa_fast.c)
 const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step towards the new value for a difference of -128 .. 127 (index + 128, int8); 1: |difference| 0 .. 31 less that step
 void aaf_set_nosignal(aaf_t *d, int mode);

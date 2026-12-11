@@ -8,7 +8,7 @@ application's Makefile sets it; the test builds do not, and compile unchanged).
 On an installed unit: a line `AA_DECODER=fast` in `analogascention.env` on the recordings card
 (`/media/dvr/analogascention.env`, or `/etc/analogascention.env`), read by `analogascention-ctl` at each start of the
 receiver; the receiver's log then says `aa: decoder: FAST`. Take the line out for the classic decoder. The menu's
-Sharpness, DMA detail and Noise reduction act on both.
+Sharpness, DMA detail and Noise reduction act on both, and both have the colour gate.
 
 Everything below was measured on 2026-12-10 on a Caddx Ascent VRX Pro (RK3568, 4 x Cortex-A55 at 1.992 GHz,
 performance governor), branch `fast20`.
@@ -84,6 +84,15 @@ live strong signal (sh/lat2.sh, out/lat_v32_*): fast 6.30 and 6.32 ms median (p9
 And once more the same day with the picture settings below (noise reduction and the classic's luma response in the
 fast decoder; out/lat_v42_*): fast 6.33 and 6.29 ms median (p99 7.30 and 6.90), classic 9.21 and 9.71 ms (p99 9.47
 and 9.96). A row's end on air to the row handed out: 0.45 and 0.44 ms median. Nothing moved.
+
+With the colour gate (below; out/lat_v50*, sh/lat3.sh), six starts with the gate: 6.35, 6.31, 6.27, 6.30, 6.39 and
+6.29 ms median (p99 6.86 - 7.15); four starts of the same build without it: 6.29, 6.28, 6.30, 6.32 ms (p99 6.93 -
+7.11). A row's end on air to the row handed out: 0.43 - 0.45 ms median in all ten. The classic that night: 11.71 and
+8.36 ms (its display lock settles at a different phase from start to start). Three of these starts first read 0.7
+to 1.6 ms later, and it was the analysis: where the first second after the start has a stall, its least transfer
+time lies 6 to 13 ms above the others', and the straight line `lat_e2e.py` fitted through every second's least time
+(the two clocks' drift) came out at -53 to -116 us/s for a true -8.5. The fit now uses the seconds after the first
+five; the earlier runs' figures do not change with it (they had no such second).
 
 ## The same picture?
 
@@ -328,11 +337,54 @@ than 12 levels from the still scene's median, a frame: fast 1 825, classic 250, 
 switched off (`ARDSP_DMAW_GTH=0,0`) 10 074 - the colour is in the signal, the fast decoder's averages over lines,
 cells and fields take most of it, the gate the rest. The mean colour size of the picture: 11.0 fast, 11.5 classic
 without the gate, 7.5 with it. A gate over three lines was tried and did not do it (these colours are the same on
-the lines; fast20 exp3/aaf_gate3.c). The fast decoder has no gate yet.
+the lines; fast20 exp3/aaf_gate3.c). The gate itself is the next section.
 
 Checks of this step: decoder time on the box, receiver stopped, 111.5 - 111.8 us a frame (110.0 - 112.0 before);
 the 84 recordings, no result line changed; NEON against the C reference on the box with the filter on and off;
 `make apptest` 0 failed; latency as above.
+
+## The colour gate (2026-12-11)
+
+The fast decoder now has the classic's gate, by its own means (`aaf.c`, `cgate_row`):
+
+- **What the band holds.** Per burst (nine slots) the energy of the second differences two slots apart, a band-pass
+  about 4.17 MHz, one a slot: the cell kernel has these samples in its registers already.
+- **The tone.** Two cells next to each other (their raised-cosine windows add up to a flat one, 1.07 us, the length
+  of the classic's window) and the two lines of a colour row as one: the tone they share, squared, against the band's
+  energy under them. A lasting colour gives the largest ratio there is; a glyph's edge, a small light, noise or a
+  colour that fills only a part of the window give less.
+- **The gate.** Closed below the lower threshold, open from the upper one, a straight ramp between, one value for
+  the two cells' four colour samples of the row; applied before the row's smoothing across cells and over fields.
+- **Weak signals.** How much of the gate is applied follows the noise the band holds at the line's burst (smoothed
+  over lines): all of it up to a noise share of 0.1, none from 0.5. On the weak recordings the gate changes nothing
+  (pit1, pitc, same_a, dash1: the same colour to the hundredth of a level), so a noisy picture keeps its colour.
+
+The thresholds are the engine's (`aa_set_dma_chroma_gate`, the lab command `dmagate LO HI`, 20 and 35 by default,
+`hi <= lo`: no gate), mapped to this gate's measure where the capture card showed the two decoders alike.
+`AA_FAST_CGATE=0`: no gate in the fast decoder; `AA_FAST_CGATE=LO,HI`: these thresholds.
+
+On the capture card (sh/gatesweep.sh, py/gateab.py: 20 frames a second apart, each setting in turn; the room was
+dark that night, so the camera's own noise is in every figure - they compare the settings, not this scene with the
+lit one above). Two runs each of the classic and the fast decoder with its gate:
+
+| | classic | fast, gate | fast, no gate |
+|---|---|---|---|
+| colour on the OSD's glyphs and sharp edges, mean (levels) | 1.43, 1.46 | 1.81, 1.93 | 4.91 |
+| steady colour elsewhere, mean (levels) | 9.10, 7.81 | 7.22, 6.90 | 10.04 |
+| pixels whose colour is > 12 levels from the median, a frame | 37 387, 26 684 | 18 581, 23 981 | 27 397 |
+| area where the colour moves > 16 levels in 20 s (pixels) | 592 542, 463 208 | 304 832, 317 716 | 436 159 |
+| chroma deviation frame to frame, Cr / Cb | 1.91 / 2.81, 1.75 / 2.39 | 1.62 / 2.14, 1.68 / 2.01 | 2.18 / 2.57 |
+
+An earlier sweep the same night (live/gate_b) with the thresholds one step tighter and looser gave glyph colour 0.64
+- 0.85 against the classic's 0.81, 0.82 and steady colour 6.1 - 7.7 against 7.1, 8.2: the two gates are not the same
+measure, and this one keeps a little less colour for the same glyph colour. Offline on the lit recording (dots1,
+py/cgm2.py): glyph-edge colour 6.29 -> 2.06 levels, the 600 strongest-coloured pixels keep 100 %, pale colours (6 -
+14 levels) 73 %.
+
+Cost on the box, receiver stopped: 112.6 - 113.0 -> 117.8 - 119.7 us a frame (t1), 146.8 -> 153.7 - 154.3 (dots1):
+5 to 7 us a frame. With the gate off the decoder's output is the same checksum as before on ns, t1, p5, j1, n4 and
+dots1; with it on, NEON and the C reference agree on all six. The 84 recordings: no result line changed, gate off
+or on. `make apptest`: 0 failed.
 
 ## Checks
 
@@ -345,8 +397,6 @@ the 84 recordings, no result line changed; NEON against the C reference on the b
 - `make apptest`, the tests unchanged: 0 failed.
 
 ## Not done
-
-- The classic's colour gate (above): small bright things and sharp edges keep a colour that comes and goes.
 
 - The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
   the 33 MB/s stream is not known.
