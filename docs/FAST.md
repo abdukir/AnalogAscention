@@ -792,6 +792,19 @@ Sound: the fast decoder makes its own now, see "Sound in the fast decoder" below
 Not checkable here: an antenna covered or unplugged by hand (the forced changes above lower one antenna's gain;
 the signal stays strong), an NTSC camera live (NTSC: recordings only), the regular VRX and the goggles.
 
+A data point for slower devices, not the hardware itself: the VRX Pro held to 2 of its 4 cores and a lower clock,
+the fast decoder built for ARMv8.0 (`AAF_CFLAGS=-mcpu=cortex-a53`: the kernels a Cortex-A53 would run), live, from
+the status lines (the picture was not captured in this state):
+
+| 2 cores at | decoder, a frame | idle of 200 % | dropped | picture lock |
+|---|---|---|---|---|
+| 1416 MHz | 174 us | 100 % | 0 | held |
+| 1104 MHz | 197 us | 85 % | 0 | held |
+| 816 MHz | does not keep up | | | lost 3 times in 12 s |
+
+An A53 does less per MHz than these A55 cores, and the regular VRX and the goggles read the radio over SDIO, not
+USB: neither is in this figure.
+
 ## Sound in the fast decoder (2026-12-11, afternoon)
 
 Until now the classic decoder took over while Audio was on. The fast decoder makes the sound itself now
