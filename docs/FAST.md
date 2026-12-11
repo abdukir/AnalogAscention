@@ -735,6 +735,41 @@ frame on this signal, 51.6 % of a core; 57.4 % with the decoder at 110 us a fram
 Audio switched on and off live: the classic takes over and hands back (the log's two lines), one capture frame
 disturbed at the change, the picture otherwise unbroken.
 
+## Before handing it out (2026-12-11, midday)
+
+What can be checked at the bench without a hand at the antennas, both decoders on the same build, capture card:
+
+| | classic | fast |
+|---|---|---|
+| other channels and power: 5658 and 5917 MHz at 25 mW, 5800 and 5740 MHz at 200 mW; frames of 81 each with a standout row | 0, 0, 0, 0 | 0, 0, 0, 0 |
+| twelve starts of the receiver, the picture locked | - | all in the first second |
+| the same, 6 s of frames after each start, frames with a standout row | - | 0 of 731 (14 frames flagged in one start are the flight controller's "PREARM" text) |
+| pit mode in and out, five runs, frames of 101 without the picture | 54, 55, 59, 60, 52 | 57, 58, 48, 52, 54 |
+| the lock watchdog in those runs | 0 | 0 |
+
+The fast decoder left running 27 minutes (`sh/soak.sh`), read every 2 minutes: memory 33 828 kB at every reading,
+the decoder 137 to 142 us a frame, frames dropped 0, pictures lost 0, the lock watchdog 0, the endless step
+repaired 0 times, the SoC 50 to 52.5 C; 60 s of capture frames at the start and 60 s at the end: 0 frames of 601
+with a standout row in each.
+
+The endless step's watch, and the "1 repair in 81 tunes" above: a false alarm. With the hole count logged every
+20 ms after each restart (300 tunes, 2 s apart): all 28 repairs came after a tune to the empty channel, 0 of 151
+after a tune to the one with a picture. While the level settles on an empty channel the fast decoder reports
+dark stretches in bursts (20 in 40 ms, then none), and the watch counted a second's holes without asking how they
+lay. It now wants a field's rate through the whole second (5 or more in each fifth, 30 in all). The same 300
+tunes: 0 repairs, the picture locked after every one of the 150 returns, nothing dropped. A step that really
+restarts is still caught (`AA_ES_GAP=0 AA_ES_FIX2=0`): 6 repairs in 26 tunes with the fast decoder, 5 in 24 with
+the classic; the classic as shipped, 0 in 40. Latency on this build: fast 4.41 and 4.45 ms (shown 6.31 and
+6.37 ms), classic 5.50 ms (shown 8.53 ms). Channel change, frames of 121 without the picture: classic 41, fast 40.
+
+Sound: the bench transmitter sends no sound subcarrier (the classic's reader: "no subcarrier" on 6.5 and 6.0 MHz),
+and the classic's own sound has only ever been checked with a subcarrier put into a recording
+(sessions/2026-12-06/audio). So with Audio on the classic decodes, as before; nothing to compare a sound path of
+the fast decoder against at this bench.
+
+Not checkable here: an antenna covered or unplugged by hand (the forced changes above lower one antenna's gain;
+the signal stays strong), an NTSC camera live (NTSC: recordings only), the regular VRX and the goggles.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty

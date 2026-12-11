@@ -1479,7 +1479,7 @@ static void es_pg_tick(void) {
 static void rx_move(int narrow, int afc);
 static int afc_khz, rx_narrow;
 static void es_tick(void) {
-    static double t_h; static int h_last, h_n; static double t_rearm;
+    static double t_h; static int h_last, h_n, h_sub[5], h_k; static double t_rearm;
     const double now = now_s();
     if (!es_want) return;
     if (debug_hooks) {                                                  // ("esd": "dA dB", each antenna's counts above the automatic gain's hint; "eslog": 1 = a line every 0.5 s)
@@ -1520,7 +1520,7 @@ static void es_tick(void) {
             }
         }
         pthread_mutex_unlock(&es_mu);
-        t_h = now; h_last = holes_now(); h_n = 0;
+        t_h = now; h_last = holes_now(); h_n = 0; memset(h_sub, 0, sizeof h_sub);
     }
     if (es_land_h0 >= 0) {                                              // (where the timed restart's hole fell)
         float fl; int valid, pal; double pos; const int c = eng_hole(&fl, &valid, &pal, &pos);
@@ -1536,10 +1536,17 @@ static void es_tick(void) {
     }
     if (es_fix_t > 0) return;
     {   // the watch: holes at a field's rate = the step restarts
+        // (At a field's rate through the whole second: 5 or more in each fifth of it, 30 in all. Counted over the
+        // second alone, the bursts of dark stretches the fast decoder reports while the level settles on an empty
+        // channel - 20 in 40 ms, none after - passed for a restarting step: a restart for nothing after 28 of 150
+        // tunes to an empty channel, 0 of 151 to one with a picture, live 2026-12-11.)
         const int c = holes_now();
-        if (now - t_h >= 1.0) {
-            h_n = c - h_last; h_last = c; t_h = now;
-            if (h_n >= 30 && now - t_rearm > 2.0) {
+        if (now - t_h >= 0.2) {
+            h_sub[h_k++ % 5] = c - h_last; h_last = c; t_h = now;
+            int even = 1; h_n = 0;
+            for (int i = 0; i < 5; i++) { h_n += h_sub[i]; if (h_sub[i] < 5) even = 0; }
+            if (even && h_n >= 30 && now - t_rearm > 2.0) {
+                memset(h_sub, 0, sizeof h_sub);
                 t_rearm = now; es_rearms++;
                 fprintf(stderr, "aa: endless step: %d sweep holes in the last second (the step restarts): made endless again (%llu times)\n", h_n, (unsigned long long)es_rearms);
                 es_restart(0, NULL);
