@@ -147,6 +147,7 @@ struct aaf {
     int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
     float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
+    int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
     int cgate, ln_gw, ce_ok[2]; float cg_lo, cg_hi, cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
@@ -627,6 +628,41 @@ HOT static void tl_evidence(aaf_t *d) {
     }
 #endif
     for (int q = 1; q < U; q++) ev_one(d, q);
+}
+// The same for a unit's last 32 bursts only (220 .. 251; the phases of groups 27 .. 31 are in PBu): what the count of
+// a stretch from the unit's tail needs, at an eighth of the price. dl of those bursts as tl_evidence leaves it; the
+// other bursts' dl and ev_lo are not this unit's afterwards.
+#define TAILB 32
+HOT static void tl_evidence_tail(aaf_t *d, int16_t (*PBu)[8][8]) {
+    for (int b = NBUR - TAILB - 4; b < NBUR; b++) { const int g = b < 248 ? b >> 3 : 31, m = b < 248 ? b & 7 : b - 244; for (int j = 0; j < 8; j++) d->an[8 * b + j] = PBu[g][j][m]; }
+    for (int i = U; i < U + 16; i++) d->an[i] = d->an[U - 1];
+    const int qa = 8 * (NBUR - TAILB) - 4;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        const int16_t *an = d->an;
+        for (int q = U - 4; q < U; q++) ev_one(d, q);
+        static const int16_t gapl[8] = {0, 0, 0, 0, -1, 0, 0, 0};
+        const int16x8_t lim = vdupq_n_s16(16384), top = vdupq_n_s16(255); const uint16x8_t gm = vreinterpretq_u16_s16(vld1q_s16(gapl));
+        int16x8_t V0 = vld1q_s16(an + qa - 4);
+        for (int q0 = qa; q0 < U - 4; q0 += 8) {
+            const int16x8_t V1 = vld1q_s16(an + q0 + 4);
+            const int16x8_t L1 = vextq_s16(V0, V1, 1), L2 = vextq_s16(V0, V1, 2), L3 = vextq_s16(V0, V1, 3), L4 = vextq_s16(V0, V1, 4), L5 = vextq_s16(V0, V1, 5), L6 = vextq_s16(V0, V1, 6), L7 = vextq_s16(V0, V1, 7);
+            int16x8_t v[7] = {vsubq_s16(L1, V0), vsubq_s16(L2, L1), vsubq_s16(L3, L2), vsubq_s16(L4, L3), vsubq_s16(L5, L4), vsubq_s16(L6, L5), vsubq_s16(L7, L6)};
+            const int16x8_t aq = v[3];
+#define CX(a, b) do { const int16x8_t lo = vminq_s16(v[a], v[b]), hi = vmaxq_s16(v[a], v[b]); v[a] = lo; v[b] = hi; } while (0)
+            CX(0, 5); CX(0, 3); CX(1, 6); CX(2, 4); CX(0, 1); CX(3, 5); CX(2, 6); CX(2, 3); CX(3, 6); CX(4, 5); CX(1, 4); CX(1, 3); CX(3, 4);
+#undef CX
+            const int16x8_t r1 = v[3], r2 = vaddq_s16(r1, r1), r3 = vaddq_s16(r2, r1);
+#define EK(r) vminq_s16(vshrq_n_s16(vminq_s16(vqabsq_s16(vsubq_s16(aq, r)), lim), 6), top)
+            const int16x8_t e1 = EK(r1), e2 = EK(r2), e3 = EK(r3);
+#undef EK
+            vst1q_s16(&d->dl[0][0] + q0, vsubq_s16(vbslq_s16(gm, e3, e2), vbslq_s16(gm, e2, e1)));
+            V0 = V1;
+        }
+        return;
+    }
+#endif
+    for (int q = qa; q < U; q++) ev_one(d, q);
 }
 // burst b's cost with its first read at phase ph (less its share of ev_lo), for n phases 14 bins apart
 INL void bcosts(const aaf_t *d, int b, int ph, int n, int32_t *cb) {
@@ -2398,8 +2434,44 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     }
     d->tl_stale = !live;
     const int gap = !(nx->seq == un->seq + (un->idx ? 1u : 0u) && nx->idx == (un->idx ^ 1));
-    int C = gap ? NOSTAMP : stamp_C(un, nx); const int known = C != NOSTAMP;
+    int C = gap ? NOSTAMP : stamp_C(un, nx); int known = C != NOSTAMP, tailk = 0;
     if (known) { C += d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } } else d->st.tl_nostamp++;
+    // A stream whose units carry no stamp at all (the antenna held, the request's patterns 4 and 5: the radio stamps
+    // a unit only where it picks the antenna itself). Its stretches are there all the same - 2 steps in every frame
+    // at one place, a step here and there (recordings antA, antB, 2026-12-11) - and nothing counts them. Until that
+    // day each such unit was searched with every count open and the next unit's phase taken from all 125: 690 to 760
+    // us a frame on the box, more than a frame lasts, the reader fell behind, the radio dropped two reads in three and
+    // the picture with the menu's Antenna A or B was a third of one. What the stamps would say is in the unit's
+    // tail: its last 32 bursts (their evidence alone is worked out: tl_evidence_tail) fit the phase the unit began with, or one that many steps on. That count stands in
+    // for the stamps' (the search then places it, as it does theirs); a count the tail does not make out by a jump's
+    // price is none, and what it misses the next unit's tail sees.
+    if (!known && !gap && live && un->r >= U && nx->r >= U && d->ns_tail) {
+        if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }   // (the whole unit's, EV, only where there is something to place)
+        // (the candidates: 0 to 6 steps on, and 1 and 2 steps back - a count too many before, by a tail that was half
+        // one thing and half the other. 8 and 7 steps on are those two but for a bin, a native sample being 125)
+        static const int off[9] = {0, 14, 28, 42, 56, 70, 84, 97, 111};
+        int32_t tcst[9] = {0}, cb[7], c1; const int ph0 = (d->tl_v + 12 * (NBUR - TAILB)) % 125; int ph = ph0, K = 0;
+        for (int b = NBUR - TAILB; b < NBUR; b++) {
+            bcosts(d, b, ph, 7, cb); for (int k = 0; k < 7; k++) tcst[k] += cb[k];
+            bcosts(d, b, (ph + 97) % 125, 1, &c1); tcst[7] += c1; bcosts(d, b, (ph + 111) % 125, 1, &c1); tcst[8] += c1;
+            ph += 12; ph -= 125 & -(ph >= 125);
+        }
+        for (int k = 1; k < 9; k++) if (tcst[k] < tcst[K]) K = k;
+        if (K && tcst[K] + LAM > tcst[0]) K = 0;
+        // (and the bins: with the stamps a search over all 125 phases set the phase right whenever a unit had none;
+        // here the slow drift of the two clocks and a bin left by the above are followed at the tail, a bin or two
+        // at a time, where the tail says so by an eighth of what the whole unit's check asks)
+        int fine = 0; int32_t fb_ = tcst[K];
+        for (int f = -2; f <= 2; f++) {
+            if (!f) continue;
+            int32_t c = 0; ph = (ph0 + off[K] + f + 125) % 125;
+            for (int b = NBUR - TAILB; b < NBUR; b++) { bcosts(d, b, ph, 1, &c1); c += c1; ph += 12; ph -= 125 & -(ph >= 125); }
+            if (c + 40 < fb_) { fb_ = c; fine = f; }
+        }
+        const int dv = (K == 7 ? -28 : K == 8 ? -14 : 0) + fine;
+        if (dv) { d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0); if (fine) d->st.tl_drift++; if (K >= 7) d->st.tl_slip++; }
+        C = K >= 7 ? 0 : K; known = 1; tailk = 1;
+    }
     if (live && known && C == 0 && !d->tl_carry && (d->ucount % CHECK) == CHECK - 1) {
         // the phase against its neighbours (a slow drift of the two clocks) and against a jump missed or made up
         static const int cand[9] = {0, -1, 1, -2, 2, -14, 14, -28, 28};
@@ -2443,6 +2515,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     if (!live) rest = known ? C : 0;
     else if (!known || C > 0) {
         int32_t tc0; EV(); nj = tl_place(d, d->tl_v, known ? C : -1, fjb, fjc, jmp, &rest, &tc0); d->st.tl_dp++;
+        if (tailk) rest = 0;                                     // (the tail's count: what the search does not place is not carried on, the next tail counts afresh)
         // A stretch the stamps count and the search does not find in the unit: carried on (below) - or the unit's
         // start is placed that stretch too late, and the stretch lies where it always did. That happens when the
         // phase was taken (tl_acquire) on a unit with a stretch in it: the larger part's phase wins, the stamps'
@@ -2542,7 +2615,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;

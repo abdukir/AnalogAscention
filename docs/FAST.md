@@ -386,6 +386,55 @@ Cost on the box, receiver stopped: 112.6 - 113.0 -> 117.8 - 119.7 us a frame (t1
 dots1; with it on, NEON and the C reference agree on all six. The 84 recordings: no result line changed, gate off
 or on. `make apptest`: 0 failed.
 
+## The antenna held: the menu's Antenna A and B (2026-12-11)
+
+Found by the live antenna comparison (sh/divab.sh, py/divab.py: the classic and the fast decoder in turn with the
+antenna A, B and AUTO, 12 capture-card frames each, the strong signal): with the antenna held the fast decoder had
+no picture to speak of.
+
+| before | classic A | fast A | classic B | fast B | classic AUTO | fast AUTO |
+|---|---|---|---|---|---|---|
+| line lock (hsync) | 98 % | 60 % | 98 % | 63 % | 98 % | 100 % |
+| the still scene in the frames (luma correlation) | 0.90 | 0.29 | 0.90 | 0.14 | 0.90 - 0.97 | 0.87 |
+| decoder, us a frame | | 773 | | 618 | | 134 - 148 |
+
+The stream with the antenna held (the request's patterns 4 and 5) carries no stamps: the radio stamps a unit only
+where it picks the antenna itself. The stretches are there all the same - recordings antA and antB, made with the
+classic running: 2 steps at the 23rd burst of every frame's first unit, in antA another step near the 227th burst of
+one frame in three - and the fast decoder searched every such unit with every count open, then took the next
+unit's phase from all 125: 653 and 658 us a frame on the box for a frame that lasts 272. Live the reader fell
+behind and the radio dropped two reads in three (5.1 of 8.35 MS/s read).
+
+Now the count the stamps would give is read from the unit's tail: its last 32 bursts fit the phase the unit began
+with, or one a number of steps on (0 to 6), or 1 or 2 back; only that tail's evidence is worked out
+(`tl_evidence_tail`), the whole unit's and the search only where there is a stretch to place. The tail also follows
+the phase by a bin or two (the search over all phases did that before). `AAF_NSTAIL=0`: the search as it was.
+
+- On the box, receiver stopped: antA 653 -> 180 - 182 us a frame, antB 658 -> 187; NEON and the C reference agree
+  on both. Stamped streams are untouched: t1, p5, j1, ns, dots1, live5, pit1 decode to the same checksum, the 84
+  recordings give the same result lines.
+- The picture of the two recordings, speckle (mean |luma - 3 x 3 median|) per field: antA 5.90 -> 5.02 (worst field
+  6.28 -> 5.43), antB 5.62 -> 4.66: the search every unit started a unit with a stretch in it at the later phase,
+  and its first 23 bursts came out as a dash.
+- Live after the fix (live/div_s2):
+
+| after | classic A | fast A | classic B | fast B | classic AUTO | fast AUTO |
+|---|---|---|---|---|---|---|
+| line lock (hsync) | 98 % | 100 % | 98 % | 100 % | 98 % | 100 % |
+| the still scene in the frames (luma correlation) | 0.93 | 0.88 | 0.89 | 0.90 | 0.98, 0.89 | 0.90 |
+| luma change frame to frame, mean / median (levels) | 9.7 / 4.7 | 10.4 / 4.9 | 8.8 / 4.1 | 10.2 / 4.7 | 9.1 / 4.3, 9.8 / 4.6 | 10.3 / 4.6 |
+| rows standing out, a frame | 41.5 | 43.0 | 50.8 | 48.0 | 44.9, 51.9 | 47.4 |
+| decoder, us a frame; reads dropped | | 186; 0 | | 195; 0 | | 135 - 150; 0 |
+
+  (The room was dark: the camera's noise is most of the frame-to-frame change, and the rows that stand out are the
+  OSD's glyph rows, the same count for both decoders.) With AUTO the radio changed antenna 2 to 36 times a second
+  in these runs, under both decoders.
+- The same comparison with the VTX in pit mode (live/div_p1): that night's pit level gave neither decoder a
+  picture on any antenna setting - NO SIGNAL over snow in all eight runs, no frame flat grey (luma deviation inside
+  a frame 80 - 87 levels), classic hsync 0 %, fast 22 - 23 % (what noise gives). It does not tell the two apart.
+- With the antenna held the decoder costs more than with AUTO (186 - 195 against 135 - 150 us a frame live): the
+  stretch in every frame has to be found without a stamp.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
