@@ -8,7 +8,7 @@ on recordings, or a model).
 
 | Page | What it covers |
 |---|---|
-| [INSTALL.md](INSTALL.md) | the three ways to install (test image, add-on, fpvOS build), start-up mode, first aid |
+| [INSTALL.md](INSTALL.md) | the three ways to install (SD card image, add-on, fpvOS build), start-up mode, first aid |
 | [FEATURES.md](FEATURES.md) | every menu row with its range, default and settings-file key; the keys on the box |
 | [TESTING.md](TESTING.md) | a checklist for testers and what to send with a report |
 | [TESTERS.txt](TESTERS.txt) | the plain-text test guide shipped with a pre-release |
@@ -17,6 +17,7 @@ on recordings, or a model).
 
 | Page | What it covers |
 |---|---|
+| [OVERVIEW.md](OVERVIEW.md) | technical overview: status of each part, how it works, measured results, safety and limits |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | the whole system: radio image, both sample paths, engine threads, display, recording, menu |
 | [HARDWARE.md](HARDWARE.md) | the AR8030 radio as this project uses it: receive chain, sample taps, filters, antenna switching, the two ways of reading samples, what is still unknown |
 | [DIVERSITY.md](DIVERSITY.md) | two-antenna reception: how the radio switches antennas, the schemes tried, measurements and simulations |

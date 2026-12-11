@@ -1,20 +1,17 @@
 # Installing AnalogAscention
 
 AnalogAscention runs on a **Caddx Ascent VRX Pro** with **[fpvOS](https://github.com/gehee/fpvOS)**, the open
-system for these receivers. The box keeps its HD digital mode; analog is a second mode you switch to from the menu.
-
-There are three ways to get it, from the simplest:
+system for these receivers. The box keeps its HD mode; analog is a second mode you switch to from the menu.
 
 | Way | For | What you need |
 |---|---|---|
-| [A. Test image](#a-test-image-recommended) | everyone, testers | a microSD card you can erase |
-| [B. Add-on on your fpvOS card](#b-add-on-on-an-fpvos-card-you-already-use) | fpvOS users who want to keep their card | ssh access to the box |
-| [C. fpvOS with the package](#c-an-fpvos-build-with-the-package) | people who build fpvOS | a Buildroot build of fpvOS |
+| [SD card image](#sd-card-image-recommended) | everyone | a microSD card you can erase |
+| [Add-on](#add-on-for-an-fpvos-card-you-already-use) | fpvOS users who want to keep their card | ssh access to the box |
+| [fpvOS build with the package](#fpvos-build-with-the-package) | people who build fpvOS | a Buildroot build of fpvOS |
 
-**Where it stands in fpvOS.** The package and the RADIO > Analog Receiver menu row were merged into fpvOS's `next`
-branch on 2026-11-28 (gehee/fpvOS#19, gehee/kestrel-gnd#16; the 0.1.0-beta3 update in gehee/fpvOS#26). No fpvOS
-release carries it yet. Until one does, this project publishes the test image below. A deeper integration, with
-the analog mode inside fpvOS's own program, is under review (gehee/kestrel-gnd#21).
+**AnalogAscention and fpvOS.** AnalogAscention is developed in its own repository and goes into fpvOS as a
+package. The package and the RADIO > Analog Receiver menu row are in fpvOS's `next` branch (gehee/fpvOS#19,
+gehee/kestrel-gnd#16). Until an fpvOS release includes it, this project publishes the SD card image below.
 
 ## Before you start
 
@@ -23,50 +20,53 @@ the analog mode inside fpvOS's own program, is under review (gehee/kestrel-gnd#2
 - An analog 5.8 GHz video transmitter to receive. Use pit mode or low power on the bench.
 - Your normal antennas on both of the box's ports: analog mode uses both.
 
-## A. Test image (recommended)
+## SD card image (recommended)
 
-A test image is fpvOS (a development snapshot, not an fpvOS release) with AnalogAscention and the menu row built in,
-made by this project. It is not an official fpvOS build: report problems here, not to fpvOS.
-From 0.1.0-beta5 on, the test image also carries the DMA radio images (the DMA path with antenna diversity is the
-default) and a kernel at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only kernel change;
-it makes Display LOW DELAY's delay smaller). The add-on (part B) keeps the card's own kernel.
+The image is fpvOS with AnalogAscention built in, made by this project. Everything lives on the SD card: nothing
+is written to the box itself, and with the card taken out the box boots its original firmware again.
 
-1. **Download** from the [Releases page](https://github.com/abdukir/AnalogAscention/releases). The image is the
-   file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta6:
-   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta6/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz)
-   (about 63 MB). The release's `INSTALL-image.txt` says the same as this page for that image.
-2. **Check it** (optional): `SHA256SUMS-image` on the same page lists its checksum.
-   ```sh
-   sha256sum -c SHA256SUMS-image --ignore-missing
-   ```
-3. **Flash** it to a microSD card exactly as an fpvOS release: fpvOS's
-   [install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md), "1. Flash the card" (balenaEtcher,
-   the `.img.xz` as it is). Writing a card erases it, with its fpvOS settings and recordings: use a spare card if
-   you can. Air units bound under the stock firmware are picked up again at boot; one bound only under fpvOS needs
-   a new bind.
-4. **Boot.** The box comes up in HD, as fpvOS always does (the first boot on a new card takes a little longer).
-5. **Switch to analog:** fpvOS's menu > RADIO > Analog Receiver, OK. The radio firmware is reloaded, which takes
+1. **Download** the image from the [latest release](https://github.com/abdukir/AnalogAscention/releases/latest).
+   It is the file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz` (about 65 MB).
+2. **Flash** it to a microSD card with [balenaEtcher](https://etcher.balena.io/): "Flash from file", choose the
+   `.img.xz` as it is (no need to unpack it), choose the card, "Flash!". Writing a card erases it, with any fpvOS
+   settings and recordings on it: use a spare card if you can.
+3. **Insert** the card into the VRX Pro and **power on**. The box comes up in HD, as fpvOS always does. The first
+   boot on a new card takes a little longer.
+4. **Switch to analog:** fpvOS's menu > RADIO > Analog Receiver, OK. The radio firmware is reloaded, which takes
    about 15 to 20 seconds; then the analog picture appears.
-6. **Find your transmitter:** OK opens the channel panel; pick a channel, or AUTO SEARCH to scan all 88.
+5. **Find your transmitter:** OK opens the channel panel; pick a channel, or AUTO SEARCH to scan all 88.
 
-Back to HD: the receiver's menu, SYSTEM > Back to HD, OK twice. Or switch the box off and on.
+**Back to HD:** the receiver's menu, SYSTEM > Back to HD, OK twice. Or switch the box off and on.
 
-To return to your previous setup, put your old card back, or flash an official fpvOS release.
+**Back to your old setup:** take the card out (the box boots its original firmware), put your old card back, or
+flash an official fpvOS release.
 
-## B. Add-on on an fpvOS card you already use
+**Updating:** flash the newer image the same way. To keep your recordings, copy them off the card first.
+
+Notes:
+
+- Optional check of the download: `SHA256SUMS-image` on the release page lists the image's checksum
+  (`sha256sum -c SHA256SUMS-image --ignore-missing`).
+- The image is a development snapshot of fpvOS, not an official fpvOS release: report problems here, not to fpvOS.
+- Air units bound under the stock firmware are picked up again at boot; one bound only under fpvOS needs a new
+  bind.
+- The image's kernel runs at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only kernel change; it makes
+  Display LOW DELAY's delay smaller). The add-on keeps the card's own kernel.
+
+## Add-on for an fpvOS card you already use
 
 For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card and changes nothing else.
 
 1. From the [Releases page](https://github.com/abdukir/AnalogAscention/releases), download
-   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta6:
-   `analogascention-0.1.0-beta6-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
+   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta7:
+   `analogascention-0.1.0-beta7-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
 2. Copy it to the box and unpack it there. `<box address>` is how you reach the box over ssh (see fpvOS's
    documentation); the box has no sftp, so `scp` needs `-O`, and its BusyBox `tar` has no `-z`, so the bundle is
    unpacked through `gunzip`.
    ```sh
-   scp -O analogascention-0.1.0-beta6-fpvos-addon.tar.gz root@<box address>:/tmp/
+   scp -O analogascention-0.1.0-beta7-fpvos-addon.tar.gz root@<box address>:/tmp/
    ssh root@<box address>
-   cd /tmp && gunzip -c analogascention-0.1.0-beta6-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta6-fpvos-addon
+   cd /tmp && gunzip -c analogascention-0.1.0-beta7-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta7-fpvos-addon
    sh install-addon.sh
    ```
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,
@@ -77,7 +77,7 @@ For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card
    path with antenna diversity by default. Without them it runs the standard path.
 3. Start analog mode:
    - from fpvOS's menu, RADIO > Analog Receiver, if your fpvOS build has that row (fpvOS's `next` branch since
-     2026-11-28, and the test images);
+     2026-11-28, and the SD card images);
    - otherwise over ssh: `analogascention-ctl start`.
 
 Over ssh:
@@ -92,7 +92,7 @@ sh install-addon.sh remove       # removes the four files again (your settings s
 To update, run `install-addon.sh` from a newer add-on bundle (leave analog mode first: it refuses while the
 receiver runs).
 
-## C. An fpvOS build with the package
+## fpvOS build with the package
 
 The Buildroot package is in [`packaging/buildroot/analogascention/`](../packaging/buildroot/analogascention). In an
 fpvOS tree it takes one directory and two lines (`BR2_PACKAGE_ANALOGASCENTION=y` in the board's defconfig);

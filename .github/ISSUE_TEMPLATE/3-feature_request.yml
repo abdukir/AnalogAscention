@@ -1,0 +1,22 @@
+name: Feature request
+description: Something you would like AnalogAscention to do
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like?
+      description: What it should do, and what you would use it for.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How do other receivers or goggles do it?
+      description: If you know one that does this well, name it. Leave empty if not.
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: Device, screen or goggles, camera and VTX, if it matters for the request.

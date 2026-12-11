@@ -3,6 +3,27 @@
 Thank you for looking. AnalogAscention is a small project, developed so far on one Caddx Ascent VRX Pro; reports
 from other units and other boards are as welcome as code.
 
+## Branches and pull requests
+
+| Branch | What it holds |
+|---|---|
+| `main` | released code only. Every commit on `main` is a release and has a tag (`v0.1.0-beta7`). |
+| `develop` | the next release. All new work is merged here first. |
+| `feature/<name>`, `fix/<name>` | one change each, started from `develop`. |
+| `release/<version>` | made from `develop` when a release is prepared (version, changelog, release tests), then merged into `main` and back into `develop`. |
+| `hotfix/<name>` | an urgent fix for the current release, started from `main`, merged into `main` and `develop`. |
+
+How a change gets in:
+
+1. Fork the repository, or make a branch if you have write access: `git switch -c fix/short-name origin/develop`.
+2. Make the change. Run `make test` and `make apptest` (below).
+3. Open a pull request **against `develop`**. The template asks what changed and how it was tested. A pull
+   request against `main` from any other branch fails the `pr-target` check; change its base branch to `develop`.
+4. The `build` checks have to pass. One change per pull request keeps the review short.
+
+Found a bug or tested a release? The [issue forms](https://github.com/abdukir/AnalogAscention/issues/new/choose)
+ask for what is needed: your setup, camera and VTX, a diagnostic capture, the DVR recording.
+
 ## Building
 
 On Linux or WSL (Ubuntu 24.04 is what it is developed on), with `gcc`, `make`, Python 3 and an aarch64 cross
@@ -91,5 +112,5 @@ Code taken from elsewhere needs its origin and licence in `docs/THIRD_PARTY.md`.
 
 ## Reporting
 
-Bugs and reports from other boxes: the issue templates on GitHub say what helps (logs, versions, the radio image's
-SHA-256). Security problems: privately, `.github/SECURITY.md`. How a release is made: `docs/RELEASING.md`.
+Bugs, test reports and reports from other hardware: the issue forms on GitHub ask for what helps (your setup, a
+diagnostic capture, recordings). Security problems: privately, `.github/SECURITY.md`. How a release is made: `docs/RELEASING.md`.

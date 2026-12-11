@@ -1,6 +1,9 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: fpvOS itself (HD mode, the image, flashing)
+  - name: Install guide
+    url: https://github.com/abdukir/AnalogAscention/blob/main/docs/INSTALL.md
+    about: How to flash the SD card image, and first aid if it does not start.
+  - name: fpvOS itself (HD mode, flashing, the box)
     url: https://github.com/gehee/fpvOS/issues
     about: AnalogAscention runs next to fpvOS; problems with fpvOS's own HD mode belong there.
   - name: Security

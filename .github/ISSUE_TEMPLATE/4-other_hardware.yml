@@ -1,0 +1,31 @@
+name: Other hardware
+description: A report or a porting question for a receiver that is not the Caddx Ascent VRX Pro
+title: "[Hardware] "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AnalogAscention is built for the Caddx Ascent VRX Pro. `docs/PORTING.md` lists what another board needs. Please do not load the analog radio image on another board before reading it.
+  - type: input
+    id: box
+    attributes:
+      label: Device
+      description: Model, processor and number of cores, and how the AR8030 radio is connected (USB or SDIO), if you know.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and version
+      description: fpvOS version or other system, and the AnalogAscention version or commit you tried.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you tried, and what happened
+      description: The receiver's start-up output helps most (run it with `-v`).
+      render: text
+    validations:
+      required: true

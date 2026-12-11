@@ -104,12 +104,23 @@ project, part A of `docs/INSTALL.md`), made by hand on the PC with fpvOS's own b
    commit green. What was tested on the box goes into `CHANGELOG.md` and the README's status table.
 4. Commit: `git commit -am "Release X.Y.Z"`.
 
+A release is prepared on a `release/X.Y.Z` branch made from `develop` (steps 1 to 4 happen there), and reaches
+`main` through a pull request. `main` only ever moves by such a merge (or a `hotfix/` branch); see
+`CONTRIBUTING.md`, "Branches and pull requests".
+
 ### 2.3 The tag
 
+After the `release/X.Y.Z` pull request is merged into `main`:
+
 ```sh
+git switch main && git pull --ff-only
 git tag -a vX.Y.Z -m "AnalogAscention X.Y.Z"
-git push origin main vX.Y.Z
+git push origin vX.Y.Z
+git switch develop && git merge --no-ff main && git push origin develop    # develop gets the release commit back
 ```
+
+Betas are published as normal releases (not GitHub "pre-releases"), so that the newest one is the repository's
+**Latest** release and `releases/latest` points at it.
 
 ### 2.4 The release workflow
 

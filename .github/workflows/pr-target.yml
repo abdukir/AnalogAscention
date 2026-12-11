@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pull requests go to develop. Only develop itself, a release/ branch or a hotfix/ branch may be merged into main.
+name: pr-target
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+permissions: {}
+jobs:
+  base-branch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Only develop, release/* and hotfix/* go into main
+        env:
+          HEAD: ${{ github.head_ref }}
+        run: |
+          case "$HEAD" in
+            develop|release/*|hotfix/*) echo "ok: $HEAD -> main" ;;
+            *) echo "::error::Pull requests go to the develop branch. Use Edit next to the title to change the base branch from main to develop."; exit 1 ;;
+          esac

@@ -1,0 +1,88 @@
+name: Test report
+description: You flew or bench-tested a release and want to share how it went, also when everything was fine
+title: "[Test] "
+labels: ["test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Test reports are how this project finds out what works on real setups. A report that says "all fine" with a recording is as useful as one with problems.
+  - type: input
+    id: version
+    attributes:
+      label: AnalogAscention version
+      description: SYSTEM > About in the analog menu.
+      placeholder: 0.1.0-beta7
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is it installed?
+      options:
+        - SD card image from the release page
+        - Add-on on my own fpvOS card
+        - My own fpvOS build with the package
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Device and screen
+      description: The box, and the screen or goggles with resolution / refresh rate.
+      placeholder: "Caddx Ascent VRX Pro, HDMI monitor 1080p 60 Hz"
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera
+      description: Make and model, NTSC or PAL.
+    validations:
+      required: true
+  - type: input
+    id: vtx
+    attributes:
+      label: Video transmitter (VTX)
+      description: Make and model, power, and the channel or frequency.
+    validations:
+      required: true
+  - type: input
+    id: antennas
+    attributes:
+      label: Antennas
+      description: On the quad, and on both ports of the box.
+  - type: input
+    id: where
+    attributes:
+      label: Where you tested
+      description: Bench, indoors, open field, trees, buildings; roughly how far.
+    validations:
+      required: true
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: What you tested
+      options:
+        - label: A normal flight
+        - label: Range, until the picture broke up
+        - label: A comparison with another analog receiver
+        - label: Channel changes and AUTO SEARCH
+        - label: A long session (25 minutes or more)
+        - label: DVR recording and playback
+        - label: PAL
+  - type: textarea
+    id: result
+    attributes:
+      label: How it went
+      description: Picture, colour, range, latency feel, break-up and recovery. If you compared with another receiver, which one and how it compared (better / same / worse).
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Recordings
+      description: Attach or link the DVR `.mp4` and its reception log (`.csv`, same name). For anything that looked wrong, a Diagnostic capture `.zip` (SYSTEM > Diagnostic capture) and the time in the recording.
+      placeholder: Drag files here, or paste a link to a cloud folder.
+    validations:
+      required: true

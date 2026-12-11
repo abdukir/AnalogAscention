@@ -1,0 +1,115 @@
+name: Bug report
+description: The picture, the receiver, the menu, recording, or switching between HD and analog does not work as it should
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. The more of this form you fill in, the faster the problem can be found.
+        **For anything in the picture, the diagnostic capture is the most useful thing you can send:** with it the problem can be replayed and fixed without your hardware.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw, what you expected, and when it happens (always, far away, after some minutes, on one channel...).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: AnalogAscention version
+      description: SYSTEM > About in the analog menu, or the release you downloaded.
+      placeholder: 0.1.0-beta7
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is it installed?
+      options:
+        - SD card image from the release page
+        - Add-on on my own fpvOS card
+        - My own fpvOS build with the package
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options:
+        - Caddx Ascent VRX Pro
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Screen or goggles
+      description: Make and model, and the resolution / refresh rate if you know it.
+      placeholder: "XREAL Air 2 / 1080p 120 Hz"
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera
+      description: Make and model, NTSC or PAL, 4:3 or 16:9.
+      placeholder: "Caddx Ant, NTSC, 4:3"
+    validations:
+      required: true
+  - type: input
+    id: vtx
+    attributes:
+      label: Video transmitter (VTX)
+      description: Make and model, power, and the channel or frequency.
+      placeholder: "TBS Unify Pro32 Nano, 25 mW, R1 5658"
+    validations:
+      required: true
+  - type: input
+    id: fc
+    attributes:
+      label: Flight controller and OSD
+      description: Firmware and version, and where the OSD comes from. Leave empty if you do not know.
+      placeholder: "Betaflight 4.5, analog OSD chip on the flight controller"
+  - type: input
+    id: antennas
+    attributes:
+      label: Antennas and distance
+      description: Antennas on the quad and on both ports of the box, and roughly how far away the quad was.
+  - type: textarea
+    id: diag
+    attributes:
+      label: Diagnostic capture
+      description: |
+        With the problem on screen: MENU > SYSTEM > Diagnostic capture > OK. After a few seconds the row says SAVED. The file `AnalogAscention_diag_<date>_<time>.zip` is in the recordings folder of the SD card (the `dvr` drive when the card is in a PC).
+        Drag the .zip here (up to 25 MB), or paste a link to it. If you could not make one, say why.
+      placeholder: Drag the .zip file here, or paste a link.
+    validations:
+      required: true
+  - type: textarea
+    id: dvr
+    attributes:
+      label: DVR recording and reception log
+      description: If you recorded it, attach or link the `.mp4` and the `.csv` with the same name, and say at what time in the recording it happens. A cloud folder link is fine for big files.
+      placeholder: Drag the files here, or paste a link. "Happens at 1:32."
+  - type: dropdown
+    id: other_rx
+    attributes:
+      label: Does the same quad look right on another analog receiver?
+      options:
+        - "Yes, it is fine on another receiver"
+        - "No, the problem is there too"
+        - Not tried
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed
+      description: Anything changed from the defaults (PICTURE, SIGNAL, CHANNEL > Standard / Fine tune). Leave empty if none.
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Photos of the screen, a comparison with another receiver, logs (`/var/log/analogascention.log`), steps to make it happen again.

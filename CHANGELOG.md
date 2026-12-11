@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.1.0-beta7)
+## 0.1.0-beta7 (2026-12-10)
 
 HDMI screens that only take certain modes (AR glasses) get a picture without costing anyone delay: the receiver
 reads the screen's EDID and picks the mode with the least delay among the modes the screen lists, with Refresh Sync
@@ -39,11 +39,14 @@ tried with real glasses.
   ignores the debugfs edid_override). Not for flying.
 - Real VRR signalling (FreeSync infoframe, HDMI 2.1 VRR) is not available on the RK3568's HDMI output with this
   kernel; not done.
+- Docs: a shorter README and install guide, issue forms for bug and test reports, a pull request template, and
+  branch rules (`main` holds releases, work goes to `develop`; docs/RELEASING.md, CONTRIBUTING.md). From this one on,
+  betas are published as normal releases, so the newest is the repository's Latest release.
 
-For the beta7 test guide: pilots with AR glasses or a screen that stayed dark, please (1) try the default AUTO and
-say whether the picture shows, (2) if not, run SIGNAL > HDMI test and say which mode they kept, (3) send a SYSTEM >
-Diagnostic capture taken with the glasses plugged in (its edid.bin tells us what the glasses list) and what SYSTEM >
-Screen says.
+The beta7 test guide (docs/TESTERS.txt): pilots with AR glasses or a screen that stayed dark, please (1) try the
+default AUTO and say whether the picture shows, (2) if not, run SIGNAL > HDMI test and say which mode they kept,
+(3) send a SYSTEM > Diagnostic capture taken with the glasses plugged in (its edid.bin tells us what the glasses
+list) and what SYSTEM > Screen says.
 
 ## 0.1.0-beta6 (2026-12-08)
 
