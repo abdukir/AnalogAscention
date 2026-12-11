@@ -45,6 +45,7 @@ void aa_fast_set_standard(int mode);
 void aa_fast_set_nosignal(int mode);
 void aa_fast_set_fade_hold(int ms);                  // the menu's Fade hold, ms (0 off)
 void aa_fast_set_weak_assist(int mode);              // the menu's Weak signal assist: 0 off, 1 automatic
+void aa_fast_set_click_repair(int on);               // the menu's Click repair
 void aa_fast_set_noise_reduction(int on);
 void aa_fast_set_audio(int khz);                    // the sound subcarrier (kHz; 0 off): its blocks into ardsp's sound reader (ardsp_audio_ext)
 void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
@@ -69,6 +70,7 @@ static inline void aa_fast_set_sharpness(int level) { (void)level; }
 static inline void aa_fast_set_standard(int mode) { (void)mode; }
 static inline void aa_fast_set_nosignal(int mode) { (void)mode; }
 static inline void aa_fast_set_weak_assist(int mode) { (void)mode; }
+static inline void aa_fast_set_click_repair(int on) { (void)on; }
 static inline void aa_fast_set_fade_hold(int ms) { (void)ms; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
 static inline void aa_fast_retune(void) {}

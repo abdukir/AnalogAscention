@@ -96,6 +96,9 @@ struct aaf {
     aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak;
     float g_hold;                           // the sync's depth while the signal was strong (0: not seen on this channel)
     int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];
+    int cr_mode, cr_on; int16_t cr_p[2];       // click repair (weak signal): the rates of the two steps before the group's first
+    int wloop; int wsoft;                                 // weak stage 1: passes of (1 2 1) / 4 along the row after the median (AAF_WSOFT)
+    int sig_wk, nr_wk, nr_str;                         // the weak signal's noise filter: wanted by the signal (under 15 dB C/N, off over 16: the classic's test), and for the row at hand
     int nr_on; uint8_t nr_ok[AAF_MAX_FIELD_LINES], nr_prev[AAF_MAX_FIELD_LINES][AAF_COLS];   // the noise reduction: the row as the field before showed it
       // the weak-signal row filter: setting, stage wanted, stage of this field, the last row filtered, rows of history, which is the newest
     int64_t fade_end; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
@@ -188,7 +191,7 @@ static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOT
 //     the next burst), G_h7a, G_h7b (the empty slot's share of the gap step and of the next burst's first step).
 static int16_t SLq[U]; static uint8_t Rq[U], ktab[125][8], NofD[125]; static int tabs_done;
 static int16_t KM[125][8] AL16;         // -1 where a burst's step is the longer of its two lengths, by its first read's phase
-static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m2[133]; static uint8_t G_k[133], G_kg[133];
+static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m2[133]; static uint8_t G_k[133], G_kg[133]; static int16_t G_m3g[133];   // (G_m3g: the gap's step is 3 native samples long)
 // The phase at a slot boundary from the reads around it, as weights on three steps (Q15), three sets: 0 the straight
 // line between the two reads next to it (one weight, the others 0), 1 and 2 four reads, for NTSC and PAL.
 //   GI0: the boundary after a burst's first read, on its steps 0, 1, 2 (by the first read's phase);
@@ -282,6 +285,7 @@ static void gi_tables(void) {
         }
     }
 }
+static uint8_t NR8S[256] AL16, NRES[48] AL16;                // the same for a weak signal (the classic's "strong table": 2/16 of a difference up to 10 levels, all of one from 48 on)
 static uint8_t NR8[256] AL16, NRE[32] AL16;   // nr_row: the step towards the new value for a difference of -128 .. 127 (index + 128); the rest of |difference| 0 .. 31
 static void tabs_init(void) {
     for (int i = 0; i < 256; i++) {                                   // (ardsp.c's table, ARDSP_TNR 6 / _LO 6 / _HI 18)
@@ -290,6 +294,13 @@ static void tabs_init(void) {
         if (df != 0 && oi == 0) oi = df < 0 ? -1 : 1;                 // (always creeps towards the new value)
         NR8[i] = (uint8_t)(int8_t)oi;
         if (df >= 0 && df < 32) NRE[df] = (uint8_t)(df - oi);
+    }
+    for (int i = 0; i < 256; i++) {                                   // (ardsp.c's tnr_s: ARDSP_NRK 2 / _NRLO 10 / _NRHI 48)
+        const int df = i - 128, a = df < 0 ? -df : df; const double k = a <= 10 ? 2 / 16.0 : a >= 48 ? 1.0 : 2 / 16.0 + (1.0 - 2 / 16.0) * (a - 10) / 38.0;
+        const double o = k * df; int oi = (int)(o < 0 ? o - 0.5 : o + 0.5);
+        if (df != 0 && oi == 0) oi = df < 0 ? -1 : 1;
+        NR8S[i] = (uint8_t)(int8_t)oi;
+        if (df >= 0 && df < 48) NRES[df] = (uint8_t)(df - oi);
     }
     if (tabs_done) return;
     for (int q = 0; q < U; q++) { SLq[q] = (int16_t)(q + q / 8); Rq[q] = (uint8_t)((168 * SLq[q]) % 125); }
@@ -306,7 +317,7 @@ static void tabs_init(void) {
         G_ce[n] = (int16_t)lrint(x / 125.0 / (x < 0 ? k : kk(dn)) * 32768.0);
         G_ce6[n] = (int16_t)lrint(x / 125.0 / (x < 0 ? k : (dn + 336) / 125) * 32768.0);
         const int kg = (dl + 336) / 125, d0n = (dl + 336) % 125, k0n = kk(d0n), k6 = kk((dl + 82) % 125), x8 = d0n - OP;
-        G_kg[n] = (uint8_t)kg;
+        G_kg[n] = (uint8_t)kg; G_m3g[n] = (int16_t)(kg == 3 ? -1 : 0);
         G_c6h[n] = (int16_t)lrint(0.25 * kg / k6 * 32768.0); G_cnh[n] = (int16_t)lrint(0.25 * kg / k0n * 32768.0);
         G_ce8[n] = (int16_t)lrint(x8 / 125.0 / (x8 < 0 ? kg : k0n) * 32768.0);
         const double cb = x8 > 0 ? x8 / 125.0 : 0.0;
@@ -816,12 +827,31 @@ static inline int16_t st_a2(const int16_t (*P)[8], int m, int i, int T1) {
 }
 // (dl: the phase of the burst's first read, bins)
 static inline int16_t st_a(const int16_t (*P)[8], int m, int i, int T1, int dl) { return kk((dl + 43 * i) % 125) == 2 ? st_a2(P, m, i, T1) : st_a1(P, m, i, T1); }
+// Click repair (weak signal only: d->cr_on). A read taken while the carrier's amplitude dips has a phase that means
+// nothing, e turns off. Both steps that touch it are off by e, one up, one down, and through the picture's filter
+// the pair all but cancels - as long as each step is taken at the right whole turn. The rules above pick a step's
+// turn by the window (k = 1) or by its two neighbours (k = 2, the gap): the neighbour that shares the bad read is off
+// by e itself, the step's distance from that prediction is 2 e, and from e = a quarter turn on the step is taken a
+// whole turn off: a full-scale dot of four columns (counted on a pit-mode recording at 10 dB C/N: 1.2 % of the
+// steps have a read under 0.3 of the median amplitude). So here, as the classic decoder does it (ardsp.c,
+// ARDSP_CR=3): a step whose rate lies more than 0.55 of its turn from the median of the rates of the two steps
+// before and the two after it (as they were read, none repaired) takes the turn nearest that median. An edge has
+// the median between its sides, never 0.55 of a turn (12 MHz for one sample, 6 for two, 4 for the gap's three) away.
+// rate = A / k, in the units of a single step's A.
+static inline int16_t cr_med4(int a, int b, int c, int e) {
+    int lo1 = a < b ? a : b, hi1 = a < b ? b : a, lo2 = c < e ? c : e, hi2 = c < e ? e : c;
+    const int lo = lo1 > lo2 ? lo1 : lo2, hi = hi1 < hi2 ? hi1 : hi2;    // the two middle ones
+    return (int16_t)((lo + hi) >> 1);
+}
+static inline int16_t cr_rate(int A, int k) { return (int16_t)(k == 1 ? A : k == 2 ? A >> 1 : qdmulh(A, 10923)); }
+#define CR_T 9011                                  // 0.55 turn
 static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, int p0n, int a0n, int16_t *e8io, int16_t (*F)[8]) {
     const int T1 = d->T1;
     int16_t A0[8]; int16_t e8p = e8io[7];
+    int16_t AA[8][8]; uint8_t KK[8][8];
     for (int m = 0; m < 8; m++) A0[m] = G_m2[nx[m]] ? st_a2(P, m, 0, T1) : st_a1(P, m, 0, T1);
     for (int m = 0; m < 8; m++) {
-        int ix[8]; int16_t A[8], e[7];
+        int ix[8]; int16_t *A = AA[m];
         for (int i = 0; i < 8; i++) ix[i] = (nx[m] + 14 * i) % 125;
         A[0] = A0[m];
         for (int i = 1; i < 7; i++) A[i] = G_m2[ix[i]] ? st_a2(P, m, i, T1) : st_a1(P, m, i, T1);
@@ -830,6 +860,27 @@ static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, in
         int16_t q = (int16_t)(qdmulh(A[6], G_c6h[n7]) + qdmulh(an, G_cnh[n7])); if (q > 12287) q = 12287;
         const int16_t T3 = (int16_t)(q * 2 - 8192);
         A[7] = (int16_t)(T3 + ((A7r - T3) & 16383));
+        for (int i = 0; i < 7; i++) KK[m][i] = G_k[ix[i]];
+        KK[m][7] = G_kg[n7];
+    }
+    if (d->cr_on) {
+        aaf_t *dw = (aaf_t *)d;
+        int16_t R[68];                                               // the rates in time order, two before and two after
+        R[0] = d->cr_p[0]; R[1] = d->cr_p[1];
+        for (int m = 0; m < 8; m++) for (int i = 0; i < 8; i++) R[2 + 8 * m + i] = cr_rate(AA[m][i], KK[m][i]);
+        R[66] = cr_rate(a0n, G_k[(nx[7] + 1) % 125]); R[67] = R[66];  // (the next group's first step, by the place in the table after this group's last burst; its second is not known yet)
+        dw->cr_p[0] = R[64]; dw->cr_p[1] = R[65];
+        for (int t = 0; t < 64; t++) {
+            const int k = KK[t >> 3][t & 7], med = cr_med4(R[t], R[t + 1], R[t + 3], R[t + 4]), a = AA[t >> 3][t & 7];
+            const int ex = k == 1 ? med : k == 2 ? sat16(2 * med) : sat16(sat16(2 * med) + med), df = sat16(a - ex);
+            if (df > CR_T) AA[t >> 3][t & 7] = sat16(a - 16384); else if (df < -CR_T) AA[t >> 3][t & 7] = sat16(a + 16384);
+        }
+        for (int m = 0; m < 8; m++) A0[m] = AA[m][0];
+    }
+    for (int m = 0; m < 8; m++) {
+        int ix[8]; const int16_t *A = AA[m]; int16_t e[7];
+        for (int i = 0; i < 8; i++) ix[i] = (nx[m] + 14 * i) % 125;
+        const int n7 = ix[7], an = m < 7 ? A0[m + 1] : a0n;
         const int16_t (*const g0)[133] = GI0[d->iset], (*const gn)[133] = GIN[d->iset], (*const g6)[133] = GI6[d->iset], (*const g8)[133] = GI8[d->iset], (*const gh)[133] = GIH[d->iset];
         e[0] = (int16_t)(qdmulh(A[0], g0[0][ix[0]]) + qdmulh(A[1], g0[1][ix[0]]) + qdmulh(A[2], g0[2][ix[0]]));
         for (int i = 1; i < 6; i++) e[i] = (int16_t)(qdmulh(A[i - 1], gn[0][ix[i]]) + qdmulh(A[i], gn[1][ix[i]]) + qdmulh(A[i + 1], gn[2][ix[i]]));
@@ -864,13 +915,36 @@ KRN void demod_neon(const aaf_t *d, const int16_t (*P)[8], int n0, int p0n, int 
     q = vminq_s16(q, vdupq_n_s16(12287));
     const int16x8_t T3 = vsubq_s16(vshlq_n_s16(q, 1), vdupq_n_s16(8192));
     A[7] = vaddq_s16(T3, vandq_s16(vsubq_s16(A7r, T3), vdupq_n_s16(16383)));
+    int16x8_t wx = wx0;                                         // the next burst's first step, as the rows take it
+    if (__builtin_expect(d->cr_on, 0)) {                        // the click repair (demod_c): the same in vectors, a step of all 8 bursts at a time
+        int16x8_t R[8];
+#pragma GCC unroll 8
+        for (int i = 0; i < 7; i++) R[i] = vbslq_s16(vreinterpretq_u16_s16(vld1q_s16(G_m2 + ix[i])), vshrq_n_s16(A[i], 1), A[i]);
+        const uint16x8_t g3 = vreinterpretq_u16_s16(vld1q_s16(G_m3g + n7));
+        R[7] = vbslq_s16(g3, vqdmulhq_s16(A[7], vdupq_n_s16(10923)), vshrq_n_s16(A[7], 1));
+        const int16_t rn = (int16_t)(G_k[n0 + 8] == 2 ? a0n >> 1 : a0n);
+        const int16x8_t P6 = vextq_s16(vdupq_n_s16(d->cr_p[0]), R[6], 7), P7 = vextq_s16(vdupq_n_s16(d->cr_p[1]), R[7], 7);   // the burst before's last two
+        const int16x8_t N0 = vextq_s16(R[0], vdupq_n_s16(rn), 1), N1 = vextq_s16(R[1], vdupq_n_s16(rn), 1);                   // the burst after's first two
+        ((aaf_t *)d)->cr_p[0] = vgetq_lane_s16(R[6], 7); ((aaf_t *)d)->cr_p[1] = vgetq_lane_s16(R[7], 7);
+        const int16x8_t ct = vdupq_n_s16(CR_T), cn = vdupq_n_s16(-CR_T), turn = vdupq_n_s16(16384);
+#pragma GCC unroll 8
+        for (int i = 0; i < 8; i++) {
+            const int16x8_t p2 = i >= 2 ? R[i - 2] : i == 1 ? P7 : P6, p1 = i >= 1 ? R[i - 1] : P7, n1 = i <= 6 ? R[i + 1] : N0, n2 = i <= 5 ? R[i + 2] : i == 6 ? N0 : N1;
+            const int16x8_t lo = vmaxq_s16(vminq_s16(p2, p1), vminq_s16(n1, n2)), hi = vminq_s16(vmaxq_s16(p2, p1), vmaxq_s16(n1, n2));
+            const int16x8_t med = vhaddq_s16(lo, hi), m2x = vqshlq_n_s16(med, 1);
+            const int16x8_t ex = i < 7 ? vbslq_s16(vreinterpretq_u16_s16(vld1q_s16(G_m2 + ix[i])), m2x, med) : vbslq_s16(g3, vqaddq_s16(m2x, med), m2x);
+            const int16x8_t df = vqsubq_s16(A[i], ex);
+            A[i] = vbslq_s16(vcgtq_s16(df, ct), vqsubq_s16(A[i], turn), vbslq_s16(vcltq_s16(df, cn), vqaddq_s16(A[i], turn), A[i]));
+        }
+        wx = vextq_s16(A[0], vdupq_n_s16((int16_t)a0n), 1);
+    }
     const int16_t (*const g0)[133] = GI0[d->iset], (*const gn)[133] = GIN[d->iset], (*const g6)[133] = GI6[d->iset], (*const g8)[133] = GI8[d->iset], (*const gh)[133] = GIH[d->iset];
 #define E3(a, b, c, T, n) vaddq_s16(vaddq_s16(vqdmulhq_s16(a, vld1q_s16(T[0] + (n))), vqdmulhq_s16(b, vld1q_s16(T[1] + (n)))), vqdmulhq_s16(c, vld1q_s16(T[2] + (n))))
     e[0] = E3(A[0], A[1], A[2], g0, ix[0]);
 #pragma GCC unroll 8
     for (int i = 1; i < 6; i++) e[i] = E3(A[i - 1], A[i], A[i + 1], gn, ix[i]);
     e[6] = E3(A[5], A[6], A[7], g6, ix[6]);
-    const int16x8_t e8 = E3(A[6], A[7], wx0, g8, n7), hp = E3(A[6], A[7], wx0, gh, n7);
+    const int16x8_t e8 = E3(A[6], A[7], wx, g8, n7), hp = E3(A[6], A[7], wx, gh, n7);
 #undef E3
     vst1q_s16(F[0], vsubq_s16(vaddq_s16(A[0], e[0]), vextq_s16(e8p, e8, 7)));
 #pragma GCC unroll 8
@@ -1714,8 +1788,24 @@ static void weak_row(aaf_t *d, int row) {
         const uint8_t ab = a < b ? a : b, AB = a < b ? b : a, ce = c < e ? c : e, CE = c < e ? e : c, f = ab > ce ? ab : ce, g = AB < CE ? AB : CE;
         th[x] = wk_m3(f, g, src[x + 2]);
     }
-    if (d->wk_st < 2) memcpy(y, th, AAF_COLS);
-    else {
+    if (d->wk_st < 2) {
+        // ... and softer: (1 2 1) / 4 along the row, d->wsoft times (the classic decoder's weak-signal assist takes
+        // a luma filter of half the gain at 2 MHz there, ardsp.c v3_l5low)
+        if (!d->wsoft) memcpy(y, th, AAF_COLS);
+        else {
+            memcpy(v + 1, th, AAF_COLS);
+            for (int ps = 0; ps < d->wsoft; ps++) {
+                v[0] = v[1]; memset(v + 1 + AAF_COLS, v[AAF_COLS], 33);
+                x = 0;
+#ifdef AAF_NEON
+                if (!d->ref) for (; x < AAF_COLS; x += 16) vst1q_u8(src + x, vrhaddq_u8(vhaddq_u8(vld1q_u8(v + x), vld1q_u8(v + x + 2)), vld1q_u8(v + x + 1)));
+#endif
+                for (; x < AAF_COLS; x++) src[x] = (uint8_t)((((v[x] + v[x + 2]) >> 1) + v[x + 1] + 1) >> 1);
+                if (ps + 1 < d->wsoft) memcpy(v + 1, src, AAF_COLS);
+            }
+            memcpy(y, src, AAF_COLS);
+        }
+    } else {
         const uint8_t *h1 = d->wk_n >= 1 ? d->wk_hm[d->wk_h] : th, *h2 = d->wk_n >= 2 ? d->wk_hm[(d->wk_h + 2) % 3] : h1;
         x = 0;
 #ifdef AAF_NEON
@@ -1745,9 +1835,25 @@ static void weak_row(aaf_t *d, int row) {
 // cost 7.7 us a frame on the box, 4 in this routine and the rest in what the copy pushed out; there see FAST.md).
 // This one is the rule's reference, off unless AAF_NR=1 or aaf_set_noise_reduction: for recordings and for the
 // check of the vector form against the plain one.
+static __attribute__((noinline)) void nr_row_s(aaf_t *d, int row) {                // (the weak signal's table: 48 entries, three registers)
+    uint8_t *restrict y = d->field[row], *restrict o = d->nr_prev[row];
+    int x = 0;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        const uint8x16x3_t T = vld1q_u8_x3(NRES);
+        for (; x + 16 <= AAF_COLS; x += 16) {
+            const uint8x16_t n = vld1q_u8(y + x), ol = vld1q_u8(o + x), e = vqtbl3q_u8(T, vabdq_u8(n, ol));
+            const uint8x16_t r = vbslq_u8(vcgtq_u8(n, ol), vsubq_u8(n, e), vaddq_u8(n, e));
+            vst1q_u8(y + x, r); vst1q_u8(o + x, r);
+        }
+    }
+#endif
+    for (; x < AAF_COLS; x++) { const int df = (int)y[x] - (int)o[x]; const uint8_t r = df >= -128 && df <= 127 ? (uint8_t)(o[x] + NR8S[df + 128]) : y[x]; y[x] = r; o[x] = r; }
+}
 HOT static void nr_row(aaf_t *d, int row) {
     uint8_t *restrict y = d->field[row], *restrict o = d->nr_prev[row];
     if (!d->nr_ok[row]) { memcpy(o, y, AAF_COLS); d->nr_ok[row] = 1; return; }
+    if (d->nr_str) { nr_row_s(d, row); return; }
     int x = 0;
 #ifdef AAF_NEON
     if (!d->ref) {
@@ -1786,6 +1892,7 @@ HOT static void line_end(aaf_t *d) {
     } else if (d->ln_col < AAF_COLS) luma_fill(d, d->ln_col, AAF_COLS);
     if (d->lut_on) { uint8_t *p = d->field[row]; for (int x = 0; x < AAF_COLS; x++) p[x] = d->lut[p[x]]; }
     if (d->wk_want | d->wk_st) weak_row(d, row);
+    d->nr_str = d->nr_wk;                                        // (a picture's row; the rows without one, nosig_row, keep the plain table: snow stays snow)
     if (d->nr_on) nr_row(d, row);
     if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
     if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
@@ -1919,7 +2026,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     const int infd = d->fd_on && fd_in(d, (double)n0 - 20.0, (double)n0 + 46.0);   // (the fade hold: no pulse is looked for in a held stretch, and none is missed there)
     if (infd) found = 0;
     if (found) {
-        const float a = d->fast ? 0.5f : 0.15f, b = d->fast ? 0.02f : 0.002f;
+        // (a weak signal, the weak stage on: an edge is read about a slot off, and at 0.15 of it a line the rows stood
+        // 1.5 times as unsteady sideways as the classic decoder's - capture card, pit mode, 11 dB C/N: 0.14 against 0.095
+        // of a captured pixel rms. So there the loop takes less of each edge: 0.03 of it, the period's share to match
+        // (as well damped as before). On a pit-mode recording (rec/np_5745, 10 dB C/N, 780 columns a row) the rows'
+        // sideways shift against the still picture: 0.50 columns rms at 0.15, 0.35 at 0.06, 0.28 at 0.03, 0.26 at 0.02.
+        // AAF_WLOOP=0: as on a strong signal.)
+        const int wl = d->wkv && d->wloop && !d->fast;
+        const float a = d->fast ? 0.5f : wl ? 0.03f : 0.15f, b = d->fast ? 0.02f : wl ? 0.0002f : 0.002f;
         d->ls += (double)(a * err); ls += (double)(a * err); d->L += (double)(b * err);
         if (d->L < d->Lnom * 0.997) d->L = d->Lnom * 0.997; else if (d->L > d->Lnom * 1.003) d->L = d->Lnom * 1.003;
         d->miss = 0; if (d->fast) d->fast--; d->st.hsyncs++; d->hits++;
@@ -2227,6 +2341,7 @@ static void nosig_run(aaf_t *d, int64_t have) {
             const int hold = d->hold_ms > 0 && d->lost_ok && d->ns_t - d->lost_at < 1000.0 * d->hold_ms * US;   // (the fade hold after a lost lock)
             if (hold) d->st.held_rows++;
             if (d->nosig != 2 && !hold) nosig_row(d, row, d->ns_t);
+            d->nr_str = 0;
             if (d->nr_on) nr_row(d, row);
             if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->ns_pal);
         }
@@ -2498,6 +2613,15 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         if (r > 0.229f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.204f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
         d->wk_sig = st; d->wkv = st >= 1;                         // (wkv: the vertical sync by its broad pulses, line_begin; all slots out)
         d->wk_want = d->wk_mode == 1 ? st : d->wk_mode >= 2 ? d->wk_mode - 1 : 0;
+        // the stronger noise filter over time (nr_row, the receiver's luma_720): the classic decoder's, which takes its
+        // "strong table" while the weak-signal assist is on and the signal under 15 dB C/N (off again over 16).
+        // (Capture card, pit mode, 11 dB C/N, both decoders on chain B at gain 77 / 78, 2026-12-11: without it the
+        // fast picture's mean change against the median of five fields was 4.95 levels, the classic's 2.01.)
+        if (r > 0.1259f) d->sig_wk = 1; else if (r < 0.1122f) d->sig_wk = 0;
+        d->nr_wk = d->wk_mode == 1 ? d->sig_wk : d->wk_mode >= 2;
+        // (the click repair, demod_c: by the same test of the signal, the assist on or off - as the classic decoder's,
+        // whose own menu setting, Click repair, switches it; AAF_CR: 0 never, 2 always)
+        d->cr_on = d->cr_mode >= 2 || (d->cr_mode && (d->sig_wk || d->wk_mode >= 2));
     }
     for (int g = 0; g < 32; g += 4) { const int I = (int8_t)raw[128 * g], Q = (int8_t)raw[128 * g + 1]; amp += I * I + Q * Q; }
 #if defined(AAF_NEON) && !defined(AAF_DEBUG)
@@ -3048,7 +3172,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
@@ -3079,10 +3203,12 @@ void aaf_set_half(aaf_t *d, int on) { d->half = on != 0; }
 void aaf_set_csmooth(aaf_t *d, int on) { d->csmooth = on != 0; }
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb) { d->lcb = cb; }
 void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 : mode; iq_init(d); }
-const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest ? NRE : NR8; }
+const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest == 3 ? NRES : rest == 2 ? NR8S : rest ? NRE : NR8; }
+int aaf_nr_strong(const aaf_t *d) { return d->nr_str; }
 void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }
 void aaf_set_nosignal(aaf_t *d, int mode) { d->nosig = mode < 0 || mode > 2 ? 0 : mode; }
 void aaf_set_fade_hold(aaf_t *d, int ms) { if (!getenv("AAF_HOLD")) d->hold_ms = ms < 0 ? 0 : ms > 5000 ? 5000 : ms; }   // (the menu's Fade hold, ms; 0 off. AAF_HOLD holds for tests)
+void aaf_set_click_repair(aaf_t *d, int on) { if (!getenv("AAF_CR")) d->cr_mode = on != 0; }   // (the menu's Click repair)
 void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mode != 0; }   // (the menu's Weak signal assist: 0 the weak-signal stages never, 1 by the signal; AAF_WEAK holds)
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh

@@ -72,8 +72,11 @@ void aaf_set_iqbal(aaf_t *d, int mode);
 void aaf_set_colour_gate(aaf_t *d, int lo, int hi);  // the colour gate (the classic decoder's dmaw_gate): its thresholds in hundredths, 20 and 35 the default; hi <= lo: off. Off in a new decoder (AAF_CGATE=1 on)
 void aaf_set_noise_reduction(aaf_t *d, int on);      // the classic decoder's noise filter over time, on the decoder's own rows (default off, AAF_NR=1 on: the receiver filters in aa_fast.c)
 const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step towards the new value for a difference of -128 .. 127 (index + 128, int8); 1: |difference| 0 .. 31 less that step
+                                                      // 2 / 3: the same two for a weak signal (3: |difference| 0 .. 47)
+int aaf_nr_strong(const aaf_t *d);                    // inside the line callback: 1 while the row at hand takes the weak signal's table
 void aaf_set_nosignal(aaf_t *d, int mode);
 void aaf_set_fade_hold(aaf_t *d, int ms);              // the longest fade (ms) through which the last picture's rows stay; 0 (default): off
+void aaf_set_click_repair(aaf_t *d, int on);         // the click repair of a weak signal (under 15 dB C/N): 1 (default) on, 0 off
 void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
 // Sound: the FM sound subcarrier (khz: 6500, 6000 ...; 0 off, the default). The decoder's frequency samples (one a
 // read slot, 16.67 MS/s) times the subcarrier's conjugate, summed over blocks of AAF_AU_SLOTS slots (9 bursts,

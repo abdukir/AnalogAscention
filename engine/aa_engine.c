@@ -3167,6 +3167,7 @@ void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
     if (cr >= 0) ws_cr = cr != 0;
     if (lowsync >= 0) ws_lowsync = lowsync != 0;
     if (dsp) ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync);
+    aa_fast_set_click_repair(ws_cr);
     rxl_options_changed();
 }
 void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz != 0) afc_wide = wide_mhz; if (narrow_mhz != 0) afc_narrow = narrow_mhz; }   // (below the LO too: 0 keeps)
