@@ -70,8 +70,9 @@ static uint64_t r_warm, warm_frames;
 static volatile int last_ant;
 static uint64_t r_lines, r_linesb;                  // stream lines and those from chain B (per-line diversity counts lines)
 static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no);
-// The decoder of the DMA stream's mode 59: ardsp's wide stage (the default), or the lean one (aa_fast.h; AA_DECODER=fast,
-// read at aa_start): about a tenth of the CPU time, one thread. Frames of other modes go the usual way either way.
+// The decoder of the DMA stream's mode 59: the lean one (aa_fast.h: about a fifth of the receiver's CPU time, one
+// thread; the default since 0.1.0-beta8), or ardsp's wide stage (AA_DECODER=classic, read at aa_start; also where the
+// lean one does not start, and in a build without AA_FAST). Frames of other modes go ardsp's way either way.
 static int fast_dec;
 // Sound on (aa_set_audio): the fast decoder makes its own (aaf.c's block sums into ardsp's sound reader,
 // aa_fast_set_audio). AA_FAST_AUDIO=0: as before 2026-12-11, the classic decodes the frames while the sound is on,
@@ -2998,11 +2999,13 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     dsp = ardsp_new(FS_OUT, aa_eng_field, sink.line ? eng_line_cl : NULL, sink.user); byp_quiet_until = 0;
     if (!dsp) return start_failed();
     fast_dec = 0; fast_byp = 0; fast_byp_want = 0; fast_audio = !(getenv("AA_FAST_AUDIO") && !atoi(getenv("AA_FAST_AUDIO")));
-    if (sample_dma && getenv("AA_DECODER") && !strcmp(getenv("AA_DECODER"), "fast")) {
+    const char *dec = getenv("AA_DECODER"); const int classic = dec && (!strcmp(dec, "classic") || !strcmp(dec, "ardsp"));
+    if (sample_dma && classic) fprintf(stderr, "aa: decoder: classic (ardsp; AA_DECODER=%s)\n", dec);
+    if (sample_dma && !classic) {
         const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)
-        fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "the fast one did not start: ardsp");
+        fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "classic (ardsp: the fast one is not in this build or did not start)");
     }
     audio_route();                                                  // (sound set before the start: the decoder that makes it)
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)

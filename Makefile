@@ -87,6 +87,19 @@ apptest:
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
+# The fast decoder (engine/aaf.c) against a synthetic radio stream: lock, standard, levels, colour, geometry, the
+# stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c).
+fasttest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+
+# The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
+# under qemu's user emulation (QEMU=; six cases, about 7 minutes); on the receiver itself: build/aaf_test_a64.
+QEMU ?= qemu-aarch64-static
+fasttest-a64:
+	@mkdir -p build
+	$(CC) $(AAF_CFLAGS) -Wno-unused-function -static -Iengine -o build/aaf_test_a64 engine/tests/aaf_test.c engine/aaf.c -lm && $(QEMU) build/aaf_test_a64 -q
+
 colourtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/colourbars
@@ -142,4 +155,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

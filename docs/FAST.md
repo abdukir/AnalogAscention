@@ -1,18 +1,21 @@
-# The fast decoder (`AA_DECODER=fast`)
+# The fast decoder
 
-A second decoder for the DMA sample path (mode 59 frames), written for speed: `engine/aaf.c`, behind the engine's
-row and field callbacks through `engine/aa_fast.c`. The classic decoder (`ardsp.c`, `dma_tl4.c`) stays the default;
-the fast one is chosen with the environment variable `AA_DECODER=fast` and needs the build flag `-DAA_FAST` (the
-application's Makefile sets it; the test builds do not, and compile unchanged).
+The decoder of the DMA sample path (mode 59 frames), written for speed: `engine/aaf.c`, behind the engine's row and
+field callbacks through `engine/aa_fast.c`. It is the receiver's default decoder since 0.1.0-beta8 (the owner's
+decision of 2026-12-12: work goes on here, the classic decoder and the modes of the learning months are taken out
+step by step). The classic decoder (`ardsp.c`, `dma_tl4.c`) is still in the build: it decodes every stream that is
+not mode 59 (the narrow filter, the other Diversity schemes, the standard sample path), it is the fallback where the
+fast one does not start, its sound reader plays the fast decoder's sound, and `AA_DECODER=classic` chooses it for
+mode 59 too.
 
-On an installed unit: a line `AA_DECODER=fast` in `analogascention.env` on the recordings card
+On an installed unit: a line `AA_DECODER=classic` in `analogascention.env` on the recordings card
 (`/media/dvr/analogascention.env`, or `/etc/analogascention.env`), read by `analogascention-ctl` at each start of the
-receiver; the receiver's log then says `aa: decoder: FAST`. Take the line out for the classic decoder. The menu's
-Sharpness, DMA detail and Noise reduction act on both, and both have the colour gate.
+receiver, gives the classic decoder; the receiver's log says `aa: decoder: FAST` or `aa: decoder: classic`. Without
+the line (or with `AA_DECODER=fast`, which the fast20 test images had) it is the fast one. The menu's Sharpness, DMA
+detail and Noise reduction act on both, and both have the colour gate. The build flag is `-DAA_FAST` (the
+application's Makefile sets it; a build without it has the classic only).
 
-The branch's test image (`0.1.0-beta7-fast3`, "The test image" below) has `/etc/analogascention.env` with that
-line: there the fast decoder is the default, and a line `AA_DECODER=classic` in `analogascention.env` on the
-recordings card gives the classic.
+Its tests in the repository: `make fasttest` and `make fasttest-a64` ("The default decoder, and its tests" below).
 
 Everything below was measured on 2026-12-10 on a Caddx Ascent VRX Pro (RK3568, 4 x Cortex-A55 at 1.992 GHz,
 performance governor), branch `fast20`.
@@ -1114,6 +1117,64 @@ build tree with only the receiver's package built again: the kernel is the beta7
   0.1.0-beta7 image was not booted before its release either). The application tests and the packaging script's
   tests pass on the merged branch (0 failed; 455 passed, 0 failed).
 
+## The default decoder, and its tests in the repository (2026-12-12)
+
+The fast decoder is the default: `aa_start` takes it for the DMA stream unless `AA_DECODER` says `classic` (or
+`ardsp`). Nothing else of the engine changed with that. Until now it had no test in the repository (the checks of
+this file are scripts and recordings outside it); `engine/tests/aaf_test.c` is one that needs no recording:
+
+- **The signal**: a camera's composite signal by the standard (75 % colour bars under a white band; NTSC with setup,
+  PAL with the V switch; sync, equalising and broad pulses, burst), frequency-modulated as the bench transmitter
+  does it (sync tip 0.60 MHz above the LO, 1.88 MHz a sync height), read as the radio reads it in mode 59: the
+  22.4 MS/s samples in bursts of 8 on the 24-cycle grid, two units a frame, the 'AAD1' header with the units'
+  stamps. On top, what recordings of the radio show: the grid stretched by 1 to 3 steps of 2 radio cycles in 30 %
+  of the units and 10 % of the unit changes (the radio: 4 to 50 % of the units), one unit in 150 without a stamp
+  and with its 2-step stretch (the radio: one in 740, never two in a row, 158 in 147 058 units of nine
+  recordings), the antenna changed every few units (half the amplitude, another carrier phase and DC offset),
+  the receiver's noise (band-limited), the carrier gone and back, the camera's standard changed, an FM sound
+  subcarrier.
+- **`make fasttest`** (PC, the C reference of every kernel; 22 cases, 235 checks, 90 s) and what it measures now:
+
+  | Case | Result (limit) |
+  |---|---|
+  | NTSC, PAL bars: lock after the stream's start | 4 ms, 20 ms (100) |
+  | Bars' luma against BT.601, every bar | within 0.0 levels (1.0) |
+  | Hue; saturation | within 0.5 / 0.7 degrees (1.5); 1.4 / 1.8 % low (3 %) |
+  | White bar, pixels over 24 levels from the row above | 0 (0) |
+  | A row handed out after its line's end on air (offline: the wait the decoder adds) | 280 us median, 417 longest (330, 480) |
+  | Camera's subcarrier 150 Hz off, NTSC; 200 Hz, PAL | hue within 3.6 degrees (4.3); 0.7 (1.5) |
+  | Stretched grid, NTSC / PAL: such pixels of the white bar | 0.14 % / 0.07 % (0.33 %) |
+  | Units without a stamp; two antennas in turn; all three together, PAL | 0.11 %; 0.01 %; 0.07 % |
+  | 10 dB C/N, NTSC: luma, hue, saturation | 0.9 levels, 4.3 degrees, 13 % low (4, 6, 15) |
+  | 8 dB C/N, PAL | 1.4 levels, 6.4 degrees, 28 % low (8, 10, 35) |
+  | No carrier | no picture lock, 60 fields a second of snow (luma spread 94 levels; never a flat picture) |
+  | Carrier gone 0.31 s and back, NTSC / PAL | locked again after 4 / 7 ms (150), the picture at the same row |
+  | Camera changed NTSC to PAL and back | the other standard within 20 ms (1 s), bars as above |
+  | Brightness +30 and contrast 80 %; saturation 50 %; hue +45 degrees | bars within 1.5 levels, 1.5 degrees, 3 % of what the settings define |
+  | Sound subcarrier 6.5 / 6.0 MHz, 1 kHz tone, 25 kHz deviation | deviation within 10 %, tone 22 / 24 dB over the rest below 15 kHz (18), picture as above |
+
+- **`make fasttest-a64`**: the same file built for the receiver's CPU; every case runs with the C reference and
+  again with the NEON kernels, and both must give the same fields byte for byte. Under qemu's user emulation it
+  runs six cases, one of each kind (7 minutes); CI runs both targets on every push.
+- The row-delay check is the latency guard: a change that makes the decoder wait longer for a row fails it.
+
+What writing it showed (none of it changed the decoder):
+
+- **NTSC hue with a camera off frequency.** The burst loop sets each line's phase at its burst; the decoder's
+  subcarrier runs at the nominal frequency from there. A camera df off drifts 360 x df x t along the line: 2.9 to
+  3.6 degrees at the right edge for 150 Hz (measured), 1.4 for the 72 Hz of the bench PAL camera's crystal if it
+  were NTSC. PAL pairs cancel it. Small, and known now; the fix is the loop's frequency in the line's phase step.
+- **An unstamped unit without a stretch.** The radio's unstamped units always carry one (it was busy), and the
+  decoder counts on that: made without one, and with 2 or 3 steps in the unit after it, the synthetic stream gave
+  dashes until the next unstamped unit (20 ms). Not a case the radio makes; the test models the radio.
+- **Stretches anywhere.** On the synthetic stream 0.1 % of a flat area's pixels carry a mark of a stretch placed a
+  burst or two off; the radio's stretches leave none on the capture card (0 faulty rows in 2401 frames, above).
+  The limits here are regression limits on a stream harder than the radio's.
+
+Not verified with this change: the bench unit was not connected when it was made, so the binary with the fast
+decoder as the default was not run on it (the same decoder with `AA_DECODER=fast` was, as 0.1.0-beta7-fast2; the
+colour gate of fast3 only offline).
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
@@ -1123,12 +1184,15 @@ build tree with only the receiver's package built again: the kernel is the beta7
   67 earlier recordings one result line changed (pit1, its stretch of snow).
 - Strong recordings decode to the same checksum as before the weak-signal work (live5, RO1, t1, p5, ns).
 - `make apptest`, the tests unchanged: 0 failed.
+- `make fasttest`: 0 of 22 cases failed; `make fasttest-a64` under qemu: the NEON kernels' fields equal the
+  reference's.
 
 ## Not done
 
 - A real sound subcarrier: the fast decoder's sound was checked with a synthetic one (the bench VTX sends none).
-- The antennas with a real obstacle (one covered or unplugged): the test above lowers the gain, which changes the
-  antenna the same way but leaves the signal itself strong. Needs a hand at the bench.
+- The antennas with a real obstacle (one covered or unplugged) were tried by the owner on the fast20 test image
+  (2026-12-12, no fault reported); the bench test above only lowers the gain.
+- The classic decoder's removal: it still decodes the other stream modes and carries the sound reader (the intro).
 
 - The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
   the 33 MB/s stream is not known.
