@@ -88,6 +88,7 @@
 typedef struct { int b, c; } jump_t;
 struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 
+#define FADE_GAIN_S 0.8                              // after a lost lock: how long the gain control is told "a fade" (unit_track)
 #define AU_QN 64                                     // finished sound blocks kept to a unit's end (a unit makes 28 or 29)
 struct aaf {
     aaf_field_cb cb; void *user;
@@ -157,7 +158,7 @@ struct aaf {
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
-    int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good; double fd_us, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
+    int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
     int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
     int cgate, ln_gw, ce_ok[2]; float cg_lo, cg_hi, cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
@@ -1956,10 +1957,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (d->ns_row < 0) d->ns_row = 0;
         d->ns_pal = d->pal; d->ns_lev = d->age > 4000 && d->g > MHZ(0.3); d->ns_lev_end = n0 + (int64_t)(2.0e6 * US);
         // (a fade, for the receiver's gain control, as ardsp reports one: a lock that held and had its levels is gone;
-        // for 5 s, or until a lock has its levels again, the level read is the receiver's noise and says nothing about
-        // the transmitter. Without it the gain went all the way up in a fade and the carrier came back clipped, 59 - 69 %
-        // of the reads at a rail for about a second: box log 2026-12-10.)
-        if (d->age > 4000 && d->levgood) { d->fade = 1; d->fade_end = n0 + (int64_t)(5.0e6 * US); }
+        // for FADE_GAIN_S, or until a lock has its levels again, the level read is taken as the receiver's noise,
+        // which says nothing about the transmitter: the gain goes no more than 6 counts up (0.8 s: the classic's
+        // watchdog frees its gain after 0.75 s without a picture). Without it the gain
+        // went all the way up in a fade and the carrier came back clipped, 59 - 69 % of the reads at a rail for
+        // about a second: box log 2026-12-10. It was 5 s, and a signal that drops and stays low - pit mode at
+        // 10 dB C/N, a quad gone behind something - had no picture for 6 s where the classic, whose watchdog ends
+        // its fade after 0.75 s without a picture, showed the weak one after 2: NTSC sweep, 2026-12-11.)
+        if (d->age > 4000 && d->levgood) { d->fade = 1; d->fade_end = n0 + (int64_t)(FADE_GAIN_S * 1.0e6 * US); }
         // (the fade hold after a lost lock, as the classic's: the last picture stays for up to the hold time, then the
         // raster without a lock as ever; the time counts from the fade's start where a held fade led to the loss)
         if (d->age > 4000 && d->levgood) { d->lost_ok = 1; d->lost_at = d->fd_on && d->fd_us > 0 && lsi - d->fd_s1 < 400.0 * 1100.0 ? d->fd_t0 : lsi; }
@@ -2659,7 +2664,20 @@ static void fade_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
         // it down and the hold ended after 0.4 s, live 2026-12-11.)
         const int bad = 32.0 * (double)s2 > 1.25 * (double)s1 * (double)s1 || m < 4.0f || m < 0.01f * d->fd_ref;
         if (d->fd_ref <= 0) d->fd_ref = m;
-        if (bad && d->fd_good >= 2000 && m < 0.25f * d->fd_ref) {
+        // (One fade - fd_ep, its time from the first low stretch on, short recoveries of under 50 ms included - is
+        // held for the hold time and no longer. A signal that drops and stays down, as pit mode at 10 dB C/N or a
+        // quad gone behind something, is then the level there is: the reference starts afresh from it. Before, a
+        // weak carrier whose stretches passed as clean every now and then began a new fade each time, with it the
+        // rows kept from the tracker and the gain control told "a fade" for as long as it lasted: the gain stayed
+        // 21 counts under what the signal needed, 5 s without a picture where the classic showed the weak one after
+        // 2, NTSC sweep 2026-12-11.)
+        const int low = bad && d->fd_good >= 2000 && m < 0.25f * d->fd_ref;
+        if (d->fd_ep > 0 || low) {
+            d->fd_ep += 17.0; d->fd_cool = low ? 0 : d->fd_cool + 1;
+            if (d->fd_cool >= 3000) d->fd_ep = 0;
+            else if (d->fd_ep > 1000.0 * (d->hold_ms > 250 ? d->hold_ms : 250)) { d->fd_ep = 0; d->fd_us = 0; d->fd_ref = m; d->fd_good = 0; }
+        }
+        if (low && d->fd_good >= 2000) {
             if (d->fd_us <= 0) d->fd_t0 = (double)pos0 / 168.0 + (double)SLq[252 * j];
             d->fd_us += 17.0;
             if (d->fd_us <= 1000.0 * d->hold_ms) {
@@ -3069,7 +3087,7 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
-    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
+    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
@@ -3080,7 +3098,7 @@ void aaf_restart(aaf_t *d) {
 void aaf_retune(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
-    d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->st.retunes++;
+    d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->st.retunes++;
     d->fd_ref = 0; d->fd_good = 0;                                  // (another channel is not a fade: its level is its own, and the channel left is not held - it stayed for the hold time, live 2026-12-11)
 }
 // The stream starts again a moment after it stopped, the same signal behind it (the antenna setting changed: the
