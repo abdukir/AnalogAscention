@@ -94,7 +94,7 @@ fasttest:
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
-# under qemu's user emulation (QEMU=; six cases, about 7 minutes); on the receiver itself: build/aaf_test_a64.
+# under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
 fasttest-a64:
 	@mkdir -p build

@@ -13,7 +13,7 @@
 //   aaf_test              every case; exit status 0 when all pass
 //   aaf_test -v           the same, with each case's measurements
 //   aaf_test NAME [-v]    the cases whose name starts with NAME
-//   aaf_test -q           six cases, one of each kind
+//   aaf_test -q           four cases: both standards, the stream's stretches and antennas, a weak signal, sound
 // The decoder's kernels run as the plain C reference on a PC. Built for aarch64 (make fasttest-a64 runs it under
 // qemu's user emulation, with -q; or on the receiver itself) every case runs a second time with the NEON kernels, and
 // both runs must give the same fields, byte for byte.
@@ -299,9 +299,9 @@ static int check(int ok, const char *fmt, ...) {
     if (!ok) cur_bad++;
     return ok;
 }
-// (-q: these six, one of each kind - under an emulator a case takes half a minute)
+// (-q: these four, which between them run every NEON kernel - under an emulator a case takes a minute or two)
 static int in_quick(const char *name) {
-    static const char *const q[] = {"ntsc bars", "pal bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "signal gone and back, ntsc", "sound subcarrier 6.5 MHz"};
+    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz"};
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++) if (!strcmp(name, q[i])) return 1;
     return 0;
 }

@@ -1155,7 +1155,8 @@ this file are scripts and recordings outside it); `engine/tests/aaf_test.c` is o
 
 - **`make fasttest-a64`**: the same file built for the receiver's CPU; every case runs with the C reference and
   again with the NEON kernels, and both must give the same fields byte for byte. Under qemu's user emulation it
-  runs six cases, one of each kind (7 minutes); CI runs both targets on every push.
+  runs four cases (both standards, the stretches and antenna changes, a weak signal, sound: 8 minutes on the PC,
+  longer on CI's runner); CI runs both targets on every push.
 - The row-delay check is the latency guard: a change that makes the decoder wait longer for a row fails it.
 
 What writing it showed (none of it changed the decoder):
