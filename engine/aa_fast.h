@@ -15,7 +15,7 @@
 typedef void (*aa_fast_field_fn)(void *user, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t field_no);
 typedef void (*aa_fast_line_fn)(void *user, int row, const uint8_t *px, int pal);
 typedef struct {
-    uint64_t frames, dropped, restarts, holes;               // frames decoded, dropped at the queue, stream restarts
+    uint64_t frames, dropped, restarts, holes, held_rows;    // frames decoded, dropped at the queue, stream restarts; rows kept by the fade hold
     double cpu_us;                                    // the decoding thread's CPU time a frame (a frame is 271.8 us of signal), the last ~0.14 s
     double lat_us, lat_max_us;                        // read() returned -> frame decoded: running mean, largest since the last call
     int queued;                                       // frames waiting now
@@ -43,6 +43,7 @@ void aa_fast_set_colour(int on);
 void aa_fast_set_sharpness(int level);
 void aa_fast_set_standard(int mode);
 void aa_fast_set_nosignal(int mode);
+void aa_fast_set_fade_hold(int ms);                  // the menu's Fade hold, ms (0 off)
 void aa_fast_set_weak_assist(int mode);              // the menu's Weak signal assist: 0 off, 1 automatic
 void aa_fast_set_noise_reduction(int on);
 void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
@@ -67,6 +68,7 @@ static inline void aa_fast_set_sharpness(int level) { (void)level; }
 static inline void aa_fast_set_standard(int mode) { (void)mode; }
 static inline void aa_fast_set_nosignal(int mode) { (void)mode; }
 static inline void aa_fast_set_weak_assist(int mode) { (void)mode; }
+static inline void aa_fast_set_fade_hold(int ms) { (void)ms; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
 static inline void aa_fast_retune(void) {}
 static inline void aa_fast_set_detail(int mode) { (void)mode; }

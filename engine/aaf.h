@@ -73,6 +73,7 @@ void aaf_set_colour_gate(aaf_t *d, int lo, int hi);  // the colour gate (the cla
 void aaf_set_noise_reduction(aaf_t *d, int on);      // the classic decoder's noise filter over time, on the decoder's own rows (default off, AAF_NR=1 on: the receiver filters in aa_fast.c)
 const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step towards the new value for a difference of -128 .. 127 (index + 128, int8); 1: |difference| 0 .. 31 less that step
 void aaf_set_nosignal(aaf_t *d, int mode);
+void aaf_set_fade_hold(aaf_t *d, int ms);              // the longest fade (ms) through which the last picture's rows stay; 0 (default): off
 void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
 // The stream was started again (aaf_frame does it itself when the frame count goes back).
 void aaf_restart(aaf_t *d);
@@ -82,11 +83,12 @@ void aaf_restart_soft(aaf_t *d);                    // the stream starts again a
 typedef struct {
     int locked, vlock, pal, colour_locked, weak_stage;      // weak_stage: the weak-signal row filter's stage now (0 off, 1, 2)
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts, retunes;   // hsyncs: lines whose sync edge was found; fields put out without a picture
-    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
+    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back, tl_pair, tl_early;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double share_b;                                // the share of the units read on antenna B, over the last 7 ms
     int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
+    uint64_t held_rows;                                                     // rows kept from the field before by the fade hold
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B

@@ -543,9 +543,8 @@ Every menu setting and every engine safety net was checked for whether it reache
 - **Weak signal assist** (menu, AUTO / OFF): OFF now also switches the fast decoder's weak-signal stages off
   (`aaf_set_weak`; `AAF_WEAK` holds for tests). AUTO, the default, is what it did.
 - `aa_colour_info` gives the fast decoder's burst lock and subcarrier offset while it decodes.
-- **Not applied: Fade hold** (menu, default 1 s). The classic keeps the last picture on screen for up to that long
-  when the lock is lost or the carrier fades; the fast decoder shows the noisy picture or snow at once, as asked
-  for on 2026-12-10. Left as it is until the owner says which.
+- **Fade hold** (menu, default 1 s): applied since the antenna test below. Until then the fast decoder showed the
+  noisy picture or snow at once.
 - Reaching it already: the picture settings, Sharpness, DMA detail, Noise reduction, Colour, Standard, Without
   signal, the colour gate, Antenna (the radio's), Gain (the engine's control, from the fast decoder's amplitudes),
   Fine tune and the AFC, the DMA watchdog and its fallback (they act on a plan that produces no samples: the fast
@@ -555,6 +554,86 @@ Checks of this step: NEON and the C reference agree on the box (asw_mix, t1, p5,
 commit before, 110.9 to 155.0 us a frame against 110.5 to 154.3); the 90 recordings, no result line changed;
 `make apptest` 0 failed; latency, three starts: row on air -> field ready 4.41, 4.42, 4.44 ms, shown 6.31, 6.32,
 6.52 ms median.
+
+## The radio made to change antenna, live (2026-12-11, night)
+
+There was no way to weaken one antenna from the bench until this: the engine's test hook
+`/tmp/analogascention-esd` ("dA dB", with `AA_DEBUG_HOOKS=1`) lowers one antenna's gain, and the radio's AUTO then
+takes the other. Lowering both does nothing, the gain control undoes it. `sh/divloop.sh` on the box runs 22 s of
+it: 8 s with 30 dB taken off A and B in turn every 0.5 s, 8 s of A stepped from -8 to +8 and back, 6 s of the
+first again every 0.1 s (109 gain writes; the recordings show 8, 15 and 42 antenna changes in 4.1 s of the three
+parts). `sh/divdyn.sh BUILD TAG` captures every capture-card frame for 6 s before and 24 s during it, the classic
+decoder then the fast one; `py/caprows2.py` counts rows that stand out from the rows two above and below by more
+than that row usually does (the OSD's blinking message left out), `py/capmatch.py` the match with the still scene.
+
+Measured on the capture card, frames with such a row among the 241 of the 24 s:
+
+| build | classic | fast |
+|---|---|---|
+| 8c23258 (the one pushed before) | 0 | 8 (20 rows) |
+| this one, three runs | 1, 0, 1 (2, 0, 1 rows) | 0, 0, 0 |
+
+Match with the still scene in those three runs, median / worst frame: classic 0.984 / 0.939, 0.986 / 0.952,
+0.985 / 0.948; fast 0.982 / 0.938, 0.978 / 0.938, 0.968 / 0.931. No lock lost and no frame dropped by either.
+Offline, ten recordings of 4.1 s made while the loop ran (rec/dd, `py/fldsum.py`, the first five fields of each
+left out), fields with a standout row / with eight or more / rows in all, of 1987 fields: 155 / 31 / 1155 with
+the build pushed before, 10 / 0 / 20 with this one.
+
+Four causes, each found on a recording and fixed:
+
+1. **One unit without a stamp about every 100 ms**, on every stream (0.12 to 0.19 % of the units of all
+   recordings). The radio delays its reads there: 2 steps on a quiet radio, 6 to 14 while the gain is written,
+   twice 74 and 80. The search with every count open found part of it and the next unit's phase hid the rest
+   within a native sample: a dashed row. Now the stamps on either side give the two units' total: the first is
+   searched for up to that much, the second for exactly the rest (`tl_place2`, `stamp_C2`). The first unit of a
+   frame has to wait a frame for the stamp after its pair; that is done mid-field only (field line 2 to 14 before
+   the end), so a field is ready when it was. At a field's end the first unit is searched without the total, up
+   to 24 steps, and what it found is taken off when the second is placed (steady pictures only: on the weak
+   recording same_a the open search counted noise, 68 locks lost for 57). After a pair the next unit's phase is
+   still taken from its own signal, but moved by at most 12 bins: without that the weakest recording lost its
+   check (pit1: 37 locks lost for 18).
+2. **A step back.** The stamps sometimes count one step less than nominal: the reads came 5 ns early, and stayed so
+   for 11 to 18 units until the radio stretched again. The decoder kept such a count for the next stretch to
+   cancel, as if the stamp had been read a cycle out, and drew a band of 23 to 38 rows of dashes. Three in the
+   41 s of the test recordings, and three in the 49 s of stamped units of all earlier recordings (t1, dash1,
+   pit1): about one in 16 s on an ordinary strong signal. This is a band of dots on a good picture, seen "from
+   time to time". Now each burst of the unit is fitted at the phase it has and at the one a step back; where the
+   early phase wins by a jump's price from some burst on, the step is put at the unit's start or end, whichever
+   is nearer. In the five cases with a line lock (pit1's had none) the step lay at the unit change, and the unit
+   after the count fitted the early phase with 25 000 to 42 500 evidence units to spare (a jump's price: 612).
+   Recording t1, field 38: 25 rows of dashes before, none after.
+3. **The antenna in use fades.** The radio takes 1 to 1.5 units to change, and the new unit's first 36 to 72 bursts
+   are still low: 2 to 3 rows of noise at each change. The classic hides them with its Fade hold; the fast decoder
+   had none. It has now: per eighth of a unit (17 us) the power of 32 reads and its spread; a stretch counts as a
+   fade when the spread is over half the mean (or there is next to nothing there) and the power under a quarter
+   of the level the carrier had, for at most the menu's hold time in a row. A line that runs into such a stretch
+   is not drawn, its row stays the field before's. The scan runs one unit ahead of the drawing, so nothing waits.
+   After a lost lock the last picture stays for the hold time, then snow. The engine's gain control is told (as
+   the classic tells it), else the gain followed the noise up and ended the hold after 0.4 s. Menu Fade hold OFF:
+   as before, noise at once.
+4. Still there: single units decoded at a wrong phase with nothing unusual in the stamps (recordings dd/r10,
+   field 177; r2): 2 to 5 rows, in both builds, smaller in this one. The classic showed a row of its own in two of
+   the three live runs.
+
+The lock watchdog (above) fired every 3 s in pit mode: reads under 4 in size leave the C/N figure as it was, 33 dB
+of the signal before. The fast decoder now reports no C/N for an antenna with nothing to measure.
+
+Pit mode on for 4 s and off, every capture frame (`sh/pitin.sh`, `py/pitin_an.py`), frames of 101 without the
+picture: the classic 66 and 59 in two runs, the fast decoder 53, 57 and 51 in three (the last with this build:
+no frame of something else between picture and snow).
+
+Cost, on the box, receiver stopped, best of three, us a frame, the build before / this one with Fade hold 1 s:
+t1 88.8 / 92.4, p5 89.1 / 92.1, j1 126.3 / 132.2, ns 76.2 / 79.5, asw_mix 139.6 / 141.4. Live 140 us a frame on
+a steady signal, nothing dropped. Latency, three starts each: row on air -> field ready 4.41, 4.42, 4.44 ms
+before, 4.41, 4.45, 4.44 ms now; shown 6.31, 6.32, 6.52 before, 6.30, 6.33, 6.33 ms now.
+
+Checks of this step: NEON and the C reference agree on the box with the hold off and on (t1, p5, j1, ns,
+asw_mix); the 90 recordings of the corpus, no result line changed, the 13 new ones all lock with no lock lost;
+weak recordings at full length as before (pit1 18 locks lost, 50 814 lines; same_a 57, 65 976; topit 60, 44 968;
+pitc 0, 25 535); `make apptest` 0 failed.
+
+Switches for tests: `AAF_PAIR` 0 off / 1 mid-field only / 2 (default), `AAF_PAIRACQ` bins, `AAF_EARLY=0`,
+`AAF_HOLD` ms (the engine passes the menu's value).
 
 ## Checks
 
@@ -569,9 +648,8 @@ commit before, 110.9 to 155.0 us a frame against 110.5 to 154.3); the 90 recordi
 ## Not done
 
 - Sound in the fast decoder itself: with Audio on the classic decodes (above).
-- The antennas at a level between strong and none (one covered, a weak signal on one): not tried, there is no way
-  to make one from the bench's own controls (pit mode gave no picture to either decoder, 25 mW is the lowest power).
-  Strong signal, both antennas held and AUTO, and the changes between them are compared above.
+- The antennas with a real obstacle (one covered or unplugged): the test above lowers the gain, which changes the
+  antenna the same way but leaves the signal itself strong. Needs a hand at the bench.
 
 - The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
   the 33 MB/s stream is not known.

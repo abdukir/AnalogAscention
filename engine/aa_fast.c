@@ -48,7 +48,7 @@ static volatile double cpu_us, lat_us, lat_max;
 static int prof_on; static int64_t pr_frame, pr_adapt, pr_line, pr_field; static volatile double pv_frame, pv_adapt, pv_line, pv_field;
 // settings: wanted values and a count that says they changed
 static ardsp_picture_t w_pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_weak = 1, w_gen = 1;
+static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_weak = 1, w_hold, w_gen = 1;
 static int detail_now(void) { return getenv("AA_FAST_DETAIL") ? atoi(getenv("AA_FAST_DETAIL")) : w_detail > 2 ? 2 : w_detail; }   // (AA_FAST_DETAIL: a test's value holds; the menu's modes past CRISP are the classic's tests)
 
 static long futex_(int *w, int op, int v) { return syscall(SYS_futex, w, op, v, NULL, NULL, 0); }
@@ -236,7 +236,7 @@ static void take_settings(int *gen) {
     aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_detail(fd, detail_now());
     { int lo = w_glo, hi = w_ghi; const char *e = getenv("AA_FAST_CGATE");      // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds, whatever the engine says)
       if (e && sscanf(e, "%d,%d", &lo, &hi) != 2) { if (!atoi(e)) lo = hi = 0; else { lo = 20; hi = 35; } }
-      aaf_set_colour_gate(fd, lo, hi); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak);
+      aaf_set_colour_gate(fd, lo, hi); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_fade_hold(fd, w_hold);
     nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
 static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
@@ -361,6 +361,7 @@ void aa_fast_set_detail(int mode) { w_detail = mode < 0 ? 0 : mode; if (f_on) aa
 void aa_fast_set_standard(int mode) { w_std = mode; w_gen++; }
 void aa_fast_set_nosignal(int mode) { w_nosig = mode; w_gen++; }
 void aa_fast_set_weak_assist(int mode) { w_weak = mode != 0; w_gen++; }
+void aa_fast_set_fade_hold(int ms) { w_hold = ms; w_gen++; }
 void aa_fast_set_noise_reduction(int on) { w_nr = on != 0; w_gen++; }
 
 // The decoder's figures as the engine's loops read ardsp's. samples: reads decoded (the stream's watchdog compares
@@ -395,6 +396,6 @@ void aa_fast_info(aa_fast_info_t *i) {
     i->frames = n_frames; i->dropped = n_dropped; i->restarts = a.restarts; i->cpu_us = cpu_us; i->lat_us = lat_us; i->lat_max_us = lat_max; lat_max = 0;
     i->prof[0] = pv_frame; i->prof[1] = pv_adapt; i->prof[2] = pv_line; i->prof[3] = pv_field;
     i->queued = (int)(__atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
-    i->holes = a.holes; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
+    i->holes = a.holes; i->held_rows = a.held_rows; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
     for (int k = 0; k < 2; k++) { i->iq_a[k] = a.iq_a[k]; i->iq_b[k] = a.iq_b[k]; }
 }

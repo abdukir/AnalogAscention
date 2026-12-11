@@ -2690,8 +2690,8 @@ static void *tracker(void *arg) {
             ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
             if (fast_live()) {                                      // (the lean decoder's own line)
                 aa_fast_info_t fi; aa_fast_info(&fi);
-                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
-                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
+                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d, held rows %llu | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
+                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, (unsigned long long)fi.held_rows, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
                 if (fi.prof[0] > 0) fprintf(stderr, "%6.1fs fast prof | decode call %.1f us a frame: decoder %.1f, 720-column rows %.1f, the application's row call %.1f, its field call %.1f\n",
                                             now - t0, fi.prof[0], fi.prof[0] - fi.prof[1] - fi.prof[2] - fi.prof[3], fi.prof[1], fi.prof[2], fi.prof[3]);
             }
@@ -3123,7 +3123,7 @@ void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; rx
 void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? scheme : 0; rxl_options_changed(); }
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
 void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); aa_fast_set_weak_assist(weak_want); rxl_options_changed(); }
-void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); rxl_options_changed(); }
+void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); aa_fast_set_fade_hold(ms); rxl_options_changed(); }
 void aa_set_dma_track(int mode) { dma_trk_force = mode; if (mode >= 0) ardsp_set_dma_track(mode); }   // (a test's or the cmd hook's choice holds; -1: back to the Narrow filter setting, rx_tick)
 void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
     if (rlev >= 0) ws_rlev = rlev != 0;
