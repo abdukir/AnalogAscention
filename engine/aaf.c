@@ -158,7 +158,7 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
-    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
+    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
@@ -3064,8 +3064,14 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             // showed none; recording ev_c, field 122). There the same finding in a row decides instead: the same
             // count and the same rest in this unit of the frame before, the earlier start placing all of it
             // inside within 3 bursts of where it did then and fitting better by a jump's price - three times running.
-            const int ui = un->idx & 1, again = d->bk_on && d->bk_C[ui] == C && d->bk_rest[ui] == rest && (uint64_t)d->ucount - d->bk_u[ui] <= 2;
+            // Only on a weak signal and where the unit's cost is not below 0 (a strong signal has the check above, and a stretch that
+            // really lies at the unit change repeats there frame after frame: searched again each time it cost 35
+            // us a frame live), and six times in a row at most while the same rest keeps coming.
+            const int ui = un->idx & 1, rpt = d->bk_C[ui] == C && d->bk_rest[ui] == rest && (uint64_t)d->ucount - d->bk_u[ui] <= 2;
+            if (!rpt) d->bk_try[ui] = 0;
+            const int again = d->bk_on && d->wkv && rpt && tc0 >= 0 && d->bk_try[ui] < 6;   // (wkv: the signal weak by its envelope, under 13 dB C/N)
             int agree = 0;
+            if (again && Dm <= 4 * LAM) d->bk_try[ui]++;
             if (Dm > 4 * LAM || again) {
                 jump_t j2[16]; int r2; int32_t tc1; const int n2 = tl_place(d, (d->tl_v + back) % 125, C, fjb, fjc, j2, &r2, &tc1); d->st.tl_dp++;
                 if (d->bk_on && r2 == 0 && n2 > 0 && j2[0].b > 8 && tc1 + LAM < tc0) { agree = again && d->bk_agree[ui] > 0 && abs(j2[0].b - d->bk_b[ui]) <= 3 ? d->bk_agree[ui] + 1 : 1; d->bk_b[ui] = j2[0].b; }
@@ -3225,7 +3231,7 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
-    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
+    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_try[0] = d->bk_try[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;

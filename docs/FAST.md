@@ -1036,7 +1036,11 @@ Now the same finding in a row decides where the cost cannot: the same count and 
 frame before, the earlier start placing all of it inside within 3 bursts of where it did then and fitting better by
 one jump's price - the third time running it is taken (`aaf.c`, the timeline's "back" check; `AAF_BACKW=0`: as
 before). In that recording the phase is right again after 3 frames (0.8 ms) and field 122 reads 2.0. A unit of
-noise does not put a stretch at the same burst three frames running.
+noise does not put a stretch at the same burst three frames running. The rule works only while the signal is weak
+by its envelope (under 13 dB C/N) and the unit's cost is not below 0, and searches at most six frames in a row for
+the same rest: in its first form, without those limits, it searched again in every frame of a strong signal whose
+stretch really lies at the unit change, 174 against 138 us a frame live in that radio state. With the limits the
+recordings above give the same pictures as in the first form.
 
 - The 112 recordings (first 3000 frames): every checksum as before. The 35 longest in full: 33 as before, ev_c
   (above), and npf_5745 (pit mode, the antennas mixing), where one field goes from 8.8 to 3.2 levels.
