@@ -73,13 +73,15 @@ void aaf_set_colour_gate(aaf_t *d, int lo, int hi);  // the colour gate (the cla
 void aaf_set_noise_reduction(aaf_t *d, int on);      // the classic decoder's noise filter over time, on the decoder's own rows (default off, AAF_NR=1 on: the receiver filters in aa_fast.c)
 const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step towards the new value for a difference of -128 .. 127 (index + 128, int8); 1: |difference| 0 .. 31 less that step
 void aaf_set_nosignal(aaf_t *d, int mode);
+void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
 // The stream was started again (aaf_frame does it itself when the frame count goes back).
 void aaf_restart(aaf_t *d);
+void aaf_retune(aaf_t *d);                          // the picture lock afresh (line, vertical, levels), the stream as it is
 void aaf_restart_soft(aaf_t *d);                    // the stream starts again a moment after it stopped, the same signal behind it (asked for anew): the picture's rows go on where they were, by the radio's clock in the frames' headers
 
 typedef struct {
     int locked, vlock, pal, colour_locked, weak_stage;      // weak_stage: the weak-signal row filter's stage now (0 off, 1, 2)
-    uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts;   // hsyncs: lines whose sync edge was found; fields put out without a picture
+    uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts, retunes;   // hsyncs: lines whose sync edge was found; fields put out without a picture
     uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
     double share_b;                                // the share of the units read on antenna B, over the last 7 ms
     int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)

@@ -48,7 +48,7 @@ static volatile double cpu_us, lat_us, lat_max;
 static int prof_on; static int64_t pr_frame, pr_adapt, pr_line, pr_field; static volatile double pv_frame, pv_adapt, pv_line, pv_field;
 // settings: wanted values and a count that says they changed
 static ardsp_picture_t w_pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_gen = 1;
+static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_weak = 1, w_gen = 1;
 static int detail_now(void) { return getenv("AA_FAST_DETAIL") ? atoi(getenv("AA_FAST_DETAIL")) : w_detail > 2 ? 2 : w_detail; }   // (AA_FAST_DETAIL: a test's value holds; the menu's modes past CRISP are the classic's tests)
 
 static long futex_(int *w, int op, int v) { return syscall(SYS_futex, w, op, v, NULL, NULL, 0); }
@@ -236,12 +236,18 @@ static void take_settings(int *gen) {
     aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_detail(fd, detail_now());
     { int lo = w_glo, hi = w_ghi; const char *e = getenv("AA_FAST_CGATE");      // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds, whatever the engine says)
       if (e && sscanf(e, "%d,%d", &lo, &hi) != 2) { if (!atoi(e)) lo = hi = 0; else { lo = 20; hi = 35; } }
-      aaf_set_colour_gate(fd, lo, hi); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig);
+      aaf_set_colour_gate(fd, lo, hi); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak);
     nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
 static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
+// (the engine's lock watchdog: aa_fast_retune, any thread; the decoder's thread does it before its next frame.
+// AA_FAST_LWTEST=S (test): from S s after the start the status says "no lock" until the decoder was told to start
+// afresh once - what the watchdog sees when a lock does not come back.)
+static volatile int w_retune; static int lw_test_done; static double lw_test_s = -1, lw_test_t0;
+void aa_fast_retune(void) { __atomic_add_fetch(&w_retune, 1, __ATOMIC_RELEASE); }
 static inline void decode_one(fq_t *f, int *gen) {
     take_settings(gen);
+    { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_retune(fd); lw_test_done = 1; } }
     if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     aaf_frame(fd, f->buf, f->len);
@@ -301,6 +307,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
+    lw_test_s = getenv("AA_FAST_LWTEST") ? atof(getenv("AA_FAST_LWTEST")) : -1; lw_test_done = 0; lw_test_t0 = (double)aa_lat_ns() * 1e-9;
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
     fq_head = fq_tail = 0; fq_word = 0; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
     // On the reader thread, frame by frame as read (the default: no hand-over, no second thread to wake), or on a
@@ -353,6 +360,7 @@ void aa_fast_set_chroma_gate(int lo, int hi) { w_glo = lo; w_ghi = hi; w_gen++; 
 void aa_fast_set_detail(int mode) { w_detail = mode < 0 ? 0 : mode; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
 void aa_fast_set_standard(int mode) { w_std = mode; w_gen++; }
 void aa_fast_set_nosignal(int mode) { w_nosig = mode; w_gen++; }
+void aa_fast_set_weak_assist(int mode) { w_weak = mode != 0; w_gen++; }
 void aa_fast_set_noise_reduction(int on) { w_nr = on != 0; w_gen++; }
 
 // The decoder's figures as the engine's loops read ardsp's. samples: reads decoded (the stream's watchdog compares
@@ -369,6 +377,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     st->amp = (1.0 - sb) * a.env_a + sb * a.env_b; st->fade = a.fade; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
+    if (lw_test_s > 0 && !lw_test_done && (double)aa_lat_ns() * 1e-9 - lw_test_t0 >= lw_test_s) { st->locked = 0; st->solid = 0; st->vlock = 0; }
 }
 // As ardsp_line_timing / ardsp_hole / ardsp_ring_head give them to the engine (the line's time is on the radio's own
 // cycle count here: ardsp_rdiv_off is 0 for it; places in samples of the 8.4 MS/s grid, as the engine counts them)

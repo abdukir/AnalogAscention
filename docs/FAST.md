@@ -498,6 +498,64 @@ Checks:
   on air -> shown 6.27 to 6.32 ms median in 8 of 12 starts now (the others 6.42, 6.47, 6.52, 6.75), 6.28 to 6.33
   in 8 of 9 before (the other 6.45). The classic that night: 9.35 ms.
 
+## The signal gone and back, and 25 starts (2026-12-11, overnight)
+
+- **Pit mode on for 3 s and off, 20 times, each decoder** (sh/pitcycle2.sh, py/pitcycle_an.py: every capture-card
+  frame for 7 s from the switch back; the match with the still scene over the picture's rows above the receiver's
+  channel bar, which is shown for 4 s after a signal comes back):
+
+| | fast | classic |
+|---|---|---|
+| cycles with snow, then the picture | 19 | 19 |
+| last frame of snow -> the picture whole for good, median / worst | 0.10 s / 0.30 s | 0.20 s / 0.70 s |
+| frames between the two that were neither | 8 | 17 |
+| the picture not whole at the end of a cycle | 0 | 0 |
+| worst frame after it was whole, median / worst (match) | 0.79 / 0.77 | 0.82 / 0.78 |
+
+  (The capture card gives 10 frames a second here, so 0.1 s is one frame. In one cycle of each run, the 3rd and the
+  11th, the picture was there from the first captured frame. The match after the return is under the untouched 0.92 - 0.95 because
+  the flight controller's OSD shows a VTX message then.) No cycle came back split or shifted.
+- **25 starts of the receiver** with this build (sh/dashhunt4.sh: after each start eight stream recordings of 4 s with
+  capture-card frames at 1, 2 and 3 s): 600 frames, speckle 1.09 to 2.22 (median 1.19); the hunt's rule for the
+  dotted picture of "Rows of dots after some starts" is over 2.4. None.
+
+## Around the decoder: what the engine did for the classic only (2026-12-11)
+
+Every menu setting and every engine safety net was checked for whether it reaches the fast decoder.
+
+- **The lock watchdog** (no picture for 3 s while the signal is strong: the picture lock starts afresh; doubling
+  waits up to 30 s) only told the classic. Now `aa_fast_retune` -> `aaf_retune` on the decoder's thread: line lock,
+  vertical lock and levels afresh, the reads' places kept. Test `AA_FAST_LWTEST=22` (the status says "no lock"
+  from 22 s until the decoder was told): "picture lost at 22.1s", "lock watchdog: no picture for 3 s at C/N 33 dB:
+  the picture lock starts afresh (1)", "picture locked at 26.1s" (the check is once a second); on the capture card
+  the picture stayed through it (worst frame 0.75: the NO SIGNAL panel the false status put up).
+- **Sound** (the menu's Audio, off by default): the classic takes the transmitter's sound subcarrier from its own
+  22.4 MS/s frequency samples (dma_audio.inc); the fast decoder has no sound. With Audio on it would have been
+  silent. Now, while the sound is on, the reader hands the frames to the classic (picture and sound, as before the
+  fast decoder existed) and back when it is switched off; the change is made between two frames, the plan and the
+  fast decoder start as on a new stream. What the classic draws before its lock is not shown (it was one bright,
+  torn capture-card frame): the last picture stays until its lock, 250 ms at most. Capture card, "audio 6500" and
+  "audio 0" through the cmd hook, two runs: worst frame 0.79 and 0.84 across the hand-over (the flash before, two
+  runs: -0.12 and -0.07, luma change 120 levels in one frame; now 17 at most), 0.79 and 0.84 back to the fast
+  decoder. This bench
+  transmitter has no sound subcarrier ("none found (silence)"), so the sound itself was not heard. With Audio on
+  the latency and the CPU are the classic's.
+- **Weak signal assist** (menu, AUTO / OFF): OFF now also switches the fast decoder's weak-signal stages off
+  (`aaf_set_weak`; `AAF_WEAK` holds for tests). AUTO, the default, is what it did.
+- `aa_colour_info` gives the fast decoder's burst lock and subcarrier offset while it decodes.
+- **Not applied: Fade hold** (menu, default 1 s). The classic keeps the last picture on screen for up to that long
+  when the lock is lost or the carrier fades; the fast decoder shows the noisy picture or snow at once, as asked
+  for on 2026-12-10. Left as it is until the owner says which.
+- Reaching it already: the picture settings, Sharpness, DMA detail, Noise reduction, Colour, Standard, Without
+  signal, the colour gate, Antenna (the radio's), Gain (the engine's control, from the fast decoder's amplitudes),
+  Fine tune and the AFC, the DMA watchdog and its fallback (they act on a plan that produces no samples: the fast
+  decoder has no such state). Diversity scheme and Narrow filter act on other stream modes than this one.
+
+Checks of this step: NEON and the C reference agree on the box (asw_mix, t1, p5, j1, ns: the checksums of the
+commit before, 110.9 to 155.0 us a frame against 110.5 to 154.3); the 90 recordings, no result line changed;
+`make apptest` 0 failed; latency, three starts: row on air -> field ready 4.41, 4.42, 4.44 ms, shown 6.31, 6.32,
+6.52 ms median.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
@@ -509,6 +567,11 @@ Checks:
 - `make apptest`, the tests unchanged: 0 failed.
 
 ## Not done
+
+- Sound in the fast decoder itself: with Audio on the classic decodes (above).
+- The antennas at a level between strong and none (one covered, a weak signal on one): not tried, there is no way
+  to make one from the bench's own controls (pit mode gave no picture to either decoder, 25 mW is the lowest power).
+  Strong signal, both antennas held and AUTO, and the changes between them are compared above.
 
 - The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
   the 33 MB/s stream is not known.

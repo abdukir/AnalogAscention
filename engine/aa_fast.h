@@ -43,7 +43,9 @@ void aa_fast_set_colour(int on);
 void aa_fast_set_sharpness(int level);
 void aa_fast_set_standard(int mode);
 void aa_fast_set_nosignal(int mode);
+void aa_fast_set_weak_assist(int mode);              // the menu's Weak signal assist: 0 off, 1 automatic
 void aa_fast_set_noise_reduction(int on);
+void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
 void aa_fast_set_detail(int mode);
 void aa_fast_set_chroma_gate(int lo, int hi);   // the colour gate's thresholds (aa_set_dma_chroma_gate: hundredths, 20 and 35; hi <= lo: off)
 void aa_fast_info(aa_fast_info_t *i);
@@ -64,7 +66,9 @@ static inline void aa_fast_set_colour(int on) { (void)on; }
 static inline void aa_fast_set_sharpness(int level) { (void)level; }
 static inline void aa_fast_set_standard(int mode) { (void)mode; }
 static inline void aa_fast_set_nosignal(int mode) { (void)mode; }
+static inline void aa_fast_set_weak_assist(int mode) { (void)mode; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
+static inline void aa_fast_retune(void) {}
 static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }

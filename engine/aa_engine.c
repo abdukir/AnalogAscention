@@ -73,6 +73,16 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
 // The decoder of the DMA stream's mode 59: ardsp's wide stage (the default), or the lean one (aa_fast.h; AA_DECODER=fast,
 // read at aa_start): about a tenth of the CPU time, one thread. Frames of other modes go the usual way either way.
 static int fast_dec;
+// Sound on (aa_set_audio): the fast decoder has none (the classic takes the sound subcarrier from its own 22.4 MS/s
+// frequency samples, dma_audio.inc), so while it is on the classic decodes the frames, sound and picture, and the
+// fast one waits. The reader makes the change between two frames (fast_byp follows fast_byp_want there): the plan
+// starts afresh as on a new stream, and the fast decoder likewise when the frames come back to it.
+static volatile int fast_byp_want; static volatile int fast_byp;
+static inline int fast_live(void) { return fast_dec && !fast_byp; }
+// (the hand-over to the classic: what it draws before its lock is not shown - one bright, torn frame on the capture
+// card, 2026-12-11; the last picture stays until its lock, 250 ms at most. byp_quiet_until: 0 = off)
+static volatile int64_t byp_quiet_until;
+static int64_t mono_ns(void);
 // (what the engine's hold on the radio takes from the decoder: line timing, the receiver-off holes, the stream's head;
 // ardsp's changes of filter and LO waiting for their hole are its own business)
 static int eng_line_timing(double *t, double *per, int *field_line, int *pal);
@@ -83,6 +93,7 @@ static void eng_stats(ardsp_stats_t *st);
 
 static volatile int fw_level;                      // the radio image's feature level, from the stream frames (byte 27)
 static aa_config_t cfg; static aa_sink_t sink;
+static void eng_line_cl(void *u, int row, const uint8_t *px, int pal) { if (__atomic_load_n(&byp_quiet_until, __ATOMIC_RELAXED)) return; sink.line(u, row, px, pal); }
 static int cpu_cap_pct;                           // aa_set_cpu_capped: how far the CPU clock is capped below its top, %
 static int debug_hooks;                            // AA_DEBUG_HOOKS=1: the /tmp files below are looked for (aa_engine.h)
 
@@ -117,7 +128,7 @@ static void wait_for_job(void) {                    // (worker) nothing queued
     const uint32_t w = __atomic_load_n(&job_word, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&job_seq, __ATOMIC_SEQ_CST) >= __atomic_load_n(&head_seq, __ATOMIC_SEQ_CST) && running)
-        futex_op(&job_word, FUTEX_WAIT_PRIVATE, w, fast_dec ? &wake_to_idle_w : &wake_to);
+        futex_op(&job_word, FUTEX_WAIT_PRIVATE, w, fast_live() ? &wake_to_idle_w : &wake_to);
     __atomic_sub_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
 }
 static void block_done(uint64_t j) {                // (worker, or the reader for a fill block) block j is in state 2
@@ -135,7 +146,7 @@ static void wait_for_block(uint64_t t) {            // (tracker) block t is not 
     const uint32_t w = __atomic_load_n(&trk_word, __ATOMIC_SEQ_CST);
     __atomic_store_n(&trk_waiting, 1, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!block_ready(t) && running) futex_op(&trk_word, FUTEX_WAIT_PRIVATE, w, fast_dec ? &wake_to_idle_t : &wake_to);
+    if (!block_ready(t) && running) futex_op(&trk_word, FUTEX_WAIT_PRIVATE, w, fast_live() ? &wake_to_idle_t : &wake_to);
     __atomic_store_n(&trk_waiting, 0, __ATOMIC_SEQ_CST);
 }
 // AA_PMQOS=1: hold the CPU latency request at 0 us while the engine runs (/dev/cpu_dma_latency), so that a core
@@ -940,7 +951,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     // read index start again: the plan starts afresh, and no frames are counted lost for the restart)
     static int last_mode;
     // (a frame count that went back: the stream requested again (the engine's watchdog, dma_watch): the same)
-    const int restarted = *have && (h.mode != last_mode || (int32_t)(h.seq - *last_seq) < 0), fresh = !*have || restarted;
+    const int restarted = *have && (h.mode != last_mode || (int32_t)(h.seq - *last_seq) < 0); int fresh = !*have || restarted;
     last_mode = h.mode;
     if (fresh) memset(&dma_l4st, 0, sizeof dma_l4st);
     if (h.nu) ardsp_dma_l4(&dma_l4st, &h);                           // (modes 51 / 53: the read count, the stamps; every frame)
@@ -988,7 +999,13 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
         if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
     }
     if (fw_level != h.level) fw_level = h.level;
-    if (fast_dec) {                                                   // (the lean decoder: its own thread takes the frame as read)
+    if (fast_dec && fast_byp != fast_byp_want) {                      // (sound switched on or off: the other decoder from this frame on)
+        fast_byp = fast_byp_want; fresh = 1;
+        if (fast_byp) { ardsp_retune(dsp); __atomic_store_n(&byp_quiet_until, mono_ns() + 250000000, __ATOMIC_RELAXED); }
+        else { __atomic_store_n(&byp_quiet_until, 0, __ATOMIC_RELAXED); extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }
+        fprintf(stderr, "aa: decoder: %s\n", fast_byp ? "the classic while the sound is on (the fast one has no sound)" : "FAST again (sound off)");
+    }
+    if (fast_live()) {                                                // (the lean decoder: its own thread takes the frame as read)
         const int r = aa_fast_push(p, len, t_rd, fresh);
         if (r == -1) dma_drop(1);
         if (r != -2) return;
@@ -2222,7 +2239,7 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
     // (The lean decoder shows a weak signal's picture and says so, lev_ok with weak_active: its levels are then the
     // demodulator's under the FM threshold, 1 to 2 MHz off the carrier's - not for the AFC. Live, 2026-12-10: after pit
     // mode the AFC had taken the tip for the other side of the LO and held it at -0.97 MHz for the strong signal.)
-    if (!afc_on || !st->lev_ok || (fast_dec && st->weak_active)) {    // (no levels: the zone counts leak, at C/N 7 they come and go)
+    if (!afc_on || !st->lev_ok || (fast_live() && st->weak_active)) {    // (no levels: the zone counts leak, at C/N 7 they come and go)
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
@@ -2577,7 +2594,7 @@ static void lock_watch(const ardsp_stats_t *st, int pic, double now) {
     if (pic || st->cn_db < lw_cn || scanning() || *(volatile int *)&stall_fresh) { lw_t0 = -1; if (pic) lw_wait = lw_s; return; }
     if (lw_t0 < 0) { lw_t0 = now; return; }
     if (now - lw_t0 < lw_wait) return;
-    ardsp_retune(dsp); n_lockwd++;
+    ardsp_retune(dsp); if (fast_live()) aa_fast_retune(); n_lockwd++;   // (the fast decoder's lock too: it had no such net before 2026-12-11)
     fprintf(stderr, "aa: lock watchdog: no picture for %.0f s at C/N %.0f dB: the picture lock starts afresh (%llu)\n", now - lw_t0, st->cn_db, (unsigned long long)n_lockwd);
     lw_t0 = now; lw_wait = lw_wait * 2 > 30 ? 30 : lw_wait * 2;
 }
@@ -2671,7 +2688,7 @@ static void *tracker(void *arg) {
             double dt = now - tl;
             unsigned depth = (unsigned)(head_seq - tail_seq);
             ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
-            if (fast_dec) {                                         // (the lean decoder's own line)
+            if (fast_live()) {                                      // (the lean decoder's own line)
                 aa_fast_info_t fi; aa_fast_info(&fi);
                 fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
                         now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
@@ -2942,9 +2959,9 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             }
         }
     }
-    dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
+    dsp = ardsp_new(FS_OUT, aa_eng_field, sink.line ? eng_line_cl : NULL, sink.user); byp_quiet_until = 0;
     if (!dsp) return start_failed();
-    fast_dec = 0;
+    fast_dec = 0; fast_byp = 0; fast_byp_want = ardsp_audio_khz() != 0;
     if (sample_dma && getenv("AA_DECODER") && !strcmp(getenv("AA_DECODER"), "fast")) {
         const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
@@ -3078,7 +3095,7 @@ void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain =
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
 void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
 // Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
-void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); }
+void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); fast_byp_want = ardsp_audio_khz() != 0; }
 int  aa_audio_khz(void) { return ardsp_audio_khz(); }
 int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
 void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }
@@ -3098,13 +3115,14 @@ void aa_colour_info(aa_colour_info_t *ci) {
     ardsp_colour_t c; memset(&c, 0, sizeof c);
     if (dsp) ardsp_colour_info(dsp, &c);
     ci->sc_hz = c.sc_hz; ci->chroma_gain = c.chroma_gain; ci->setup_ire = c.setup_ire; ci->burst_locked = c.locked;
+    if (fast_live()) { aa_fast_info_t fi; aa_fast_info(&fi); ci->sc_hz = fi.sc_hz; ci->burst_locked = fi.colour; }   // (the fast decoder's own burst)
 }
 void aa_set_no_signal(int mode) { if (dsp) ardsp_set_nosignal(dsp, mode); aa_fast_set_nosignal(mode); }
 void aa_set_standard(int mode) { if (dsp) ardsp_set_standard(dsp, mode); aa_fast_set_standard(mode); }
 void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; rxl_options_changed(); }
 void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? scheme : 0; rxl_options_changed(); }
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
-void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); rxl_options_changed(); }
+void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); aa_fast_set_weak_assist(weak_want); rxl_options_changed(); }
 void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); rxl_options_changed(); }
 void aa_set_dma_track(int mode) { dma_trk_force = mode; if (mode >= 0) ardsp_set_dma_track(mode); }   // (a test's or the cmd hook's choice holds; -1: back to the Narrow filter setting, rx_tick)
 void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
@@ -3144,11 +3162,11 @@ void aa_pin(int core) { pin(core); }
 void aa_rt_prio(int prio) { rt_prio(prio); }
 
 static void dsp_stats(ardsp_stats_t *st) { if (dsp) eng_stats(st); else memset(st, 0, sizeof *st); }   // (zeros while stopped)
-static void eng_stats(ardsp_stats_t *st) { if (fast_dec) aa_fast_stats(st); else ardsp_stats(dsp, st); }
-static int eng_line_timing(double *t, double *per, int *field_line, int *pal) { return fast_dec ? aa_fast_line_timing(t, per, field_line, pal) : ardsp_line_timing(dsp, t, per, field_line, pal); }
-static int eng_hole(float *field_line, int *valid, int *pal, double *pos) { return fast_dec ? aa_fast_hole(field_line, valid, pal, pos) : ardsp_hole(dsp, field_line, valid, pal, pos); }
-static int eng_rxfilter_pending(void) { return fast_dec ? 0 : ardsp_rxfilter_pending(dsp); }
-static int64_t eng_head(void) { return fast_dec ? aa_fast_head() : ardsp_ring_head(dsp); }
+static void eng_stats(ardsp_stats_t *st) { if (fast_live()) aa_fast_stats(st); else ardsp_stats(dsp, st); }
+static int eng_line_timing(double *t, double *per, int *field_line, int *pal) { return fast_live() ? aa_fast_line_timing(t, per, field_line, pal) : ardsp_line_timing(dsp, t, per, field_line, pal); }
+static int eng_hole(float *field_line, int *valid, int *pal, double *pos) { return fast_live() ? aa_fast_hole(field_line, valid, pal, pos) : ardsp_hole(dsp, field_line, valid, pal, pos); }
+static int eng_rxfilter_pending(void) { return fast_live() ? 0 : ardsp_rxfilter_pending(dsp); }
+static int64_t eng_head(void) { return fast_live() ? aa_fast_head() : ardsp_ring_head(dsp); }
 // ---- reception log (aa_rxlog.c) ----------------------------------------------------------------------------
 #ifdef AA_VERSION
 #define AA_VER_ AA_VERSION
@@ -3157,6 +3175,10 @@ static int64_t eng_head(void) { return fast_dec ? aa_fast_head() : ardsp_ring_he
 #endif
 static volatile uint64_t rxlog_disp_drop, rxlog_disp_rep;
 static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    if (__atomic_load_n(&byp_quiet_until, __ATOMIC_RELAXED) && !aa_fast_here()) {   // (the classic after the hand-over: nothing shown before its lock)
+        ardsp_stats_t st; ardsp_stats(dsp, &st);
+        if (st.locked || mono_ns() > byp_quiet_until) __atomic_store_n(&byp_quiet_until, 0, __ATOMIC_RELAXED); else return;
+    }
     last_field_ns = mono_ns();                                       // (aa_get_status: fields still coming)
     if (rxl_active()) {
         ardsp_stats_t st; eng_stats(&st);

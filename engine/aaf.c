@@ -2662,6 +2662,7 @@ void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 :
 const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest ? NRE : NR8; }
 void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }
 void aaf_set_nosignal(aaf_t *d, int mode) { d->nosig = mode < 0 || mode > 2 ? 0 : mode; }
+void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mode != 0; }   // (the menu's Weak signal assist: 0 the weak-signal stages never, 1 by the signal; AAF_WEAK holds)
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
@@ -2669,6 +2670,14 @@ void aaf_restart(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
+}
+// The picture lock afresh, the stream as it is (the engine's lock watchdog: no picture for seconds on a strong
+// signal): the line and the vertical lock are dropped and found again, with them the levels (a new lock measures
+// its own); the reads' places stay.
+void aaf_retune(aaf_t *d) {
+    if (d->locked) d->st.lock_losses++;
+    d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
+    d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->st.retunes++;
 }
 // The stream starts again a moment after it stopped, the same signal behind it (the antenna setting changed: the
 // engine asks for the stream anew, and the next frame is there 0.6 ms after the last - recordings antsw1 and antsw2,
