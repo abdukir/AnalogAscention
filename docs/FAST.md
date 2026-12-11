@@ -696,6 +696,11 @@ Three causes:
    again a second later: after 18 of 26 tunes back to a channel. The six restarts whose write happened to take
    2.7 - 3.9 ms all held. Now 3 ms are waited between the two writes: 2 repairs in 45 tunes (8 ms: no better).
    The classic conceals such holes; the fast decoder drew them.
+   And the step repairs itself (`es_tick`): where the length went back to a field's 30 ms after the restart, the
+   length 1 is written once more 10 ms later and the field's again 30 ms after that, no restart. A step caught on
+   tick 0 runs on as an ordinary step from the first of these and is endless from the second; one that was endless
+   takes no notice. Without the 3 ms (`AA_ES_GAP=0`), repairs by the watch in 13 tunes back: 7 with
+   `AA_ES_FIX2=0`, 1 with it on. Both on: 1 in 81 tunes.
 
 After, capture card, frames of 121 without the picture, three runs: classic 40, 41, 41, fast 40, 40, 40, none
 streaked, no frame of the channel left. On the box, changes back whose lock needed the watchdog: 0 of 40 with 4 s
@@ -715,6 +720,20 @@ each; the light in the room changed during the first run).
 A steady signal for 240 s, every capture frame (2401 a decoder, the fast decoder first, then the classic): no
 frame with a standout row from either; luma change frame to frame, median, classic 3.13, fast 2.77; the fast
 decoder 141 us a frame, nothing dropped, no picture lost.
+
+The same build under the classic decoder (the engine's two changes run there too): 40 changes back to the channel,
+none needing the watchdog, the picture 145 ms after the retune (median of 41, longest 257 ms), no repair of the
+endless step in 80 tunes; row on air -> field ready 5.53 and 5.59 ms, shown 8.70 and 10.51 ms (5.57 ms before;
+the shown figure follows the start's phase against the screen: 9.33 to 11.71 ms before). The fast decoder on it:
+0 of 40 changes late, 4.45 and 4.44 ms, shown 6.67 and 6.33 ms; channel change, frames of 121 without the
+picture, classic 41 and 40, fast 40 and 40, none streaked; forced antenna changes, frames with a standout row,
+0 and 0; pit mode in and out, 54 and 57 frames of 101 without the picture.
+
+The whole receiver on this build, 30 s, same signal, of 400 %: classic 335.9 %, fast 66.5 % (the decoder 140 us a
+frame on this signal, 51.6 % of a core; 57.4 % with the decoder at 110 us a frame on 2026-12-10).
+
+Audio switched on and off live: the classic takes over and hands back (the log's two lines), one capture frame
+disturbed at the change, the picture otherwise unbroken.
 
 ## Checks
 

@@ -1325,16 +1325,18 @@ static int lo_word_khz = -1, es_band_khz = -1, es_lo_span = 3000, es_lo_on = 1; 
 // restart writes es_flt once more behind it. 0 = the default (nothing written).
 static volatile int es_flt; static uint64_t es_flt_writes;
 static int es_flt_force = -1, es_flt_mode = 4; static double es_flt_dn = 13.0, es_flt_up = 16.0;   // (es_flt_tick: AA_ES_FLT / the "esflt" hook; the narrow mode; AUTO's levels)
+static int es_gap_us = 3000, es_fix_st, es_fix2 = 1;   // (AA_ES_GAP us, AA_ES_FIX2=0: tests)
 static void es_flt_env(void) {
     static int done; if (done) return; done = 1;
     if (getenv("AA_ES_FLT")) es_flt_force = atoi(getenv("AA_ES_FLT"));
+    if (getenv("AA_ES_GAP")) es_gap_us = atoi(getenv("AA_ES_GAP"));
+    if (getenv("AA_ES_FIX2")) es_fix2 = atoi(getenv("AA_ES_FIX2"));
     if (getenv("AA_ES_FLT_MODE")) es_flt_mode = atoi(getenv("AA_ES_FLT_MODE"));
     if (getenv("AA_ES_FLT_DN")) es_flt_dn = atof(getenv("AA_ES_FLT_DN"));
     if (getenv("AA_ES_FLT_UP")) es_flt_up = atof(getenv("AA_ES_FLT_UP"));
     if (es_flt_mode < 1 || es_flt_mode > 5) es_flt_mode = 4;
 }
 static void es_filter(int mode);
-static int es_gap_us = 3000;
 static int es_restart(int n, const uint32_t *tr) {
     uint32_t t[3 * 5]; int k = 0;
     for (int i = 0; i < 3 * n && i < 9; i++) t[k++] = tr[i];
@@ -1353,14 +1355,14 @@ static int es_restart(int n, const uint32_t *tr) {
     // was back 30 ms later, then at every field until the watch made it endless again a second later: after 18 of
     // 26 tunes back to a channel, live 2026-12-11; with 3 ms between the two, 2 of 45 (8 ms: no better). The six
     // restarts whose write happened to take 2.7 - 3.9 ms all held.)
-    usleep(es_gap_us);
+    if (es_gap_us > 0) usleep(es_gap_us);
     const int fl = es_flt;
     const uint32_t a[9] = {0x980, 1, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0,
                            0x010, (uint32_t)fl << 29, 0xe0000000u};
     const int r2 = poke(0, fl ? 3 : 2, a, NULL);
     if (!r) es_band_khz = lo_word_khz;
     if (r || r2) fprintf(stderr, "aa: endless step: restart -> %d, length write -> %d\n", r, r2);
-    es_fix_t = now_s() + 0.03; es_on = 1; es_restarts++;
+    es_fix_t = now_s() + 0.03; es_fix_st = 0; es_on = 1; es_restarts++;
     if (timed) { es_land_h0 = h0; es_land_t = now_s(); } else es_land_h0 = -1;
     pthread_mutex_unlock(&es_mu);
     return r;
@@ -1504,8 +1506,18 @@ static void es_tick(void) {
     if (es_fix_t > 0 && now >= es_fix_t) {                              // (the length register back to a field, the gain words once more)
         pthread_mutex_lock(&es_mu);
         if (es_fix_t > 0 && es_on) {
-            const uint32_t t[6] = {0x980, sweep_dur, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0};
-            poke(0, 2, t, NULL); es_fix_t = 0;
+            // (Then once more, without a restart: 10 ms later the length 1 again, 30 ms after that the field's again.
+            // A step that the first length write caught on tick 0 - it then restarts every 77 us - runs on as an
+            // ordinary step from the field's length written here, is 130 ticks old 10 ms later and endless from that
+            // write; a step that was endless already is past both lengths and takes no notice. Before, the watch
+            // below found such a step by its holes a second or two later and restarted it: 2 of 45 tunes with the
+            // 3 ms of es_restart, 18 of 26 without.)
+            if (es_fix_st == 1) { const uint32_t t[3] = {0x980, 1, 0xffffu}; poke(0, 1, t, NULL); es_fix_st = 2; es_fix_t = now + 0.03; }
+            else {
+                const uint32_t t[6] = {0x980, sweep_dur, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0};
+                poke(0, 2, t, NULL);
+                if (es_fix_st == 0 && es_fix2) { es_fix_st = 1; es_fix_t = now + 0.01; } else { es_fix_st = 0; es_fix_t = 0; }
+            }
         }
         pthread_mutex_unlock(&es_mu);
         t_h = now; h_last = holes_now(); h_n = 0;
