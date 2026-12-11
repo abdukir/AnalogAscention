@@ -245,11 +245,18 @@ static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static s
 // afresh once - what the watchdog sees when a lock does not come back.)
 static volatile int w_retune; static int lw_test_done; static double lw_test_s = -1, lw_test_t0;
 void aa_fast_retune(void) { __atomic_add_fetch(&w_retune, 1, __ATOMIC_RELEASE); }
+// Sound (aa_fast_set_audio, any thread; the decoder's thread takes it before its next frame): the decoder's block
+// sums go to ardsp's sound ring and reader (dma_audio.inc), which the application plays as it does the classic's.
+static volatile int w_audio; static int f_audio;
+static void au_block(void *ctx, int64_t blk, int32_t re, int32_t im) { (void)ctx; ardsp_audio_ext(blk, re, im); }
+#define AU_LVL_K 0.047                               // (kHz of the subcarrier's deviation a unit of the reader's level: a synthetic one of 300 kHz reads 6200 - 6450, eight recordings)
+void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_rate(khz > 0 ? AAF_AU_RATE : 0, AU_LVL_K); }
 static inline void decode_one(fq_t *f, int *gen) {
     take_settings(gen);
     { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_retune(fd); lw_test_done = 1; } }
     if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
+    { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_set_audio(fd, k, au_block, NULL); } }
     aaf_frame(fd, f->buf, f->len);
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)
     if (prof_on) pr_frame += t1 - t0;
@@ -302,7 +309,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
     if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
     memset(fq, 0, FQ * sizeof *fq); memset(y720, 16, (size_t)ROWS * COLS); memset(c720, 128, (size_t)ROWS * COLS);
-    aaf_set_line_cb(fd, on_line);
+    aaf_set_line_cb(fd, on_line); f_audio = 0;
     aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));

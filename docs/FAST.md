@@ -762,13 +762,110 @@ restarts is still caught (`AA_ES_GAP=0 AA_ES_FIX2=0`): 6 repairs in 26 tunes wit
 the classic; the classic as shipped, 0 in 40. Latency on this build: fast 4.41 and 4.45 ms (shown 6.31 and
 6.37 ms), classic 5.50 ms (shown 8.53 ms). Channel change, frames of 121 without the picture: classic 41, fast 40.
 
-Sound: the bench transmitter sends no sound subcarrier (the classic's reader: "no subcarrier" on 6.5 and 6.0 MHz),
-and the classic's own sound has only ever been checked with a subcarrier put into a recording
-(sessions/2026-12-06/audio). So with Audio on the classic decodes, as before; nothing to compare a sound path of
-the fast decoder against at this bench.
+All 36 channels of the flight controller's table (bands A, B, E, F, R; 25 mW), each decoder in turn, on every
+channel 3 s of capture and then pit mode on for 4 s and off again (`sh/sweep.sh`, `py/sweep_an.py`; build aa53):
+
+| | classic | fast |
+|---|---|---|
+| channels locked | 36 of 36 | 36 of 36 |
+| frames with a standout row (30 a channel) | 0 | 0 |
+| pit mode in and out: frames without the picture of 101, median (range) | 54 (21 - 61) | 52 (2 - 60) |
+| picture back for good after pit mode ends, median (longest) | 1.8 s (2.4 s) | 1.4 s (3.6 s, on 5843 MHz) |
+| lock watchdog, endless step made again | 0, 0 | 0, 0 |
+
+The luma's change from frame to frame was 10 % higher for the fast decoder in the sweep (median 3.12 against
+2.82, highest ratio 1.45 on 5828 MHz), but the scene moved during its pass (its match with the first channel's
+picture wandered between 0.88 and 1.00, the classic's pass an hour later stayed at 0.97 - 1.00). The three
+channels with the largest difference again, the decoders one after the other (`sh/band.sh`): 5828 MHz classic
+3.09 / fast 2.96, 5705 MHz 2.63 / 2.83, 5665 MHz 2.80 / 2.88; no frame with a standout row (81 each).
+
+Every field of the output for 4 minutes each (720x576 at 50 a second, `sh/fullrate.sh`; the 1080p capture takes 10
+of the 50): no frame with a standout row in 12 004 frames for either decoder; pixels there for one field only:
+fast median 11 a frame, classic 11 - 23.
+
+The watch on the endless step has an upper bound as well now (5 to 16 holes in each fifth of a second): a
+flickering signal at the band's edge gave 184 a second and one needless repair. With the 3 ms wait off it still
+catches the fault it is for (7 repairs in 26 tunes).
+
+Sound: the fast decoder makes its own now, see "Sound in the fast decoder" below.
 
 Not checkable here: an antenna covered or unplugged by hand (the forced changes above lower one antenna's gain;
 the signal stays strong), an NTSC camera live (NTSC: recordings only), the regular VRX and the goggles.
+
+## Sound in the fast decoder (2026-12-11, afternoon)
+
+Until now the classic decoder took over while Audio was on. The fast decoder makes the sound itself now
+(`au_group` in `engine/aaf.c`; off by default as before, menu SIGNAL > Audio; `AA_FAST_AUDIO=0` gives the old
+hand-over back).
+
+How: the slot rows are the carrier's frequency at 16.67 MS/s, so the FM sound subcarrier (6.5 or 6.0 MHz) is in
+them. A burst's slots times the subcarrier's conjugate - the 9 turns inside a burst are the same for every burst,
+so the rows are summed lane by lane; each burst's sum is turned to its group's first slot by a fixed turn, and
+each block's part of a group once by that slot's phase (slot count and slip, as the colour reference) - into
+blocks of 81 slots (9 bursts, 205.8 kHz complex). A block that ends inside a burst takes that burst's rows before
+its end, exactly. The blocks go into the
+classic's sound ring (`ardsp_audio_ext`), and its reader does the rest unchanged, set up for that block rate:
+notch, fine tuning, channel filter, squelch, discriminator, 48 kHz, de-emphasis. So the squelch, the search for
+an off-frequency subcarrier and the player are the same code for both decoders.
+
+Two things decided the quality (a 1 kHz tone, +-25 kHz, on a synthetic subcarrier that deviates the carrier by
+300 kHz, put into the recordings' reads at each read's own time: `AAF_AUDIO_INJ`, as `ARDSP_AUDIO_INJ` does for
+the classic; `micro/aafaud.c`, `py/asnr.py`, tone against everything else from 50 Hz to 12 kHz):
+
+- The two slots of the read gap are left out and the burst's edges tapered (weights 0.4 0.9 1 1 1 0.9 0.4 0 0).
+  All nine alike: 34.0 / 28.0 / 29.6 dB on three recordings; the gap's two out: 36.6 / 35.1 / 36.5; with the
+  taper 39.5 / 36.4 / 38.9. The gap's slots hold a step of 2 or 3 native samples: next to nothing of the
+  subcarrier, all of the step's noise.
+- Blocks of 81 slots, not 100: with 100 (166.7 kHz) the reader's discriminator had +-41.7 kHz, and a subcarrier
+  30 kHz off its place with +-25 kHz of sound on it folded over and took 0.9 s to be caught. 81 is 9 whole bursts
+  (every block the same sum of weights) and gives +-51.4 kHz.
+
+Against the classic's sound, same recordings and same synthetic subcarrier (dB; 4000 frames each):
+
+| recording | 6.5 MHz, 300 kHz: classic | fast | 6.5 MHz, 150 kHz: classic | fast | 6.0 MHz, 300 kHz: classic | fast |
+|---|---|---|---|---|---|---|
+| live5 | 29.9 | 39.3 | 16.0 | 27.3 | 37.7 | 38.1 |
+| box_t1 | 38.0 | 40.9 | 27.4 | 32.6 | 41.4 | 38.5 |
+| dots1 | 31.4 | 39.3 | 14.5 | 23.8 | 33.8 | 35.0 |
+| live3c | 30.2 | 39.1 | 9.8 | 13.2 | 34.4 | 37.7 |
+| live1 | 9.7 | 23.9 | silent | 14.7 | 19.5 | 24.3 |
+| live2 | 23.2 | 25.8 | 13.7 | 19.7 | 23.0 | 23.9 |
+| st_live | 32.3 | 39.9 | 15.7 | 26.6 | 38.8 | 35.8 |
+| divdyn_p1 | 29.6 | 36.3 | 17.1 | 30.2 | 31.7 | 32.5 |
+
+Better in 22 of the 24, 3 dB under the classic in two (6.0 MHz on box_t1 and st_live, both above 35 dB). Without
+a subcarrier the squelch stays shut on all eight. A subcarrier off its place (dots1, 9000 frames, from the first
+sound on): 6440 kHz 34.4 dB (classic 28.6), 6470 kHz 36.4 (30.0), 6530 kHz 36.8 (32.2), 6565 kHz 20.0 (24.9).
+
+Sound off: nothing of it runs and the fields' checksums are what they were (seven recordings). With the sound on the
+picture is the same too (the fields' checksums, nine recordings), and the corpus' 104 result lines are those of
+the build before. NEON and the C reference give the same sound, byte for byte (three recordings on the box).
+
+Cost, on the box: the decoder takes 25 us a frame more with the sound on (92 -> 117, 91 -> 116, 133 -> 158 us on
+three recordings), the reader 15 us in its own thread, as it does for the classic. `au_group` itself is 413 cycles
+a group (`micro/aubench.c`): the rows' sums and the 8 turns in vectors, then 2 or 3 turns by table for the
+blocks' parts; what was tried and did not pay is in the code's comments. Off, it costs nothing.
+
+Live on the VRX Pro (build aa54; the bench transmitter sends no subcarrier, so the reader says "none found" and
+stays silent, as it does with the classic):
+
+| | Audio off | Audio on |
+|---|---|---|
+| fast: the unit's busy CPU (of 400 %, 30 s) | 80 % | 99 % |
+| classic: the unit's busy CPU | 348 % | 359 % |
+| fast: decoder, a frame | about 140 us | 164 - 177 us, dropped 0 |
+| fast: row on air -> field ready (two starts each) | 4.41 / 4.43 ms | 4.45 / 4.41 ms |
+| fast: row on air -> shown | 6.28 / 6.44 ms | 6.48 / 6.30 ms |
+| fast: every field for 60 s, frames with a standout row | 0 of 3001, twice | 0 of 3001, three times |
+| the same, frames with a row of 8 or more pixels there for one field | 61, 96 | 75, 80 (253 in the minute after a restart) |
+
+Audio switched on and off eight times in 24 s: no frame with a standout row (1201), no picture lost, no decoder
+change (the log has the one "decoder: FAST" line). `AA_FAST_AUDIO=0`: the hand-over to the classic and back, as
+before. The classic's own sound, reader changed for the block rate: its output is the same bytes as before the
+change (two recordings).
+
+Not checked: a real sound subcarrier. The bench transmitter has none; everything above about the sound itself is
+the synthetic one.
 
 ## Checks
 

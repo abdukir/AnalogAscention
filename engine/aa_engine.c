@@ -73,12 +73,17 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
 // The decoder of the DMA stream's mode 59: ardsp's wide stage (the default), or the lean one (aa_fast.h; AA_DECODER=fast,
 // read at aa_start): about a tenth of the CPU time, one thread. Frames of other modes go the usual way either way.
 static int fast_dec;
-// Sound on (aa_set_audio): the fast decoder has none (the classic takes the sound subcarrier from its own 22.4 MS/s
-// frequency samples, dma_audio.inc), so while it is on the classic decodes the frames, sound and picture, and the
-// fast one waits. The reader makes the change between two frames (fast_byp follows fast_byp_want there): the plan
-// starts afresh as on a new stream, and the fast decoder likewise when the frames come back to it.
-static volatile int fast_byp_want; static volatile int fast_byp;
+// Sound on (aa_set_audio): the fast decoder makes its own (aaf.c's block sums into ardsp's sound reader,
+// aa_fast_set_audio). AA_FAST_AUDIO=0: as before 2026-12-11, the classic decodes the frames while the sound is on,
+// sound and picture, and the fast one waits; the reader makes that change between two frames (fast_byp follows
+// fast_byp_want there): the plan starts afresh as on a new stream, and the fast decoder likewise when the frames
+// come back to it.
+static volatile int fast_byp_want; static volatile int fast_byp; static int fast_audio = 1;
 static inline int fast_live(void) { return fast_dec && !fast_byp; }
+static void audio_route(void) {
+    const int khz = ardsp_audio_khz(), own = fast_dec && fast_audio;
+    aa_fast_set_audio(own ? khz : 0); fast_byp_want = !own && khz != 0;
+}
 // (the hand-over to the classic: what it draws before its lock is not shown - one bright, torn frame on the capture
 // card, 2026-12-11; the last picture stays until its lock, 250 ms at most. byp_quiet_until: 0 = off)
 static volatile int64_t byp_quiet_until;
@@ -1003,7 +1008,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
         fast_byp = fast_byp_want; fresh = 1;
         if (fast_byp) { ardsp_retune(dsp); __atomic_store_n(&byp_quiet_until, mono_ns() + 250000000, __ATOMIC_RELAXED); }
         else { __atomic_store_n(&byp_quiet_until, 0, __ATOMIC_RELAXED); extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }
-        fprintf(stderr, "aa: decoder: %s\n", fast_byp ? "the classic while the sound is on (the fast one has no sound)" : "FAST again (sound off)");
+        fprintf(stderr, "aa: decoder: %s\n", fast_byp ? "the classic while the sound is on (AA_FAST_AUDIO=0)" : "FAST again (sound off)");
     }
     if (fast_live()) {                                                // (the lean decoder: its own thread takes the frame as read)
         const int r = aa_fast_push(p, len, t_rd, fresh);
@@ -1539,12 +1544,13 @@ static void es_tick(void) {
         // (At a field's rate through the whole second: 5 or more in each fifth of it, 30 in all. Counted over the
         // second alone, the bursts of dark stretches the fast decoder reports while the level settles on an empty
         // channel - 20 in 40 ms, none after - passed for a restarting step: a restart for nothing after 28 of 150
-        // tunes to an empty channel, 0 of 151 to one with a picture, live 2026-12-11.)
+        // tunes to an empty channel, 0 of 151 to one with a picture, live 2026-12-11. And no more than 16 in a
+        // fifth - a field's rate is 10 or 12: a signal that flickers at the edge of a channel gave 184 a second.)
         const int c = holes_now();
         if (now - t_h >= 0.2) {
             h_sub[h_k++ % 5] = c - h_last; h_last = c; t_h = now;
             int even = 1; h_n = 0;
-            for (int i = 0; i < 5; i++) { h_n += h_sub[i]; if (h_sub[i] < 5) even = 0; }
+            for (int i = 0; i < 5; i++) { h_n += h_sub[i]; if (h_sub[i] < 5 || h_sub[i] > 16) even = 0; }
             if (even && h_n >= 30 && now - t_rearm > 2.0) {
                 memset(h_sub, 0, sizeof h_sub);
                 t_rearm = now; es_rearms++;
@@ -2991,13 +2997,14 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     }
     dsp = ardsp_new(FS_OUT, aa_eng_field, sink.line ? eng_line_cl : NULL, sink.user); byp_quiet_until = 0;
     if (!dsp) return start_failed();
-    fast_dec = 0; fast_byp = 0; fast_byp_want = ardsp_audio_khz() != 0;
+    fast_dec = 0; fast_byp = 0; fast_byp_want = 0; fast_audio = !(getenv("AA_FAST_AUDIO") && !atoi(getenv("AA_FAST_AUDIO")));
     if (sample_dma && getenv("AA_DECODER") && !strcmp(getenv("AA_DECODER"), "fast")) {
         const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)
         fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "the fast one did not start: ardsp");
     }
+    audio_route();                                                  // (sound set before the start: the decoder that makes it)
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
     if (hold_want) ardsp_set_fade_hold(dsp, hold_want);
     ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync); ardsp_set_narrow_colour(dsp, ncol_want);
@@ -3125,7 +3132,7 @@ void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain =
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
 void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
 // Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
-void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); fast_byp_want = ardsp_audio_khz() != 0; }
+void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); audio_route(); }
 int  aa_audio_khz(void) { return ardsp_audio_khz(); }
 int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
 void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }

@@ -3,9 +3,9 @@
 // aa_fast: the lean decoder (aaf.h) inside the engine, as a choice next to ardsp's DMA wide stage (AA_DECODER=fast;
 // the default is ardsp). The reader thread hands each mode 59 frame to one decoding thread; rows and fields go to the
 // engine's sink in ardsp's layout (AA_COLS = 720 columns, the colour as aa_field_chroma()), the figures the engine's
-// loops read come as an ardsp_stats_t. What it does not have (2026-12-10): sound, the narrow filter's picture
-// profile, the weak-signal assist and fade hold, snow (no picture: flat grey, black or the last picture), ardsp's
-// sample holes for the retune sweep. docs/FAST.md.
+// loops read come as an ardsp_stats_t. Sound: its own since 2026-12-11 (aaf.c's block sums into ardsp's sound
+// reader, aa_fast_set_audio). What it does not have: the narrow filter's picture profile, ardsp's sample holes for
+// the retune sweep. docs/FAST.md.
 #ifndef AA_FAST_H
 #define AA_FAST_H
 #include <stddef.h>
@@ -46,6 +46,7 @@ void aa_fast_set_nosignal(int mode);
 void aa_fast_set_fade_hold(int ms);                  // the menu's Fade hold, ms (0 off)
 void aa_fast_set_weak_assist(int mode);              // the menu's Weak signal assist: 0 off, 1 automatic
 void aa_fast_set_noise_reduction(int on);
+void aa_fast_set_audio(int khz);                    // the sound subcarrier (kHz; 0 off): its blocks into ardsp's sound reader (ardsp_audio_ext)
 void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
 void aa_fast_set_detail(int mode);
 void aa_fast_set_chroma_gate(int lo, int hi);   // the colour gate's thresholds (aa_set_dma_chroma_gate: hundredths, 20 and 35; hi <= lo: off)
@@ -71,6 +72,7 @@ static inline void aa_fast_set_weak_assist(int mode) { (void)mode; }
 static inline void aa_fast_set_fade_hold(int ms) { (void)ms; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
 static inline void aa_fast_retune(void) {}
+static inline void aa_fast_set_audio(int khz) { (void)khz; }
 static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }

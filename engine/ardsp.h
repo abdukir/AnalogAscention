@@ -167,6 +167,8 @@ void ardsp_audio_done(const ardsp_dplan_t *pl);
 int ardsp_audio_read(int16_t *pcm, int max);
 void ardsp_audio_trim(double ppm);
 void ardsp_audio_stat(ardsp_audio_stat_t *s);
+void ardsp_audio_ext_rate(double hz, double k);     // (another decoder's blocks: dma_audio.inc)
+void ardsp_audio_ext(int64_t blk, int32_t re, int32_t im);
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
 // buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work: the same buffers, unchanged in

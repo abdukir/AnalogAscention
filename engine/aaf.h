@@ -75,6 +75,15 @@ const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step t
 void aaf_set_nosignal(aaf_t *d, int mode);
 void aaf_set_fade_hold(aaf_t *d, int ms);              // the longest fade (ms) through which the last picture's rows stay; 0 (default): off
 void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
+// Sound: the FM sound subcarrier (khz: 6500, 6000 ...; 0 off, the default). The decoder's frequency samples (one a
+// read slot, 16.67 MS/s) times the subcarrier's conjugate, summed over blocks of AAF_AU_SLOTS slots (9 bursts,
+// 4.86 us: 205 761 blocks a second, complex); fn gets each finished block, in order (blk: the absolute slot count / AAF_AU_SLOTS; it
+// starts afresh when the stream does). What turns the blocks into sound (channel filter, squelch, discriminator,
+// 48 kHz) is the caller's: the engine gives them to ardsp's reader (dma_audio.inc). Off: nothing of it runs.
+#define AAF_AU_SLOTS 81
+#define AAF_AU_RATE (400e6 / 24 / AAF_AU_SLOTS)
+typedef void (*aaf_audio_fn)(void *ctx, int64_t blk, int32_t re, int32_t im);
+void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx);   // (the decoding thread)
 // The stream was started again (aaf_frame does it itself when the frame count goes back).
 void aaf_restart(aaf_t *d);
 void aaf_retune(aaf_t *d);                          // the picture lock afresh (line, vertical, levels), the stream as it is

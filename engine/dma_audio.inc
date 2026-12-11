@@ -50,6 +50,7 @@ static struct {
     double sm, sm2; int sn; int open, hang; float ramp, sq_open, sq_close; float cv, lvl;
     float nr, ni, wr, wi; int nn; double fo, fsum; int afc, scan_i, shut;   // the fine tuning: NCO, its offset (Hz), the discriminator's sum, the search
     int init;
+    double fs; volatile double fs_want; float lvl_k;                // the blocks' rate the reader is set up for (200 kHz: the workers'); asked for (ardsp_audio_ext_rate, atomic)
     uint64_t blocks, resyncs, samples, clipped;
 } dmau;
 
@@ -141,18 +142,31 @@ static void dmau_inject(dtl4_out_t *o) {
     }
 }
 
+// ---- another decoder's blocks (the fast one, aaf.c: its own sums over 81 read slots, 4.86 us, of its own frequency
+// samples): the ring and the reader as they are, the reader set up for that block rate. ardsp_audio_ext_rate(hz,
+// k): hz 0 = the workers' own 200 kHz; k: the subcarrier's deviation of the main carrier in kHz a unit of the
+// channel's mean level (ardsp_audio_stat's dev_khz). ardsp_audio_ext: a finished block, in order; the blocks below
+// and with it are whole.
+void ardsp_audio_ext_rate(double hz, double k) { dmau.lvl_k = (float)k; dmau.fs_want = hz > 0 ? hz : 0.0; __atomic_add_fetch(&dmau.gen, 1, __ATOMIC_RELEASE); }
+void ardsp_audio_ext(int64_t blk, int32_t re, int32_t im) {
+    if (!__atomic_load_n(&dmau.tab, __ATOMIC_ACQUIRE)) return;
+    __atomic_fetch_add(&dmau.re[blk & (AU_RB - 1)], re, __ATOMIC_RELAXED); __atomic_fetch_add(&dmau.im[blk & (AU_RB - 1)], im, __ATOMIC_RELAXED);
+    __atomic_store_n(&dmau.mark, (blk + 1) * AU_D, __ATOMIC_RELEASE);
+}
+
 // ---- the reader
 static void dmau_reader_init(void) {
+    if (dmau.fs <= 0) dmau.fs = 200e3;
     // channel filter: windowed sinc, cutoff 50 kHz at 200 kHz (-6 dB; flat to ~40, down from ~60), Hamming, sum 1
     double s = 0, h[AU_CT];
-    for (int i = 0; i < AU_CT; i++) { const double x = i - (AU_CT - 1) / 2.0, fc = 50e3 / 200e3; h[i] = (x == 0 ? 2 * fc : sin(2 * M_PI * fc * x) / (M_PI * x)) * (0.54 - 0.46 * cos(2 * M_PI * i / (AU_CT - 1))); s += h[i]; }
+    for (int i = 0; i < AU_CT; i++) { const double x = i - (AU_CT - 1) / 2.0, fc = 50e3 / dmau.fs; h[i] = (x == 0 ? 2 * fc : sin(2 * M_PI * fc * x) / (M_PI * x)) * (0.54 - 0.46 * cos(2 * M_PI * i / (AU_CT - 1))); s += h[i]; }
     for (int i = 0; i < AU_CT; i++) dmau.ch[i] = (float)(h[i] / s);
     // resampler: cutoff 13 kHz at 100 kHz in, AU_RP phases (phase p: the output AU_RT / 2 - 1 + p / AU_RP samples after
     // the window's first), Blackman, each phase's sum 1
     for (int p = 0; p <= AU_RP; p++) {
         double w[AU_RT], sw = 0;
         for (int j = 0; j < AU_RT; j++) {
-            const double x = j - (AU_RT / 2 - 1) - (double)p / AU_RP, fc = 13e3 / 100e3, u = (x + AU_RT / 2) / AU_RT;
+            const double x = j - (AU_RT / 2 - 1) - (double)p / AU_RP, fc = 13e3 / (dmau.fs * 0.5), u = (x + AU_RT / 2) / AU_RT;
             const double win = u <= 0 || u >= 1 ? 0 : 0.42 - 0.5 * cos(2 * M_PI * u) + 0.08 * cos(4 * M_PI * u);
             w[j] = (fabs(x) < 1e-9 ? 2 * fc : sin(2 * M_PI * fc * x) / (M_PI * x)) * win; sw += w[j];
         }
@@ -161,13 +175,13 @@ static void dmau_reader_init(void) {
     const double tau = getenv("ARDSP_AUDIO_DEEMPH") ? atof(getenv("ARDSP_AUDIO_DEEMPH")) * 1e-6 : 50e-6;   // (us; 0: none)
     dmau.de_a = tau > 0 ? (float)(1.0 - exp(-1.0 / (48000.0 * tau))) : 1.0f;
     // (full scale: +-50 kHz of sound deviation, so the usual +-25 kHz peaks at half; ARDSP_AUDIO_FS kHz)
-    dmau.gain = (float)(32767.0 / ((getenv("ARDSP_AUDIO_FS") ? atof(getenv("ARDSP_AUDIO_FS")) : 50.0) * 1e3) * 100e3 / (2 * M_PI));
+    dmau.gain = (float)(32767.0 / ((getenv("ARDSP_AUDIO_FS") ? atof(getenv("ARDSP_AUDIO_FS")) : 50.0) * 1e3) * (dmau.fs * 0.5) / (2 * M_PI));
     // (squelch on the amplitude's spread over 10 ms, sd / mean: opens under 0.40, closes over 0.48; noise alone is 0.52
     // or more. ARDSP_AUDIO_SQ=hundredths to open (close 0.08 above), 0: always open)
     const double so = getenv("ARDSP_AUDIO_SQ") ? atof(getenv("ARDSP_AUDIO_SQ")) / 100.0 : 0.40;
     dmau.sq_open = (float)so; dmau.sq_close = (float)(so + 0.08);
     dmau.afc = getenv("ARDSP_AUDIO_AFC") ? atoi(getenv("ARDSP_AUDIO_AFC")) : 1;
-    dmau.step = 100000.0 / 48000.0; dmau.init = 1;
+    dmau.step = dmau.fs * 0.5 / 48000.0; dmau.init = 1;
 }
 // The fine tuning. A transmitter's sound subcarrier is a free oscillator: it may sit tens of kHz from its nominal
 // frequency, more than the channel filter (+-45 kHz less the sound's +-25) lets by. So the blocks are turned by an NCO
@@ -176,7 +190,7 @@ static void dmau_reader_init(void) {
 // +-60 kHz, 30 ms each, until a carrier opens the squelch. ARDSP_AUDIO_AFC=0: fo stays (ARDSP_AUDIO_FO Hz, 0).
 static void dmau_fo(double fo) {
     dmau.fo = fo < -80e3 ? -80e3 : fo > 80e3 ? 80e3 : fo;
-    const double w = -2 * M_PI * dmau.fo / 200e3; dmau.wr = (float)cos(w); dmau.wi = (float)sin(w);
+    const double w = -2 * M_PI * dmau.fo / (dmau.fs > 0 ? dmau.fs : 200e3); dmau.wr = (float)cos(w); dmau.wi = (float)sin(w);
     if (dmau.nr == 0 && dmau.ni == 0) dmau.nr = 1;
 }
 static void dmau_reader_reset(int64_t rd) {
@@ -191,7 +205,10 @@ static void dmau_reader_reset(int64_t rd) {
 // the squelch is closed: the samples still come, at the stream's pace.
 int ardsp_audio_read(int16_t *pcm, int max) {
     if (!__atomic_load_n(&dmau.tab, __ATOMIC_ACQUIRE)) { dmau.r_have = 0; return 0; }
-    if (!dmau.init) dmau_reader_init();
+    {   // (the blocks' rate: the workers' 200 kHz, or another decoder's)
+        const double fw = dmau.fs_want, fs = fw > 0 ? fw : 200e3;
+        if (!dmau.init || fs != dmau.fs) { dmau.fs = fs; dmau_reader_init(); dmau.r_have = 0; }
+    }
     const int64_t mb = __atomic_load_n(&dmau.mark, __ATOMIC_ACQUIRE) / AU_D;   // (blocks below mb are whole)
     const uint32_t gen = __atomic_load_n(&dmau.gen, __ATOMIC_ACQUIRE);
     if (!dmau.r_have || gen != dmau.r_gen) { dmau.r_gen = gen; dmau_reader_reset(mb); dmau.resyncs++; return 0; }
@@ -239,7 +256,7 @@ int ardsp_audio_read(int16_t *pcm, int max) {
             else if (dmau.cv < dmau.sq_open && mean > 1) { dmau.open = 1; dmau.hang = 5; }
             else if (dmau.cv > dmau.sq_close && dmau.hang-- <= 0) { dmau.open = 0; dmau.hang = 0; }
             if (dmau.afc) {
-                if (dmau.open) { dmau.shut = 0; if (dmau.cv < dmau.sq_close) dmau_fo(dmau.fo + 0.05 * dmau.fsum / 1000 * 100e3 / (2 * M_PI)); }
+                if (dmau.open) { dmau.shut = 0; if (dmau.cv < dmau.sq_close) dmau_fo(dmau.fo + 0.05 * dmau.fsum / 1000 * (dmau.fs * 0.5) / (2 * M_PI)); }
                 else if (++dmau.shut >= 30 && dmau.shut % 3 == 0) { static const int16_t sc[7] = {0, 20, -20, 40, -40, 60, -60}; dmau.scan_i = (dmau.scan_i + 1) % 7; dmau_fo(1e3 * sc[dmau.scan_i]); }
             }
             dmau.fsum = 0;
@@ -271,7 +288,7 @@ void ardsp_audio_stat(ardsp_audio_stat_t *s) {
     s->khz = ardsp_audio_khz(); s->open = dmau.open && dmau.r_have; s->cv = dmau.cv;
     // (the subcarrier's deviation of the main carrier, roughly: a block sum of 112 natives of A cos at a mean pass of
     // ~0.48 (measured with a synthetic one), half of it in each of re / im's rotating pair; g's unit 22.4 MHz / 32768)
-    s->dev_khz = dmau.lvl * 2.0f / (AU_D * 0.48f) * (22400.0f / 32768.0f);
+    s->dev_khz = dmau.fs_want > 0 ? dmau.lvl * dmau.lvl_k : dmau.lvl * 2.0f / (AU_D * 0.48f) * (22400.0f / 32768.0f);
     s->off_khz = (float)(dmau.fo / 1e3);
     s->blocks = dmau.blocks; s->resyncs = dmau.resyncs; s->samples = dmau.samples; s->clipped = dmau.clipped;
 }

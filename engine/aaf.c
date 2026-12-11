@@ -88,6 +88,7 @@
 typedef struct { int b, c; } jump_t;
 struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 
+#define AU_QN 64                                     // finished sound blocks kept to a unit's end (a unit makes 28 or 29)
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
@@ -145,6 +146,10 @@ struct aaf {
     uint64_t anc_mc; int64_t anc_bin; uint32_t anc_m32; int anc_ok;
     uint32_t pub_seq; double lt_t, lt_per, lt_ls, lt_la; int lt_fl, lt_flr, lt_n, lt_pf;
     int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
+    // sound (aaf_set_audio; au_group)
+    int au_on, au_have; uint32_t au_f32, aph; double au_slot; int64_t au_blk; int32_t au_re, au_im; int16_t au_wc[9], au_ws[9]; int au_nr, au_swc, au_sws, au_pwc[10], au_pws[10]; int32_t au_lc[8], au_ls[8]; int au_qn; int64_t au_qb[AU_QN]; int32_t au_qr[AU_QN], au_qi[AU_QN];
+    aaf_audio_fn au_fn; void *au_ctx;
+    int inj_on; double inj_f, inj_b, inj_tone, inj_mi;
     float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
@@ -978,6 +983,7 @@ static void slip_add(aaf_t *d, int64_t at, double dl) {
     if (dl == 0) return;
     const uint32_t ph = (uint32_t)(int64_t)llrint(dl * d->fsc_slot * 4294967296.0);
     d->slip += dl; d->sph += ph; d->trk_at = 0; d->ln_n8ok = d->ln_cok = d->ln_crok = 0;
+    if (d->au_on) d->aph += (uint32_t)(int64_t)llrint(dl * d->au_slot * 4294967296.0);
     d->sl[d->sl_i & 3].at = at; d->sl[d->sl_i & 3].d = dl; d->sl[d->sl_i & 3].ph = ph; d->sl_i++;
 }
 static double slip_at(const aaf_t *d, int64_t idx, uint32_t *ph) {
@@ -2277,6 +2283,8 @@ static void fdump(const aaf_t *d, int64_t n0, const int16_t *p, int n, int nj) {
 #endif
 // the phase (bins mod 125) of burst b's first read: 12 bins a burst, 14 c at a jump
 static inline int d0_at(int dl0, const jump_t *jmp, int nj, int b) { int s = dl0 + 12 * b; for (int i = 0; i < nj && jmp[i].b <= b; i++) s += 14 * jmp[i].c; return s % 125; }
+static void au_group(aaf_t *d, const int16_t (*F)[8], int64_t tg, uint32_t aphg, int lv, int mj, uint32_t dap);   // (the sound, further down)
+static void au_slots(aaf_t *d, int64_t n, int cnt, int v, uint32_t aph);
 #ifdef AAF_NEON
 // A group with nothing special about it (a unit without jumps, groups 1 .. 29): the same steps as in unit_run, the
 // cases that cannot come left out, the line's pixels straight to their rows where the group lies inside the line.
@@ -2293,6 +2301,7 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dn
     if (!d->locked || !d->vlock || d->miss || d->wkv || tg + 72 > T - 190 || (tg + 72 > T - 712 && tg < T - 616)) rows_out_neon((const int16_t (*)[8])F, d->fb + fn);
     d->fb_n = fn + 72;
     const double Sg = d->slip; const uint32_t sphg = d->sph;
+    if (d->au_on) au_group(d, (const int16_t (*)[8])F, tg, d->aph, 0, 0, 0);
     if (tg + 72 >= T) { PM(8); trk_run(d); }
     if (d->ln_on) {
         if (d->ln_emit) {
@@ -2317,17 +2326,153 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dn
     PM(3);
 }
 #endif
+// ---------------------------------------------------------------- sound
+// The sound subcarrier (6.5 or 6.0 MHz, FM, on the same carrier as the picture) is in the slot rows as it is: a slot's
+// value is the mean frequency over its 60 ns (6.5 MHz passes at 0.77). A burst's slots times the subcarrier's
+// conjugate, weighted 0.4 0.9 1 1 1 0.9 0.4 and the two slots of the read gap left out: those hold a step of 2 or
+// 3 native samples spread over them, next to nothing of the subcarrier and all of the step's noise, and the taper
+// keeps the burst's edges, which lean on that step, small (a 1 kHz tone on a synthetic subcarrier, three
+// recordings: all nine slots alike 34.0 / 28.0 / 29.6 dB, the gap's two left out 36.6 / 35.1 / 36.5, with the taper
+// 39.5 / 36.4 / 38.9; the classic decoder's sound 38.0 / 31.4 / 32.3. AAF_AU_W=w0,...,w8: other weights, tests).
+// The 9 turns from the burst's first slot are the same for every burst (au_wc / au_ws), so the rows are summed lane by lane
+// (plain integer loops over the 8 lanes: the compiler's vectors) and each burst's sum is turned once by its first
+// slot's phase (the slot count times the subcarrier's step, and the slip's part: time = slot + slip). The sums go
+// into blocks of AAF_AU_SLOTS slots by the slot count: 81 = 9 bursts, so every block holds the same sum of weights
+// wherever it starts in a burst (blocks of 100 slots, 166.7 kHz: the weights' sum went up and down from block to
+// block, and the reader's discriminator, at half the block rate, had +-41.7 kHz: a subcarrier 30 kHz off with
+// +-25 kHz of sound on it folded over and took 0.9 s to be caught; at 205.8 kHz it has +-51.4 kHz, as with the
+// classic's 200 kHz blocks). The picture's mean level is taken off first.
+//
+// Test: AAF_AUDIO_INJ=fsc_kHz,D_kHz,tone_Hz,dev_kHz puts a synthetic sound subcarrier into the reads before the
+// decoder sees them (the carrier turned by D / fsc sin(theta) at each read's own time, theta the subcarrier's phase
+// with the tone's FM on it), as ARDSP_AUDIO_INJ does for the classic decoder. It changes the picture's reads too.
+static void inj_unit(const aaf_t *d, const uint8_t *raw, uint8_t *o, int64_t pos0, const jump_t *jmp, int nj) {
+    int j = 0; int64_t st = 0;
+    for (int b = 0; b < NBUR; b++) {
+        while (j < nj && jmp[j].b <= b) st += 14 * (int64_t)jmp[j++].c;
+        for (int r = 0; r < 8; r++) {
+            const int q = 8 * b + r; const double t = (double)(pos0 + 168 * (int64_t)(9 * b + r) + st) * (1.0 / 2.8e9);
+            double c1 = d->inj_f * t; c1 -= floor(c1); double c2 = d->inj_tone * t; c2 -= floor(c2);
+            const double a = d->inj_b * sin(2 * M_PI * c1 + d->inj_mi * sin(2 * M_PI * c2)), ca = cos(a), sa = sin(a);
+            const double I = (int8_t)raw[2 * q], Q = (int8_t)raw[2 * q + 1]; long i2 = lrint(I * ca - Q * sa), q2 = lrint(I * sa + Q * ca);
+            i2 = i2 < -128 ? -128 : i2 > 127 ? 127 : i2; q2 = q2 < -128 ? -128 : q2 > 127 ? 127 : q2;
+            o[2 * q] = (uint8_t)(int8_t)i2; o[2 * q + 1] = (uint8_t)(int8_t)q2;
+        }
+    }
+}
+// (finished blocks wait in a short list for the unit's end, au_flush: 3 us a frame less on the A55 than a call out
+// for each. Keeping the groups' rows too and doing all the sound at the unit's end was 4 us slower, not faster.)
+static inline void au_put(aaf_t *d, int64_t blk, int64_t re, int64_t im) {
+    if (!d->au_have || blk != d->au_blk) {
+        if (d->au_have && d->au_qn < AU_QN) { const int q = d->au_qn++; d->au_qb[q] = d->au_blk; d->au_qr[q] = d->au_re; d->au_qi[q] = d->au_im; }
+        d->au_blk = blk; d->au_re = d->au_im = 0; d->au_have = 1;
+    }
+    d->au_re += (int32_t)re; d->au_im += (int32_t)im;
+}
+static void au_flush(aaf_t *d) {
+    if (d->au_fn) for (int q = 0; q < d->au_qn; q++) d->au_fn(d->au_ctx, d->au_qb[q], d->au_qr[q], d->au_qi[q]);
+    d->au_qn = 0;
+}
+// one burst's part: rows r0 .. r1 - 1 of lane m (A - jB = sum v (wc - j ws), Q12), turned by the lane's phase th
+static inline void au_lane(aaf_t *d, int64_t blk, int32_t A, int32_t B, uint32_t th) {
+    const int64_t c = icos(th), s = icos(th - 0x40000000u);
+    au_put(d, blk, ((int64_t)A * c - (int64_t)B * s + (1 << 26)) >> 27, -(((int64_t)A * s + (int64_t)B * c + (1 << 26)) >> 27));
+}
+// A group: the 8 bursts' sums (A - jB, Q12), each turned to the group's first slot by a fixed turn (au_lc / au_ls:
+// 9 slots of the subcarrier a burst, Q15) and added up block by block; one turn by the first slot's phase for each
+// block's part (2 a group as a rule: a group is 72 slots, a block 81), not one for each burst.
+// tg: the group's first slot; aphg: the slip's phase there; lanes from mj on (mj > 0) are dap further (a jump inside)
+static inline void au_seg(aaf_t *d, int64_t blk, int32_t zr, int32_t zi, uint32_t th) {
+    const int64_t c = icos(th), s = icos(th - 0x40000000u);
+    au_put(d, blk, ((int64_t)zr * c + (int64_t)zi * s + (1 << 22)) >> 23, ((int64_t)zi * c - (int64_t)zr * s + (1 << 22)) >> 23);
+}
+static void au_group(aaf_t *d, const int16_t (*F)[8], int64_t tg, uint32_t aphg, int lv, int mj, uint32_t dap) {
+    int32_t zr[8], zi[8], PA[8], PB[8]; const int off = d->foffi, nr = d->au_nr;
+    int64_t bk = tg / AAF_AU_SLOTS; if (tg < 0 && tg % AAF_AU_SLOTS) bk--;
+    const int t0 = (int)(tg - bk * AAF_AU_SLOTS);                        // the group's first slot in block bk
+    const int kk = (AAF_AU_SLOTS - t0) % 9, kr = kk < nr ? kk : nr;      // a block that ends inside a burst ends before its row kk (the same for every burst of a unit)
+#ifdef AAF_NEON
+    if (!d->ref) {                                                       // (the same whole numbers as below)
+        int32x4_t a0 = vdupq_n_s32(0), a1 = a0, b0 = a0, b1 = a0;
+        for (int r = 0; r < kr; r++) {
+            const int16x8_t f = vld1q_s16(F[r]); const int16x4_t lo = vget_low_s16(f), hi = vget_high_s16(f); const int16_t wc = d->au_wc[r], ws = d->au_ws[r];
+            a0 = vmlal_n_s16(a0, lo, wc); a1 = vmlal_n_s16(a1, hi, wc); b0 = vmlal_n_s16(b0, lo, ws); b1 = vmlal_n_s16(b1, hi, ws);
+        }
+        vst1q_s32(PA, a0); vst1q_s32(PA + 4, a1); vst1q_s32(PB, b0); vst1q_s32(PB + 4, b1);   // the rows before kk: the split burst's first part
+        for (int r = kr; r < nr; r++) {
+            const int16x8_t f = vld1q_s16(F[r]); const int16x4_t lo = vget_low_s16(f), hi = vget_high_s16(f); const int16_t wc = d->au_wc[r], ws = d->au_ws[r];
+            a0 = vmlal_n_s16(a0, lo, wc); a1 = vmlal_n_s16(a1, hi, wc); b0 = vmlal_n_s16(b0, lo, ws); b1 = vmlal_n_s16(b1, hi, ws);
+        }
+        const int32x4_t oc = vdupq_n_s32(off * d->au_swc), os = vdupq_n_s32(off * d->au_sws);
+        a0 = vrshrq_n_s32(vsubq_s32(a0, oc), 12); a1 = vrshrq_n_s32(vsubq_s32(a1, oc), 12); b0 = vrshrq_n_s32(vsubq_s32(b0, os), 12); b1 = vrshrq_n_s32(vsubq_s32(b1, os), 12);
+        const int32x4_t c0 = vld1q_s32(d->au_lc), c1 = vld1q_s32(d->au_lc + 4), q0 = vld1q_s32(d->au_ls), q1 = vld1q_s32(d->au_ls + 4);
+        vst1q_s32(zr, vrshrq_n_s32(vmlsq_s32(vmulq_s32(a0, c0), b0, q0), 5)); vst1q_s32(zr + 4, vrshrq_n_s32(vmlsq_s32(vmulq_s32(a1, c1), b1, q1), 5));
+        vst1q_s32(zi, vrshrq_n_s32(vnegq_s32(vmlaq_s32(vmulq_s32(a0, q0), b0, c0)), 5)); vst1q_s32(zi + 4, vrshrq_n_s32(vnegq_s32(vmlaq_s32(vmulq_s32(a1, q1), b1, c1)), 5));
+    } else
+#endif
+    {
+        int32_t A[8], B[8];
+        for (int m = 0; m < 8; m++) A[m] = B[m] = 0;
+        for (int r = 0; r < nr; r++) {
+            if (r == kr) for (int m = 0; m < 8; m++) { PA[m] = A[m]; PB[m] = B[m]; }
+            const int wc = d->au_wc[r], ws = d->au_ws[r]; const int16_t *f = F[r];
+            for (int m = 0; m < 8; m++) { A[m] += f[m] * wc; B[m] += f[m] * ws; }
+        }
+        if (kr == nr) for (int m = 0; m < 8; m++) { PA[m] = A[m]; PB[m] = B[m]; }
+        for (int m = 0; m < 8; m++) {                                    // (A - jB) e^(-j m 9 w), Q8 (32-bit: 18 bits x Q13)
+            const int32_t a = (A[m] - off * d->au_swc + 2048) >> 12, b = (B[m] - off * d->au_sws + 2048) >> 12, c = d->au_lc[m], q = d->au_ls[m];
+            zr[m] = (a * c - b * q + 16) >> 5; zi[m] = (16 - a * q - b * c) >> 5;
+        }
+    }
+    int rem = t0 + 9 * lv;                                               // lane lv's first slot in block bk
+    const uint32_t th0 = d->au_f32 * (uint32_t)tg + aphg;
+    int32_t sr = 0, si = 0; uint32_t th = th0;
+    for (int m = lv; m < 8; m++, rem += 9) {
+        if (m == mj && mj > 0) { au_seg(d, bk, sr, si, th); sr = si = 0; th = th0 + dap; }
+        if (rem + 9 <= AAF_AU_SLOTS) { sr += zr[m]; si += zi[m]; continue; }
+        if (rem < AAF_AU_SLOTS) {                                        // the block ends inside this burst, before its row kk
+            const int32_t a = (PA[m] - off * d->au_pwc[kr] + 2048) >> 12, b = (PB[m] - off * d->au_pws[kr] + 2048) >> 12, c = d->au_lc[m], q = d->au_ls[m];
+            const int32_t pr = (a * c - b * q + 16) >> 5, pi = (16 - a * q - b * c) >> 5;
+            au_seg(d, bk, sr + pr, si + pi, th); sr = zr[m] - pr; si = zi[m] - pi;
+        } else { au_seg(d, bk, sr, si, th); sr = zr[m]; si = zi[m]; }
+        bk++; rem -= AAF_AU_SLOTS;
+    }
+    au_seg(d, bk, sr, si, th);
+}
+// single slots (the hole after a unit's last burst: the last rate held)
+static void au_slots(aaf_t *d, int64_t n, int cnt, int v, uint32_t aph) {
+    for (int i = 0; i < cnt; i++, n++) {
+        int64_t b0 = n / AAF_AU_SLOTS; if (n < 0 && n % AAF_AU_SLOTS) b0--;
+        au_lane(d, b0, (v - d->foffi) * 4096, 0, d->au_f32 * (uint32_t)n + aph);
+    }
+}
+void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx) {
+    d->au_on = 0; d->au_have = 0; d->au_qn = 0;
+    if (khz <= 0 || !fn) { d->au_fn = NULL; d->au_slot = 0; return; }
+    d->au_slot = khz * 1e3 / FS_SLOT; d->au_f32 = (uint32_t)llrint(d->au_slot * 4294967296.0);
+    { double w[9] = {0.4, 0.9, 1, 1, 1, 0.9, 0.4, 0, 0}; const char *e = getenv("AAF_AU_W"); if (e) sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", w, w + 1, w + 2, w + 3, w + 4, w + 5, w + 6, w + 7, w + 8);
+    for (int r = 0; r < 9; r++) { const double a = 2 * M_PI * d->au_slot * r; d->au_wc[r] = (int16_t)lrint(4096.0 * w[r] * cos(a)); d->au_ws[r] = (int16_t)lrint(4096.0 * w[r] * sin(a)); } }
+    d->au_nr = 0; d->au_swc = d->au_sws = 0;
+    for (int r = 0; r < 9; r++) { d->au_pwc[r] = d->au_swc; d->au_pws[r] = d->au_sws; d->au_swc += d->au_wc[r]; d->au_sws += d->au_ws[r]; if (d->au_wc[r] || d->au_ws[r]) d->au_nr = r + 1; }
+    d->au_pwc[9] = d->au_swc; d->au_pws[9] = d->au_sws;   // (the weights' sums before each row: the level's part of a burst's first rows)
+    for (int m = 0; m < 8; m++) { const double a = 2 * M_PI * d->au_slot * 9 * m; d->au_lc[m] = (int32_t)lrint(8192.0 * cos(a)); d->au_ls[m] = (int32_t)lrint(8192.0 * sin(a)); }
+    d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0);
+    d->au_fn = fn; d->au_ctx = ctx; d->au_on = 1;
+}
 // One unit (reads raw, first read at pos0, bins; jumps jmp) and its change to the next (reads rawn, first read at
 // pos0n): group by group the phases (of the group after: a step ahead), the slot rows, the slots in time order (where the tracker or single pixels
 // want them), the tracker, the pixels.
 HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int ant, int antn, int64_t pos0, int64_t pos0n, const jump_t *jmp, int nj) {
     const int dl0 = (int)(pos0 % 125), dln = (int)(pos0n % 125); int sumc = 0;
     for (int i = 0; i < nj; i++) sumc += jmp[i].c;
+    uint8_t ib[2][2 * U];
+    if (d->inj_on) { inj_unit(d, raw, ib[0], pos0, jmp, nj); raw = ib[0]; if (rawn) { inj_unit(d, rawn, ib[1], pos0n, NULL, 0); rawn = ib[1]; } if (d->ph_done) phases_unit(d, raw, d->PBf, 0, NGRP, ant); }
     PM(3);
     if (!d->dm_init) {
         if (d->T1w != d->T1) { d->T1 = d->T1w; t1_tables(d); }
         const int64_t s0 = pos0 - OP; int64_t n = s0 / 168; if (s0 - 168 * n < 0) n--;
         d->fb_n = 0; d->fb_n0 = n; d->slip = (double)(s0 - 168 * n) / 168.0; d->sph = (uint32_t)(int64_t)llrint(d->slip * d->fsc_slot * 4294967296.0);
+        d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0); d->au_have = 0;
         memset(d->sl, 0, sizeof d->sl); memset(d->e8c, 0, sizeof d->e8c); memset(d->hrow, 0, sizeof d->hrow); memset(d->uh, 0, sizeof d->uh); memset(d->vh, 0, sizeof d->vh);
         d->dm_init = 1; d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->trk_at = 0;
     } else if (d->T1w != d->T1) retune(d);
@@ -2409,6 +2554,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
             rows_out_c((const int16_t (*)[8])F, 4, fo); d->fb_n += 36;
             for (int i = 0; i < 2 + nxh; i++) d->fb[d->fb_n++] = F[8][7];          // the hole: the empty slot's rate held
         }
+        const uint32_t aphg = d->aph; uint32_t dap = 0;
         jprev = special;
 #ifdef AAF_DEBUG
         fdump(d, tg + 9 * lv, fo, (int)(d->fb + d->fb_n - fo), nj);
@@ -2418,12 +2564,13 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
             for (int j = ji; j < nj && jmp[j].b <= b0 + 8; j++) {
                 const int m = jmp[j].b - 1 - b0;
                 if (m < lv) continue;
-                const uint32_t s0 = d->sph; slip_add(d, tg + 9 * (m + 1), 14.0 * jmp[j].c / 168.0);
+                const uint32_t s0 = d->sph, a0 = d->aph; slip_add(d, tg + 9 * (m + 1), 14.0 * jmp[j].c / 168.0);
                 if (!mj) mj = m + 1;
-                dph += d->sph - s0; keep = 0;
+                dph += d->sph - s0; dap += d->aph - a0; keep = 0;
             }
+            if (d->au_on) { au_group(d, (const int16_t (*)[8])F, tg, aphg, lv, mj, dap); if (lv) au_slots(d, tg + 72, 2 + nxh, F[8][7], d->aph); }
             if (g == 31) slip_add(d, tg + 72 + 2 + nxh, (double)(Ge - 672 - 168 * nxh) / 168.0);
-        }
+        } else if (d->au_on) { au_group(d, (const int16_t (*)[8])F, tg, aphg, lv, 0, 0); if (lv) au_slots(d, tg + 72, 2 + nxh, F[8][7], d->aph); }
         LAP(ns_dem);
         if (d->fb_n0 + d->fb_n >= d->trk_at) { PM(8); trk_run(d); LAP(ns_trk); }
         if (d->ln_on) {
@@ -2441,6 +2588,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
     }
     d->ph_done = 0;
     if (reset) d->dm_init = 0;
+    if (d->au_qn) au_flush(d);
     PM(0);
 }
 // A unit's place in time (the jumps inside it, the next unit's first read), then the unit itself. un / raw: the unit,
@@ -2876,6 +3024,10 @@ int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
 aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     tabs_init();
     aaf_t *d = calloc(1, sizeof *d); if (!d) return NULL;
+    {   // (AAF_AUDIO_INJ: inj_unit)
+        double f = 0, D = 0, tone = 0, dev = 0; const char *e = getenv("AAF_AUDIO_INJ");
+        if (e && sscanf(e, "%lf,%lf,%lf,%lf", &f, &D, &tone, &dev) == 4 && f >= 100 && tone > 0) { d->inj_on = 1; d->inj_f = f * 1e3; d->inj_b = D / f; d->inj_tone = tone; d->inj_mi = dev * 1e3 / tone; }
+    }
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
     d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
