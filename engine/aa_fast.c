@@ -48,7 +48,7 @@ static volatile double cpu_us, lat_us, lat_max;
 static int prof_on; static int64_t pr_frame, pr_adapt, pr_line, pr_field; static volatile double pv_frame, pv_adapt, pv_line, pv_field;
 // settings: wanted values and a count that says they changed
 static ardsp_picture_t w_pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_weak = 1, w_cr = 1, w_hold, w_gen = 1;
+static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detail, w_glo = 20, w_ghi = 35, w_gslo = 5, w_gshi = 15, w_weak = 1, w_cr = 1, w_hold, w_gen = 1;
 static int detail_now(void) { return getenv("AA_FAST_DETAIL") ? atoi(getenv("AA_FAST_DETAIL")) : w_detail > 2 ? 2 : w_detail; }   // (AA_FAST_DETAIL: a test's value holds; the menu's modes past CRISP are the classic's tests)
 
 static long futex_(int *w, int op, int v) { return syscall(SYS_futex, w, op, v, NULL, NULL, 0); }
@@ -238,9 +238,10 @@ static void take_settings(int *gen) {
     *gen = g;
     aaf_picture_t p; memcpy(&p, &w_pic, sizeof p);            // (the same fields in the same order: aaf.h)
     aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_detail(fd, detail_now());
-    { int lo = w_glo, hi = w_ghi; const char *e = getenv("AA_FAST_CGATE");      // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds, whatever the engine says)
-      if (e && sscanf(e, "%d,%d", &lo, &hi) != 2) { if (!atoi(e)) lo = hi = 0; else { lo = 20; hi = 35; } }
-      aaf_set_colour_gate(fd, lo, hi); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_click_repair(fd, w_cr); aaf_set_fade_hold(fd, w_hold);
+    { int g[4] = {w_glo, w_ghi, w_gslo, w_gshi}; const char *e = getenv("AA_FAST_CGATE");   // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds at every level; =LO,HI,SLO,SHI: weak, strong - whatever the engine says)
+      if (e) { int v[4]; const int k = sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]);
+          if (k == 4) memcpy(g, v, sizeof g); else if (k >= 2) { g[0] = g[2] = v[0]; g[1] = g[3] = v[1]; } else if (!atoi(e)) g[0] = g[1] = g[2] = g[3] = 0; }
+      aaf_set_colour_gates(fd, g[0], g[1], g[2], g[3]); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_click_repair(fd, w_cr); aaf_set_fade_hold(fd, w_hold);
     nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
 static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
@@ -368,7 +369,8 @@ void aa_fast_set_picture(const ardsp_picture_t *p) { w_pic = *p; w_gen++; }
 // (the new setting's filter tables are worked out here, on the caller's thread, before the decoder is told)
 void aa_fast_set_colour(int on) { w_colour = on != 0; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
 void aa_fast_set_sharpness(int level) { w_sharp = level; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
-void aa_fast_set_chroma_gate(int lo, int hi) { w_glo = lo; w_ghi = hi; w_gen++; }
+void aa_fast_set_chroma_gate(int lo, int hi) { w_glo = w_gslo = lo; w_ghi = w_gshi = hi; w_gen++; }   // (one gate at every level)
+void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi) { w_glo = lo; w_ghi = hi; w_gslo = slo; w_gshi = shi; w_gen++; }
 void aa_fast_set_detail(int mode) { w_detail = mode < 0 ? 0 : mode; if (f_on) aaf_prepare(w_colour, w_sharp, detail_now()); w_gen++; }
 void aa_fast_set_standard(int mode) { w_std = mode; w_gen++; }
 void aa_fast_set_nosignal(int mode) { w_nosig = mode; w_gen++; }

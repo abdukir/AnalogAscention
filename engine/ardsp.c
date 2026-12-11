@@ -120,7 +120,7 @@ struct ardsp {
     int16_t tnr_s[512]; int8_t tnr8_s[256]; int nrauto, sprk; float rip_on;
     // weak-signal assist (menu; 1 = AUTO), fade hold (ms; plan: amp_ref, hold_us; tracker: lost_n = where the lock was
     // lost, the hold after it), counters
-    volatile int weak_assist, weak_active, hold_ms; int lowsnr; volatile int lowsnr_now; float amp_ref; double hold_us; uint64_t held_frames; int64_t lost_n; int hold_fields;
+    volatile int weak_assist, weak_active, hold_ms; int lowsnr, cglow; volatile int lowsnr_now; float amp_ref; double hold_us; uint64_t held_frames; int64_t lost_n; int hold_fields;
     // receive filter / LO moves (ardsp_set_rxfilter): the request (any thread: generation, narrow, shift); taken over by
     // the tracker (rf_done = the generation in force; rf_seq odd while it moves the levels, for the plan's snapshot);
     // the tracker's search for the moment (rf_seen: a request is being looked for, rf_cnt: lines on the new level in a
@@ -821,6 +821,7 @@ static void v3_set_l5(double G) {                          // G = its gain at 2 
 }
 // (reception experiment) ARDSP_L5LOW = the luma filter's gain at 2 MHz below the C/N threshold (0 = unchanged)
 static float v3_l5low[3]; static int v3_l5low_on, v3_l5low_env, v3_rx_done; static float v3_rip_on;
+static float v3_cg_on, v3_cg_off;                 // the DMA wide colour gate's own weak test (v3_cg_weak): its ripple levels
 static int v3_rxsnr = 1; static float v3_rip_off, v3_rxg = 1.9f, v3_rxgw = 0.7f;   // the weak test: on video SNR (C/N and deviation), its hysteresis, the nominal deviation and its weight
 static float v3_hold_db = 6.0f, v3_hold_rip;             // fade hold: how far below its running level the carrier must fall; ripple above which a frame is unusable
 static void v3_calc_l5(double G, float *o) {
@@ -862,6 +863,10 @@ static void v3_rx_init(void) {                            // the reception optio
     if (getenv("ARDSP_RXGW")) v3_rxgw = (float)atof(getenv("ARDSP_RXGW"));
     v3_rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : v3_rxsnr ? 15.0 : 16.0) + 3.0) / 20.0);
     v3_rip_off = v3_rip_on * (float)pow(10.0, -(getenv("ARDSP_RXHYST") ? atof(getenv("ARDSP_RXHYST")) : 1.0) / 20.0);
+    {   // (the colour gate: ARDSP_CGCN dB of video SNR, default 11, open again above it + ARDSP_CGHYST, 1: v3_cg_weak)
+        const double cg = getenv("ARDSP_CGCN") ? atof(getenv("ARDSP_CGCN")) : 11.0, h = getenv("ARDSP_CGHYST") ? atof(getenv("ARDSP_CGHYST")) : 1.0;
+        v3_cg_on = (float)pow(10.0, -(cg + 3.0) / 20.0); v3_cg_off = v3_cg_on * (float)pow(10.0, -h / 20.0);
+    }
     __atomic_store_n(&v3_rx_done, 1, __ATOMIC_RELEASE);
 }
 // Is the signal weak (the weak-signal assist and the reception experiments act)? Above the FM threshold the picture's
@@ -883,6 +888,21 @@ static int v3_rx_weak(ardsp_t *d) {
     const float r = d->ripple * q;
     if (r > v3_rip_on) d->lowsnr = 1; else if (r < v3_rip_off) d->lowsnr = 0;
     return d->lowsnr;
+}
+// Weak for the DMA wide colour gate (dma_wide.inc): the same video SNR as v3_rx_weak (the envelope's C/N less ARDSP_RXGW x
+// 20 log(ARDSP_RXG / G)), its own level: the weak gate (0.2, 0.35) below ARDSP_CGCN (11) dB, the strong one (0.05,
+// 0.15) again above 12. Measured (2026-12-10, box recording book.bin, envelope C/N 21 dB, G 1.47 MHz: video SNR =
+// envelope - 1.56 dB; white noise added to the reads, RX_DMANOISE 0 .. 22): chroma error against the clean picture
+// (rms, Cb / Cr levels; black and white 12.7), weak gate / strong gate: 21.1 dB 6.2 / 2.4, 17.1 7.2 / 3.7, 14.7 7.7 /
+// 5.0, 12.9 8.1 / 6.6, 11.4 8.6 / 8.6, 10.1 9.4 / 11.1, 8.8 11.0 / 14.7 (envelope C/N). At 11.4 the strong gate's
+// noise colour shows as speckle, at 12.9 hardly: so the strong gate down to 12.6 dB of envelope C/N for that VTX.
+// One transmitter only; whether the deviation's weight fits the colour as it fits the luma is not measured.
+static int v3_cg_weak(ardsp_t *d) {
+    float q = 1.0f;
+    if (v3_rxsnr && d->lev_init && d->g > 0.8) { q = powf(v3_rxg / (float)d->g, v3_rxgw); q = q < 0.5f ? 0.5f : q > 2.0f ? 2.0f : q; }
+    const float r = d->ripple * q;
+    if (r > v3_cg_on) d->cglow = 1; else if (r < v3_cg_off) d->cglow = 0;
+    return d->cglow;
 }
 static volatile int v3_clast = -1;      // the phase of the last long stretch (any worker): fixes the four possible values
 #define V3P(k) do { if (v3prof_on) { int64_t tn_ = prof_ns(); v3prof[k] += tn_ - tp_; tp_ = tn_; } } while (0)
@@ -4902,8 +4922,10 @@ void ardsp_set_dma_native(double tn) {
     else { dmaw_tnd = 125.0 / 7.0; dmaw_tnf = V3_NATIVE_CYC; dmaw_fsd = 22.4; dmaw_fsf = 22.4f; dmaw_mt = 0; }
 }
 double ardsp_dma_native(void) { return dmaw_mt ? dmaw_tnd : 0; }
-// The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
-void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set((float)lo / 100.0f, (float)hi / 100.0f); }
+// The colour gates' thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths): one at every level, or the weak
+// signal's (default 20 / 35) and the strong one's (5 / 15) apart
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set(0, (float)lo / 100.0f, (float)hi / 100.0f); dmaw_gate_set(1, (float)lo / 100.0f, (float)hi / 100.0f); }
+void ardsp_set_dma_chroma_gates(ardsp_t *d, int lo, int hi, int slo, int shi) { (void)d; dmaw_gate_init(); dmaw_gate_set(0, (float)lo / 100.0f, (float)hi / 100.0f); dmaw_gate_set(1, (float)slo / 100.0f, (float)shi / 100.0f); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }
 // The weak-signal decoder's parts from the menu (each -1: the built-in default; an ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC

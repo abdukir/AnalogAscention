@@ -50,6 +50,7 @@ void aa_fast_set_noise_reduction(int on);
 void aa_fast_set_audio(int khz);                    // the sound subcarrier (kHz; 0 off): its blocks into ardsp's sound reader (ardsp_audio_ext)
 void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
 void aa_fast_set_detail(int mode);
+void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15): aa_set_dma_chroma_gates
 void aa_fast_set_chroma_gate(int lo, int hi);   // the colour gate's thresholds (aa_set_dma_chroma_gate: hundredths, 20 and 35; hi <= lo: off)
 void aa_fast_info(aa_fast_info_t *i);
 #else
@@ -77,6 +78,7 @@ static inline void aa_fast_retune(void) {}
 static inline void aa_fast_set_audio(int khz) { (void)khz; }
 static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }
+static inline void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi) { (void)lo; (void)hi; (void)slo; (void)shi; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }
 #endif
 #endif

@@ -163,7 +163,7 @@ struct aaf {
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
     int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
-    int cgate, ln_gw, ce_ok[2]; float cg_lo, cg_hi, cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
+    int cgate, cg_wkf, ln_gw, ce_ok[2]; float cg_l[2], cg_h[2], cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
 };
@@ -844,6 +844,7 @@ static inline int16_t cr_med4(int a, int b, int c, int e) {
     return (int16_t)((lo + hi) >> 1);
 }
 static inline int16_t cr_rate(int A, int k) { return (int16_t)(k == 1 ? A : k == 2 ? A >> 1 : qdmulh(A, 10923)); }
+static void cg_map(int lo, int hi, float *l, float *h);
 #define CR_T 9011                                  // 0.55 turn
 static void demod_c(const aaf_t *d, const int16_t (*P)[8], const uint8_t *nx, int p0n, int a0n, int16_t *e8io, int16_t (*F)[8]) {
     const int T1 = d->T1;
@@ -1624,8 +1625,9 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
         const float sh = d->cg_nb < 0 ? 0 : d->cg_nb, w = sh <= d->cg_n0 ? 1.0f : sh >= d->cg_n1 ? 0.0f : (d->cg_n1 - sh) / (d->cg_n1 - d->cg_n0);
         // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
         const float ku = fabsf(d->cg_u) > 1e-3f ? d->bl_amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
-        d->cg_rlo = kl > 0 ? d->cg_lo / kl : 0; d->cg_kg = kl / (d->cg_hi - d->cg_lo);
-        d->ln_gw = d->cg_hi > d->cg_lo && kl > 0 ? (int)(32767.0f * w) : 0; d->ce_ok[d->ln_cur] = d->ln_gw != 0;
+        const float glo = d->cg_l[!d->cg_wkf], ghi = d->cg_h[!d->cg_wkf];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
+        d->cg_rlo = kl > 0 && ghi > glo ? glo / kl : 0; d->cg_kg = ghi > glo ? kl / (ghi - glo) : 0;
+        d->ln_gw = ghi > glo && kl > 0 ? (int)(32767.0f * w) : 0; d->ce_ok[d->ln_cur] = d->ln_gw != 0;
     }
 }
 // an even row's colour: the mean of this line and the one before (cross-colour cancels, PAL's phase errors too), as
@@ -2618,6 +2620,9 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         // (Capture card, pit mode, 11 dB C/N, both decoders on chain B at gain 77 / 78, 2026-12-11: without it the
         // fast picture's mean change against the median of five fields was 4.95 levels, the classic's 2.01.)
         if (r > 0.1259f) d->sig_wk = 1; else if (r < 0.1122f) d->sig_wk = 0;
+        // (the colour gate's thresholds: the weak signal's under 12.5 dB C/N by the envelope, the strong one's again over
+        // 13.5 - the classic decoder's v3_cg_weak, 11 and 12 dB of video SNR, which is 12.6 and 13.6 for the bench VTX)
+        if (r > 0.1679f) d->cg_wkf = 1; else if (r < 0.1496f) d->cg_wkf = 0;
         d->nr_wk = d->wk_mode == 1 ? d->sig_wk : d->wk_mode >= 2;
         // (the click repair, demod_c: by the same test of the signal, the assist on or off - as the classic decoder's,
         // whose own menu setting, Click repair, switches it; AAF_CR: 0 never, 2 always)
@@ -3190,7 +3195,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
@@ -3209,11 +3214,22 @@ void aaf_set_detail(aaf_t *d, int mode) { d->detail = mode < 0 ? 0 : mode > 3 ? 
 // (lo, hi: the classic decoder's thresholds in hundredths of its measure, 20 and 35 its default; hi <= lo: no gate.
 // This gate works on a colour row's two lines as one, which takes a little more at the same numbers: twice the
 // classic's, less 0.15, is where the capture card showed the two alike (2026-12-11, docs/FAST.md))
-void aaf_set_colour_gate(aaf_t *d, int lo, int hi) {
-    d->cgate = hi > lo; d->cg_lo = 0.02f * (float)lo - 0.15f; d->cg_hi = 0.02f * (float)hi - 0.15f;
-    if (d->cg_lo < 0.01f) d->cg_lo = 0.01f;
-    if (d->cg_hi < d->cg_lo + 0.05f) d->cg_hi = d->cg_lo + 0.05f;
+// A second point (2026-12-12, the classic decoder's lower gate for a strong signal, branch colorgate): its 5 and 15
+// are this gate's 0.11 and 0.35 (recording dots1, both decoders against their own picture without a gate: colour on
+// the OSD's glyph edges 3.44 / 3.57 levels, pale colours kept 92 / 91 %; the 0.02 x - 0.15 of the first point alone
+// would give 0.01 and 0.15, next to no gate: 5.69 levels, 99 %). So a straight line through the two points each.
+static void cg_map(int lo, int hi, float *l, float *h) {
+    if (hi <= lo) { *l = *h = 0; return; }
+    *l = (0.02f * 20.0f - 0.15f) + (float)(lo - 20) * (0.14f / 15.0f); *h = (0.02f * 35.0f - 0.15f) + (float)(hi - 35) * 0.01f;
+    if (*l < 0.01f) *l = 0.01f;
+    if (*h < *l + 0.05f) *h = *l + 0.05f;
 }
+// (lo, hi: the weak signal's thresholds, the classic's 20 and 35; slo, shi: the strong signal's, 5 and 15)
+void aaf_set_colour_gates(aaf_t *d, int lo, int hi, int slo, int shi) {
+    cg_map(lo, hi, &d->cg_l[0], &d->cg_h[0]); cg_map(slo, shi, &d->cg_l[1], &d->cg_h[1]);
+    d->cgate = hi > lo || shi > slo;
+}
+void aaf_set_colour_gate(aaf_t *d, int lo, int hi) { aaf_set_colour_gates(d, lo, hi, lo, hi); }   // (one gate at every level)
 void aaf_set_standard(aaf_t *d, int mode) { d->std_mode = mode; }
 void aaf_set_prof(aaf_t *d, int on) { d->prof = on; }
 void aaf_set_ref(aaf_t *d, int on) { d->ref = on; }

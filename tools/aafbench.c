@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
         aaf_t *d = aaf_new(on_field, NULL); aaf_set_prof(d, prof);
         if (getenv("AAF_REF")) aaf_set_ref(d, atoi(getenv("AAF_REF")));
         if (getenv("AAF_COLOUR")) aaf_set_colour(d, atoi(getenv("AAF_COLOUR")));
+        { int g[4]; const int k = getenv("AAF_CGATE") ? sscanf(getenv("AAF_CGATE"), "%d,%d,%d,%d", &g[0], &g[1], &g[2], &g[3]) : 0; if (k == 4) aaf_set_colour_gates(d, g[0], g[1], g[2], g[3]); else if (k >= 2) aaf_set_colour_gate(d, g[0], g[1]); }   // (the colour gate, the engine's hundredths)
         if (getenv("AAF_SHARP")) aaf_set_sharpness(d, atoi(getenv("AAF_SHARP")));
         if (getenv("AAF_HALF")) aaf_set_half(d, atoi(getenv("AAF_HALF")));
         if (getenv("AAF_CSMOOTH")) aaf_set_csmooth(d, atoi(getenv("AAF_CSMOOTH")));

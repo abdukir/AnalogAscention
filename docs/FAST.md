@@ -391,6 +391,38 @@ Cost on the box, receiver stopped: 112.6 - 113.0 -> 117.8 - 119.7 us a frame (t1
 dots1; with it on, NEON and the C reference agree on all six. The 84 recordings: no result line changed, gate off
 or on. `make apptest`: 0 failed.
 
+## The colour gate on a strong signal: branch colorgate merged (2026-12-12)
+
+The branch `colorgate` (two commits on the classic decoder, merged here) gives the classic two gates: the old one (0.2,
+0.35) on a weak signal, where noise is what it is for, and a lower one (0.05, 0.15) from 11 dB of video SNR up (12 to
+open again), because the old gate took the pale, textured colours of a scene (foliage grey, dark tape rolls).
+
+The fast decoder had the same fault: its gate was set where it showed like the classic's old one. It now has the two
+gates too (`aaf_set_colour_gates`; the engine's `aa_set_dma_chroma_gates` and the lab command `dmagate LO HI SLO SHI`
+reach both decoders; `dmagate LO HI`: one gate at every level, as before). The strong signal's thresholds apply
+above 13.5 dB C/N by the envelope, the weak signal's below 12.5; this gate's own measure for the classic's 5 and 15 is
+0.11 and 0.35, where the two decoders show alike (`cg_map` in `aaf.c`). `AA_FAST_CGATE=LO,HI,SLO,SHI` for a test.
+
+Measured offline, each decoder against its own picture without a gate (py/cgm2.py; the classic by `rxfile` with
+`ARDSP_DMAW=1`). "Glyph edges": the colour the OSD's letters and other sharp edges get, which the gate is there to
+hold back; "pale colours": how much is kept of colours 6 to 14 levels strong.
+
+| recording | | classic, old gate | classic, colorgate | fast, old gate | fast, now |
+|---|---|---|---|---|---|
+| dots1 (PAL, lit bench) | glyph edges, levels (no gate: 7.3 / 6.9) | 1.07 | 3.44 | 2.28 | 3.57 |
+| | pale colours kept | 50 % | 92 % | 74 % | 91 % |
+| live5 (PAL, live) | glyph edges, levels (no gate: 7.8 / 6.3) | 1.54 | 4.30 | 2.40 | 3.50 |
+| | pale colours kept | 53 % | 91 % | 77 % | 91 % |
+
+So both decoders keep nine tenths of the pale colours now, for more colour on letters and sharp edges than before
+(still half of what no gate gives). Not yet seen on the capture card: the unit was in the owner's hands.
+
+Checks: the old thresholds at every level (`AAF_CGATE=20,35`) give the old picture bit for bit (dots1); the weak
+recordings (pit1, pitc, same_a, npcut_5745) are the same with the two gates as with one; the classic on pit1 is
+unchanged and on npcut_5745 (10 - 11 dB) its colour noise is the same (mean 1.70 / 1.71 levels); NEON equals the C
+reference under qemu (the unit was not used); the 112 recordings give the same result lines (the bench has no gate
+by default). `make test` 732 checks, `make colourtest` 22 cases, `make apptest`, `desktest.sh` 455: 0 failed.
+
 ## The antenna held: the menu's Antenna A and B (2026-12-11)
 
 Found by the live antenna comparison (sh/divab.sh, py/divab.py: the classic and the fast decoder in turn with the
