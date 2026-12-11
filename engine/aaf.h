@@ -75,6 +75,7 @@ const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step t
 void aaf_set_nosignal(aaf_t *d, int mode);
 // The stream was started again (aaf_frame does it itself when the frame count goes back).
 void aaf_restart(aaf_t *d);
+void aaf_restart_soft(aaf_t *d);                    // the stream starts again a moment after it stopped, the same signal behind it (asked for anew): the picture's rows go on where they were, by the radio's clock in the frames' headers
 
 typedef struct {
     int locked, vlock, pal, colour_locked, weak_stage;      // weak_stage: the weak-signal row filter's stage now (0 off, 1, 2)

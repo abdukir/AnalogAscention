@@ -147,6 +147,8 @@ struct aaf {
     int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
     float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
+    int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
+    int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
     int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
     int cgate, ln_gw, ce_ok[2]; float cg_lo, cg_hi, cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
@@ -1959,7 +1961,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         long k = lrint((lsi - d->ns_t) / d->ns_L); int row = d->ns_row + (int)(k < -400 ? -400 : k > 400 ? 400 : k), tog = d->ns_tog;
         while (row < 0) { tog ^= 1; row += base + tog; }
         while (row >= base + tog) { row -= base + tog; tog ^= 1; }
-        d->field_line = row; d->toggle = tog; d->vlock = 1; d->vprov = 1; d->vsure = 0; d->mp_mis = 0; d->ns_on = 0;
+        d->field_line = row; d->toggle = tog; d->vlock = 1; d->vprov = 1; d->vsure = 0; d->mp_mis = 0; d->ns_on = 0; d->rs_quiet = 0;
     }
     if (d->wkv && d->lsp_ok) {
         // The vertical sync of a weak signal, by its broad pulses. The reading above wants one pulse, sixteen slots
@@ -2136,15 +2138,18 @@ static void nosig_run(aaf_t *d, int64_t have) {
     const int base = d->ns_pal ? 312 : 262;
     while ((double)have >= d->ns_t + d->ns_L + 8) {
         const int row = d->ns_row++;
-        if (row >= 16 && row < AAF_MAX_FIELD_LINES) {
+        if (d->rs_quiet && d->ns_t > d->rs_until) d->rs_quiet = 0;
+        if (row >= 16 && row < AAF_MAX_FIELD_LINES && !d->rs_quiet) {
             if (d->nosig != 2) nosig_row(d, row, d->ns_t);
             if (d->nr_on) nr_row(d, row);
             if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->ns_pal);
         }
         d->ns_t += d->ns_L;
         if (d->ns_row >= base + d->ns_tog) {
-            d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
-            if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
+            if (!d->rs_quiet) {                                      // (quiet: the field is not handed out, the one shown stays)
+                d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
+                if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
+            }
             d->ns_row = 0; d->ns_tog ^= 1;
         }
     }
@@ -2437,7 +2442,11 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     int C = gap ? NOSTAMP : stamp_C(un, nx); int known = C != NOSTAMP, tailk = 0;
     if (known) { C += d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } } else d->st.tl_nostamp++;
     // A stream whose units carry no stamp at all (the antenna held, the request's patterns 4 and 5: the radio stamps
-    // a unit only where it picks the antenna itself). Its stretches are there all the same - 2 steps in every frame
+    // a unit only where it picks the antenna itself). Two units in a row without one, that is: a single unit without
+    // a stamp among stamped ones keeps the free search (the count from the tail there: worst field's speckle 6.1 for
+    // 4.7 on recording dots1, 8.8 for 4.8 on live5), unless a quarter of the last 64 units had none: for 20 to 200 ms
+    // after AUTO is asked for again the radio stamps one unit in eight (antsw2), and a free search and a new start for
+    // each of those is more than real time (the receiver fell behind and lost frames: antsw1, 759 missing). Its stretches are there all the same - 2 steps in every frame
     // at one place, a step here and there (recordings antA, antB, 2026-12-11) - and nothing counts them. Until that
     // day each such unit was searched with every count open and the next unit's phase taken from all 125: 690 to 760
     // us a frame on the box, more than a frame lasts, the reader fell behind, the radio dropped two reads in three and
@@ -2445,7 +2454,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // tail: its last 32 bursts (their evidence alone is worked out: tl_evidence_tail) fit the phase the unit began with, or one that many steps on. That count stands in
     // for the stamps' (the search then places it, as it does theirs); a count the tail does not make out by a jump's
     // price is none, and what it misses the next unit's tail sees.
-    if (!known && !gap && live && un->r >= U && nx->r >= U && d->ns_tail) {
+    d->ns_hist = d->ns_hist << 1 | (un->r >= U);
+    if (!known && !gap && live && d->ns_tail && ((un->r >= U && nx->r >= U) || __builtin_popcountll(d->ns_hist) >= 16)) {
         if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }   // (the whole unit's, EV, only where there is something to place)
         // (the candidates: 0 to 6 steps on, and 1 and 2 steps back - a count too many before, by a tail that was half
         // one thing and half the other. 8 and 7 steps on are those two but for a bin, a native sample being 125)
@@ -2590,12 +2600,16 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     d->ucount++; d->st.units++;
 #undef EV
 }
+static void rs_resume(aaf_t *d, uint32_t fmc);
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;
     const uint8_t *s = p + 78;
-    if (d->pu.valid && seq - d->pu.seq - 0u > 2000u) aaf_restart(d);   // (the count went back, or far on: another stream)
+    uint32_t fmc; memcpy(&fmc, p + 16, 4);
+    if (d->pu.valid && seq - d->pu.seq - 0u > 2000u) { if (seq < 8) aaf_restart_soft(d); else aaf_restart(d); }   // (the count went back, or far on: another stream; from 0 again: asked for anew)
+    if (d->rs_pend) rs_resume(d, fmc);
+    d->fmc_prev = fmc; d->fmc_ok = 1;
     d->st.frames++; d->st.lost = lost;
     for (int u = 0; u < 2; u++) {
         struct unit cur; const uint8_t *q = s + 2 * U * u;
@@ -2654,7 +2668,38 @@ void aaf_restart(aaf_t *d) {
     d->pu.valid = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
+    d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
 }
+// The stream starts again a moment after it stopped, the same signal behind it (the antenna setting changed: the
+// engine asks for the stream anew, and the next frame is there 0.6 ms after the last - recordings antsw1 and antsw2,
+// 2026-12-11). The picture was there and is there again in a few lines, so its rows go on where they were: the
+// raster without a lock is set to the row the picture has come to, drawn nowhere until the lock is back (the first
+// reads of a stream asked for anew are not the signal's: they drew grey and white bars), and the lock draws on
+// those rows until the first vertical sync says exactly. Before: the raster began at row 0 wherever the picture
+// was - a field or two torn, half of one black, at every change of the menu's Antenna (3 of 18 capture-card frames
+// a second apart, the setting changed every 0.8 s; the classic: 0).
+// How long the break was, the frames say themselves: the header's word at 16 is the radio's clock (400 MHz, 24 a
+// slot) a fixed time after the frame's first read (110 100 cycles, 98 % of 35 000 stamped frames of five
+// recordings between 110 079 and 110 205), and it runs on through a new request (antsw2: 251 502 and 247 866 cycles
+// from the last frame of one stream to the first of the next, 108 964 between neighbours).
+void aaf_restart_soft(aaf_t *d) {
+    const int had = d->locked && d->vlock && !d->vprov && d->ln_on && d->field_line >= 1 && d->fmc_ok && d->pu.valid;
+    const double ls = d->ls, L = d->L; const int pal = d->pal, row = d->field_line - 1, tog = d->toggle;
+    aaf_restart(d);
+    if (!had) return;
+    d->rs_pend = 1; d->rs_ls = ls; d->rs_L = L; d->rs_pal = pal; d->rs_row = row; d->rs_tog = tog;
+}
+// (the first frame after: the slots are counted on from the unit that was waiting, which is dropped; what the count
+// does not hold is the time from that unit's start to this frame's, so the line the lock was at is that much
+// earlier on the new count)
+static void rs_resume(aaf_t *d, uint32_t fmc) {
+    const double gap = (double)(uint32_t)(fmc - d->fmc_prev) / 24.0 - 2270.0;
+    d->rs_pend = 0;
+    if (gap < -200.0 || gap > 8000.0 * US) return;                 // (8 ms and more: not this, the raster starts as it does)
+    d->ns_on = 1; d->ns_t = d->rs_ls - gap; d->ns_L = d->rs_L; d->ns_pal = d->rs_pal; d->ns_row = d->rs_row; d->ns_tog = d->rs_tog; d->ns_lev = 0;
+    d->rs_quiet = 1; d->rs_until = d->rs_ls + 12000.0 * US;        // (no lock in 12 ms: the signal is not there, the raster draws what there is)
+}
+
 int aaf_line_timing(const aaf_t *d, double *t, double *per, int *field_line, int *pal) {
     for (int k = 0; k < 100; k++) {
         const uint32_t a = __atomic_load_n(&d->pub_seq, __ATOMIC_SEQ_CST);

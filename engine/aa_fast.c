@@ -242,7 +242,7 @@ static void take_settings(int *gen) {
 static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
 static inline void decode_one(fq_t *f, int *gen) {
     take_settings(gen);
-    if (f->fresh) aaf_restart(fd);
+    if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     aaf_frame(fd, f->buf, f->len);
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)

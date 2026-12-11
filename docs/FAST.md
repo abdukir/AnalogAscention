@@ -435,6 +435,69 @@ the phase by a bin or two (the search over all phases did that before). `AAF_NST
 - With the antenna held the decoder costs more than with AUTO (186 - 195 against 135 - 150 us a frame live): the
   stretch in every frame has to be found without a stamp.
 
+## The antenna setting changed: the stream asked for anew (2026-12-11)
+
+Found by changing the menu's Antenna every 0.8 s (A, B, AUTO, ... through the application's cmd hook, as the menu
+does) with the capture card running: the classic kept its picture, the fast decoder showed torn and half black
+frames. Every capture-card frame of 21 s with 25 changes (sh/antsw2.sh, py/capstream_an.py; the frame's match with
+the still scene = luma correlation with the median untouched frame; the room dark, the OSD blinking):
+
+| | classic (two runs) | fast before | fast now (two runs) |
+|---|---|---|---|
+| match, median | 0.926, 0.910 | 0.910 | 0.921, 0.893 |
+| match, worst frame | 0.617, 0.690 | 0.053 | 0.860, 0.794 |
+| frames under 0.8 / under 0.5, of 211 | 1 / 0, 1 / 0 | 35 / 24 | 0 / 0, 1 / 0 |
+| luma change frame to frame, 99 % / worst (levels) | 17.0 / 26.8, 18.3 / 20.2 | 73.8 / 82.0 | 15.2 / 17.9, 16.2 / 16.5 |
+| untouched (AUTO, no changes): match median / worst | 0.960 / 0.932, 0.960 / 0.879 | 0.961 / 0.933 | 0.968 / 0.944, 0.963 / 0.927 |
+
+Two causes, both in what the radio sends when the engine asks for the stream anew (recordings antsw1, made with the
+fast decoder running, and antsw2, with the classic: the setting changed six times in each):
+
+1. The new stream's first frame is there 0.6 ms after the last one of the old, its count at 0. The decoder dropped
+   its line and vertical lock and the raster without a lock began at row 0 wherever the picture was: the line lock
+   was back after 1.6 ms and the vertical after 2.9, but the first whole field with a vertical lock only 28 ms later
+   on average, up to 37 (bin/restart_t on live5), and a field or two before it were torn, half of one black.
+2. After AUTO is asked for again the radio stamps one unit in eight for a while (22 ms in one case of antsw2, 42 %
+   of the units of 744 frames in another). Every unit without a stamp beside a stamped one got the search with
+   every count open and the next unit's phase from all 125 - more than real time: live the reader fell behind and
+   frames were lost (antsw1: 759 breaks in the frame count, the picture broken for 0.7 s).
+
+Now:
+
+- `aaf_restart_soft` (the bridge calls it for a stream asked for anew; the decoder itself where the frame count
+  starts again from 0): the picture's rows go on where they were. How long the break was the frames say
+  themselves: the header's word at 16 is the radio's clock (400 MHz, 24 cycles a slot) a fixed time after the
+  frame's first read - 110 100 cycles, 98 % of 35 000 stamped frames of five recordings between 110 079 and
+  110 205 - and it runs on
+  through a new request (antsw2: 251 502 and 247 866 cycles from the last frame of one stream to the first of the
+  next, 108 964 between neighbours). The raster without a lock is set to the row and the time the lock was at, the
+  break taken off; it counts its rows and draws none until the lock is back (the first reads of a new stream are
+  not the signal's: they drew grey and white bars) or 12 ms have passed; the lock then draws on those rows until
+  the first vertical sync says exactly. A break of 8 ms or more, or a decoder that had no vertical lock: as before.
+- The count from the unit's tail (the section before) also where a unit without a stamp stands beside a stamped
+  one, if 16 of the last 64 units had none. A single unit without a stamp among stamped ones keeps the search
+  (the tail's count there was worse: worst field's speckle 6.1 for 4.7 on dots1, 8.8 for 4.8 on live5).
+
+Checks:
+
+- antsw2 decoded offline, field by field against the still scene (py/fldcor.py): the three fields with 223 to 243
+  of 272 rows off (correlation 0.07 to 0.23) are gone; the fields after a change now differ in 24 to 56 rows, and
+  those are the OSD's blinking text and the camera's noise (the rows match the reference best with no shift up,
+  down or sideways).
+- On the box, receiver stopped: the stretch of antsw2 where AUTO comes back (300 frames) 179.9 -> 152.9 us a
+  frame, 4000 frames with two changes 168.6 -> 167.9; NEON and the C reference agree on both and on antA, t1, p5,
+  j1, ns, which decode to the same checksum as before at the same cost (t1 109.7 / 109.9, p5 110.5 / 110.8, j1
+  147.8 / 149.1, ns 114.0 / 115.1, antA 182.4 / 180.1 us a frame before / now).
+- The 86 recordings give the same result lines; the four new ones (antsw1, antsw2 and the two cuts) lock with a
+  vertical lock. A join of unrelated recordings (the count from 0 again, another signal, the clock elsewhere)
+  decodes to the same checksum as before. `make apptest`, the tests unchanged: 0 failed.
+- Latency (sh/lat3.sh, 25 s each, the builds in turn): the last picture row on air -> the field ready for the
+  display 4.40 to 4.43 ms median in each of 12 starts of this build and 4.39 to 4.44 in each of 9 of the one
+  before. The wait for the vblank that shows it is 1.6 to 2.8 ms in most runs of both (p1 to max; single later
+  frames in five runs) and its median moves from start to start (1.87 to 2.31 ms now, 1.88 to 2.05 before): row
+  on air -> shown 6.27 to 6.32 ms median in 8 of 12 starts now (the others 6.42, 6.47, 6.52, 6.75), 6.28 to 6.33
+  in 8 of 9 before (the other 6.45). The classic that night: 9.35 ms.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
