@@ -1334,6 +1334,7 @@ static void es_flt_env(void) {
     if (es_flt_mode < 1 || es_flt_mode > 5) es_flt_mode = 4;
 }
 static void es_filter(int mode);
+static int es_gap_us = 3000;
 static int es_restart(int n, const uint32_t *tr) {
     uint32_t t[3 * 5]; int k = 0;
     for (int i = 0; i < 3 * n && i < 9; i++) t[k++] = tr[i];
@@ -1347,6 +1348,12 @@ static int es_restart(int n, const uint32_t *tr) {
     // them the step went on restarting after 3 of 30 restarts on 2026-12-06)
     const int r = poke(1, k / 3, t, NULL);
     vbi_done();
+    // (The length write must find the restarted step past its first tick, and the restart's reply is there before
+    // that: with the write 0.2 - 0.6 ms behind the restart the step went on restarting - every 77 us until the length
+    // was back 30 ms later, then at every field until the watch made it endless again a second later: after 18 of
+    // 26 tunes back to a channel, live 2026-12-11; with 3 ms between the two, 2 of 45 (8 ms: no better). The six
+    // restarts whose write happened to take 2.7 - 3.9 ms all held.)
+    usleep(es_gap_us);
     const int fl = es_flt;
     const uint32_t a[9] = {0x980, 1, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0,
                            0x010, (uint32_t)fl << 29, 0xe0000000u};
@@ -2440,6 +2447,10 @@ static int rx_tune(int khz) {
     cur_khz = khz;
     const int r = rx_tune_code(khz);
     ardsp_retune(dsp);                                       // levels, line lock and vertical lock start afresh
+    // (the fast decoder's too. It was not told: a lock it had made on the empty channel's noise lived on into the
+    // channel tuned to, NTSC on a PAL picture, until the lock watchdog's 3 s - 4 of 40 changes, live 2026-12-11 - and
+    // its fade hold kept the channel left on the screen for the hold time.)
+    if (fast_live()) aa_fast_retune();
     if (rx_narrow != told_narrow) { ardsp_set_rxfilter(dsp, rx_narrow, 0.0); told_narrow = rx_narrow; }   // (the profile, no shift)
     return r;
 }

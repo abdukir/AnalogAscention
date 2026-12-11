@@ -657,6 +657,65 @@ pitc 0, 25 535); `make apptest` 0 failed.
 Switches for tests: `AAF_PAIR` 0 off / 1 mid-field only / 2 (default), `AAF_PAIRACQ` bins, `AAF_EARLY=0`,
 `AAF_HOLD` ms (the engine passes the menu's value).
 
+## A channel change, pit mode left (2026-12-11, morning)
+
+`sh/chansw.sh` (scratch): the receiver tuned to an empty channel (5800 MHz) and back (5740 MHz) 4 s later, every
+capture-card frame, each decoder in turn; `sh/chloop.sh` on the box: the same N times, the log read for how each
+lock came back; `sh/tuneloop.sh`: the endless step's repairs counted.
+
+Found, the build of the section above:
+
+- of 40 changes back to the channel the picture was there within the first second 36 times and 4 times only after
+  the engine's lock watchdog had started the lock afresh, 3 s late (2 of 6 capture runs: no picture for 6.2 s and
+  7.5 s where the classic's was back 0.2 s after the tune). The same out of pit mode once: 5 s;
+- on the way out the channel left stayed on the screen for the Fade hold's second (15 equal frames; the classic:
+  snow at once);
+- back on the channel, a streaked, rolling picture for 0.1 to 0.4 s in 3 of 4 capture runs before the clean one
+  (the classic: clean from its first frame).
+
+Three causes:
+
+1. **The fast decoder was not told of a tune.** The engine called `ardsp_retune` only; `aa_fast_retune` was the
+   watchdog's alone. A lock made on the empty channel's noise - NTSC, a pulse on one line in five - lived on into
+   the channel tuned to, and the fade hold took the new channel for a fade of the old one. Now the engine tells
+   both, and `aaf_retune` forgets the hold's reference level.
+2. **A lock at the wrong line length did not end on a strong signal.** The line length is held within 0.3 % of the
+   standard's, a PAL picture's pulses pass the place an NTSC lock looks at every 250 lines, and a lock 4000 lines
+   old ends only after 200 lines without one; the picture's field sync is found all the same, so the vertical
+   lock says nothing. Such a lock now ends (`unconf` in `line_begin`) when it is 1000 lines old with a pulse on
+   fewer than 35 lines in a hundred and the envelope says 23 dB of C/N or more with reads of 4 or more in size.
+   Under that level it is left alone: ending it there cost recordings pit1 and topit 18 -> 52 and 60 -> 88 locks.
+   With the limits every weak recording decodes as before but pit1 (50 814 -> 50 812 lines, 18 locks lost both).
+   The rule alone, the engine's call taken out again in a test build: 0 slow of 40 changes, a lock on noise seen
+   in 4 of that run's status lines.
+3. **The endless step did not survive a tune** (engine, both decoders). `es_restart` restarts the step with the
+   engines held and then writes the length 1 that makes it endless; that write has to find the step past its
+   first tick, and it came 0.2 - 0.6 ms behind the restart's reply. The step then restarted every 77 us - a third
+   of every line dark, recording `rec/chback1.bin`, 0.8 s of it - until the length was back (30 ms later, or
+   0.35 - 0.5 s when the threads were held up by the tune), then at every field until the watch made it endless
+   again a second later: after 18 of 26 tunes back to a channel. The six restarts whose write happened to take
+   2.7 - 3.9 ms all held. Now 3 ms are waited between the two writes: 2 repairs in 45 tunes (8 ms: no better).
+   The classic conceals such holes; the fast decoder drew them.
+
+After, capture card, frames of 121 without the picture, three runs: classic 40, 41, 41, fast 40, 40, 40, none
+streaked, no frame of the channel left. On the box, changes back whose lock needed the watchdog: 0 of 40 with 4 s
+on the empty channel (this build; the endless step repaired once in its 80 tunes) and 0 of 60 with 1 s there (the
+build with causes 1 and 2 only), before 4 of 40.
+
+Pit mode in and out (`sh/pitin.sh`), frames of 101 without the picture: fast 60, 51, 56, 53, 57, no watchdog line
+(the classic 65 and 59 in the last two runs, 59 and 66 before); 20 more toggles by `sh/pitloop.sh`, the picture back within 3 s of the command every
+time.
+
+Cost and latency of this build: the decoder as before on the box (t1 92.4, p5 92.9, j1 132.8, ns 79.4, asw_mix
+140.7 us a frame against 92.5, 93.6, 133.9, 78.5, 141.4), NEON and the C reference agree with the hold off and
+on; row on air -> field ready 4.43, 4.42, 4.42 ms, shown 6.31, 6.26, 6.31 ms. App tests unchanged, 0 failed.
+The forced antenna changes once more, frames of 241 with a standout row: classic 1 and 0, fast 1 and 0 (one row
+each; the light in the room changed during the first run).
+
+A steady signal for 240 s, every capture frame (2401 a decoder, the fast decoder first, then the classic): no
+frame with a standout row from either; luma change frame to frame, median, classic 3.13, fast 2.77; the fast
+decoder 141 us a frame, nothing dropped, no picture lost.
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty

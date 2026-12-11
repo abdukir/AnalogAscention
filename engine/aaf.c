@@ -961,6 +961,7 @@ static inline float cshare(const aaf_t *d, int64_t a, int64_t b, float c, float 
     for (int i = 0; i < n; i++) k += p[i] >= lo && p[i] <= hi;
     return (float)k / (float)n;
 }
+static inline int strong_now(const aaf_t *d) { const int ant = d->st.share_b > 0.5; return d->rip_ok[ant] && d->rip[ant] < 0.05f && d->envm[ant] >= 4.0f; }   // (reads under 4 in size: the ripple figure is the last one from before)
 static inline int weak_now(const aaf_t *d) { const int ant = d->st.share_b > 0.5; return d->rip_ok[ant] && d->rip[ant] > 0.178f; }   // (under 12 dB C/N by the envelope)
 static inline float fmean(const aaf_t *d, int64_t a, int64_t b) { return d->foff - (float)ssum(slot(d, a), (int)(b - a)) / (float)(b - a); }
 static inline void fb_room(aaf_t *d, int need) {
@@ -1922,7 +1923,18 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     // is made on noise - in pit mode in the second it takes the gain to come up - and it used to last: once 4000
     // lines old it ends only after 200 lines in a row without a pulse, which noise never gives. Live, 2026-12-10:
     // 18 s of pit mode under NO SIGNAL with pulses on 11 % of the lines, the picture's own lines never looked for.
-    const int unconf = d->wkv && d->age > 1000 && d->hq < 0.55f && (!d->wv_last || d->s_lines - d->wv_last > (uint64_t)(d->pal ? 1880 : 1580));
+    // The same on a strong signal (23 dB of C/N or more by the envelope: every line of a true lock has its pulse
+    // there; under that the lock is left alone - ending it on recordings pit1 and topit, pit mode coming on, lost
+    // 18 -> 52 and 60 -> 88 locks and half of pit1's lines): a lock of 1000 lines with a pulse on fewer than 35 lines
+    // in a hundred. The vertical lock says nothing there: a lock at the wrong line length on a true picture finds
+    // that picture's field sync all the same (pit mode left, live: NTSC on the PAL picture with 60 fields a second
+    // counted, a pulse on 9 lines in a hundred, 5 s until the watchdog). Channel changes, live, 2026-12-11: a lock made on the
+    // empty channel's noise, or in the first moments of the channel come back to, as NTSC on a PAL picture - the
+    // line length is held within 0.3 % of the standard's, the picture's pulses pass the place looked at every 250
+    // lines, never 200 lines without one - stayed until the engine's watchdog started the lock afresh after 3 s:
+    // 4 of 40 changes back to a channel (and 2 of 6 before), the others 0.2 s.
+    const int unconf = d->wkv ? d->age > 1000 && d->hq < 0.55f && (!d->wv_last || d->s_lines - d->wv_last > (uint64_t)(d->pal ? 1880 : 1580))
+                              : d->age > 1000 && d->hq < 0.35f && strong_now(d);
     if (unconf) d->st.unconf++;
     // (A new lock on a weak signal gets longer to show itself: in pit mode a pulse is found on 30 to 45 lines in a
     // hundred, so half the true locks failed the 48-line count and the rest ran into 24 lines without a pulse within
@@ -2917,6 +2929,7 @@ void aaf_retune(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
     d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->st.retunes++;
+    d->fd_ref = 0; d->fd_good = 0;                                  // (another channel is not a fade: its level is its own, and the channel left is not held - it stayed for the hold time, live 2026-12-11)
 }
 // The stream starts again a moment after it stopped, the same signal behind it (the antenna setting changed: the
 // engine asks for the stream anew, and the next frame is there 0.6 ms after the last - recordings antsw1 and antsw2,
