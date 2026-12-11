@@ -1004,7 +1004,54 @@ What it costs and what it leaves alone:
   the packaging script's: 455 passed, 0 failed.
 - An NTSC camera only (the bench's is on NTSC now); PAL by its recordings.
 
-(A first try, replacing a slot that sticks out from both neighbours by their mean, made it worse: 2.4 -> 3.4 % of
+### Whole fields of noise on the weak signal: a phase left late
+
+Longer captures of the same pit-mode signal (40 s a decoder, alternating, `sh/pitq.sh` with `CAPS=40`,
+`py/evcount.py`: fields whose mean change is over 5 times the capture's median) showed something the 8 s ones had
+mostly missed: with the fast decoder one to four fields in a row came out as noise all over, a few times in 40 s;
+with the classic never.
+
+| 40 s captures, pit mode, 10 - 11 dB C/N | Classic | Fast before | Fast now |
+|---|---|---|---|
+| Runs | 7 | 5 | 3 (+ 1 of 60 s) |
+| Events (fields over 5 times the median, in a row) | 0 | 9, 0, 6, 3, 0 | 0, 0, 0 (0) |
+| Largest field (levels; the median is 1.5 - 1.9) | 5.2 | 25.0 | 6.1 |
+
+(The 0.1.0-beta7-fast1 image's binary had them too: 5 events in 40 s, largest field 44. With the new rule switched
+off, `AAF_BACKW=0`, in the same build: 1 event in 60 s.)
+
+They came only while the decoder cost 180 - 200 us a frame live, not at 156 - 170: the radio's state with a stretch
+in every frame (3 steps at the 30th burst of each frame's first unit here). Caught in a recording (`sh/evrec2.sh`,
+rec/ev_c.bin: the raw signal of that field is as steady as its neighbours', no unit from the other antenna, no
+gap), and the same offline: field 122 of it 22.0 levels against 2.0 around it. The trace (`AAF_TLSTAT`): a unit
+comes without its count, the search places a stretch too many in it, and from the next frame on the phase is 3
+steps late - every frame's stretch is not found in its unit (rest 3) and is carried into the next, which is decoded
+3 steps off: half the lines noise. The check that exists for exactly this (the earlier start, 2026-12-11, recording
+dots1) found the right answer every time - all of the stretch inside, at burst 29 - 31 - and was refused: it asks
+for a unit cost under 0, which no unit has at 10 dB C/N (here +14 000 to +40 000), and for four jumps' price of
+evidence, which a single step does not give on such a signal. So the phase stayed late until the 64-unit checks
+walked it back: 21 frames 3 steps off, 24 more 1 step off.
+
+Now the same finding in a row decides where the cost cannot: the same count and the same rest in this unit of the
+frame before, the earlier start placing all of it inside within 3 bursts of where it did then and fitting better by
+one jump's price - the third time running it is taken (`aaf.c`, the timeline's "back" check; `AAF_BACKW=0`: as
+before). In that recording the phase is right again after 3 frames (0.8 ms) and field 122 reads 2.0. A unit of
+noise does not put a stretch at the same burst three frames running.
+
+- The 112 recordings (first 3000 frames): every checksum as before. The 35 longest in full: 33 as before, ev_c
+  (above), and npf_5745 (pit mode, the antennas mixing), where one field goes from 8.8 to 3.2 levels.
+- NEON against the C reference on the box (the event's cut, n10, n8, the pit-mode cut, j1, t1): the same checksums.
+- Decode time on the box: t1 112.7 -> 111.1 us a frame, j1 153.0 -> 154.1, n10 144.6 -> 143.0, the event's cut
+  167.5 -> 165.3 (three runs each: no change). Latency, two starts: a row handed out 467 / 447 us after its end on
+  air, the field ready 1.11 / 1.08 ms after its last row (before 453 / 468 us, 1.10 / 1.12 ms).
+- Application tests unchanged: 0 failed; the packaging script's: 455 passed, 0 failed.
+
+What both decoders show alike on this signal, and is the radio's doing: when the two antennas read level the radio
+takes units from the noisier one (its choice goes by power). With antenna B's gain lowered by the test hook until
+B is taken in 97 % and 90 % of the units (`sh/evdiv.sh`), the median field changes 4.3 and 5.7 levels with the
+classic, 4.6 and 5.2 with the fast decoder (1.9 and 1.8 with B alone).
+
+(A first try at the dots, replacing a slot that sticks out from both neighbours by their mean, made it worse: 2.4 -> 3.4 % of
 the pixels off. The error of a bad read is in two steps with opposite signs and cancels in the picture's filter;
 taking one of the two away leaves the other.)
 

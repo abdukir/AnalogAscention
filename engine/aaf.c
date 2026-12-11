@@ -158,7 +158,7 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
-    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
+    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
@@ -3057,17 +3057,29 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         if (known && rest > 0 && C <= 8) {
             const int back = (125 - (14 * rest) % 125) % 125; int ph = d->tl_v; int32_t D = 0, Dm = 0;
             for (int b = 0; b < 48; b++) { int32_t a, m; bcosts(d, b, ph, 1, &a); bcosts(d, b, (ph + back) % 125, 1, &m); D += a - m; if (D > Dm) Dm = D; ph += 12; ph -= 125 & -(ph >= 125); }
-            if (Dm > 4 * LAM) {
+            // On a weak signal (pit mode, 10 dB C/N) no unit's cost is below 0 and a single step's evidence does not
+            // reach four jumps' price: a phase left late - by the search of a unit that came without its count, live
+            // 2026-12-11 - stayed late, every frame's stretch was carried into the next unit, and half the lines of
+            // one to four fields came out as noise (9 such events in 40 s on the capture card where the classic
+            // showed none; recording ev_c, field 122). There the same finding in a row decides instead: the same
+            // count and the same rest in this unit of the frame before, the earlier start placing all of it
+            // inside within 3 bursts of where it did then and fitting better by a jump's price - three times running.
+            const int ui = un->idx & 1, again = d->bk_on && d->bk_C[ui] == C && d->bk_rest[ui] == rest && (uint64_t)d->ucount - d->bk_u[ui] <= 2;
+            int agree = 0;
+            if (Dm > 4 * LAM || again) {
                 jump_t j2[16]; int r2; int32_t tc1; const int n2 = tl_place(d, (d->tl_v + back) % 125, C, fjb, fjc, j2, &r2, &tc1); d->st.tl_dp++;
+                if (d->bk_on && r2 == 0 && n2 > 0 && j2[0].b > 8 && tc1 + LAM < tc0) { agree = again && d->bk_agree[ui] > 0 && abs(j2[0].b - d->bk_b[ui]) <= 3 ? d->bk_agree[ui] + 1 : 1; d->bk_b[ui] = j2[0].b; }
 #ifdef AAF_DEBUG
                 if (getenv("AAF_TLSTAT")) { fprintf(stderr, "back u %lld idx %d C %d rest %d Dm %d tc0 %d tc1 %d r2 %d nj0 %d n2 %d :", (long long)d->ucount, (int)un->idx, C, rest, Dm, tc0, tc1, r2, nj, n2); for (int i = 0; i < n2; i++) fprintf(stderr, " %d/%d", j2[i].b, j2[i].c); fprintf(stderr, "\n"); }
 #endif
-                if (r2 == 0 && n2 > 0 && j2[0].b > 8 && tc1 < 0 && tc1 + 4 * LAM < tc0) {
+                if (r2 == 0 && n2 > 0 && j2[0].b > 8 && ((Dm > 4 * LAM && tc1 < 0 && tc1 + 4 * LAM < tc0) || agree >= 3)) {
                     d->pos0 -= 14 * (int64_t)rest; d->tl_v = (int)(d->pos0 % 125);
                     if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, -14.0 * rest / 168.0);
-                    nj = n2; for (int i = 0; i < n2; i++) jmp[i] = j2[i]; rest = 0; d->st.tl_back++;
+                    nj = n2; for (int i = 0; i < n2; i++) jmp[i] = j2[i]; d->st.tl_back++; if (agree >= 3) d->st.tl_backw++;
+                    rest = 0; agree = 0;
                 }
             }
+            d->bk_C[ui] = C; d->bk_rest[ui] = rest; d->bk_u[ui] = (uint64_t)d->ucount; d->bk_agree[ui] = agree;
         }
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) { fprintf(stderr, "tl u %lld field %llu line %d C %d nj %d rest %d :", (long long)d->ucount, (unsigned long long)d->st.fields, d->field_line, C, nj, rest); for (int i = 0; i < nj; i++) fprintf(stderr, " %d/%d", jmp[i].b, jmp[i].c); fprintf(stderr, "\n"); }
@@ -3172,7 +3184,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; d->cg_lo = 0.25f; d->cg_hi = 0.55f; d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_lo, &d->cg_hi, &d->cg_n0, &d->cg_n1); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
@@ -3213,7 +3225,7 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
-    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
+    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
