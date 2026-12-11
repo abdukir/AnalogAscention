@@ -1030,7 +1030,7 @@ steps late - every frame's stretch is not found in its unit (rest 3) and is carr
 dots1) found the right answer every time - all of the stretch inside, at burst 29 - 31 - and was refused: it asks
 for a unit cost under 0, which no unit has at 10 dB C/N (here +14 000 to +40 000), and for four jumps' price of
 evidence, which a single step does not give on such a signal. So the phase stayed late until the 64-unit checks
-walked it back: 21 frames 3 steps off, 24 more 1 step off.
+walked it back: 24 frames 3 steps off, 24 more 1 step off.
 
 Now the same finding in a row decides where the cost cannot: the same count and the same rest in this unit of the
 frame before, the earlier start placing all of it inside within 3 bursts of where it did then and fitting better by
