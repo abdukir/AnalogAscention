@@ -571,15 +571,19 @@ Measured on the capture card, frames with such a row among the 241 of the 24 s:
 | build | classic | fast |
 |---|---|---|
 | 8c23258 (the one pushed before) | 0 | 8 (20 rows) |
-| this one, three runs | 1, 0, 1 (2, 0, 1 rows) | 0, 0, 0 |
+| 035f9c9, three runs | 1, 0, 1 (2, 0, 1 rows) | 0, 0, 0 |
+| this one (causes 5 and 6 below) | 0 | 0 |
 
 Match with the still scene in those three runs, median / worst frame: classic 0.984 / 0.939, 0.986 / 0.952,
 0.985 / 0.948; fast 0.982 / 0.938, 0.978 / 0.938, 0.968 / 0.931. No lock lost and no frame dropped by either.
 Offline, ten recordings of 4.1 s made while the loop ran (rec/dd, `py/fldsum.py`, the first five fields of each
 left out), fields with a standout row / with eight or more / rows in all, of 1987 fields: 155 / 31 / 1155 with
-the build pushed before, 10 / 0 / 20 with this one.
+the build pushed before, 10 / 0 / 20 with 035f9c9, 8 / 0 / 11 with this one.
 
-Four causes, each found on a recording and fixed:
+A steady signal for 150 s, every capture frame (1501 a decoder): no frame with such a row from either decoder;
+luma change frame to frame, median, 4.19 classic and 4.32 fast.
+
+Six causes, each found on a recording and fixed:
 
 1. **One unit without a stamp about every 100 ms**, on every stream (0.12 to 0.19 % of the units of all
    recordings). The radio delays its reads there: 2 steps on a quiet radio, 6 to 14 while the gain is written,
@@ -611,9 +615,24 @@ Four causes, each found on a recording and fixed:
    After a lost lock the last picture stays for the hold time, then snow. The engine's gain control is told (as
    the classic tells it), else the gain followed the noise up and ended the hold after 0.4 s. Menu Fade hold OFF:
    as before, noise at once.
-4. Still there: single units decoded at a wrong phase with nothing unusual in the stamps (recordings dd/r10,
-   field 177; r2): 2 to 5 rows, in both builds, smaller in this one. The classic showed a row of its own in two of
-   the three live runs.
+4. **A step back in a unit that has a stretch too.** The stamps count the two together: 3 steps at the 30th burst
+   and a step back at the unit's end read as 2, the search put 2 at the 30th burst and the unit was a step off
+   from there on, 3 rows (dd/r2, field 25). A unit that fits less than a quarter as well as its antenna's units
+   before it (-1649 there against a mean of -39 587) is searched once more with a step more; better by two jumps'
+   price (-39 807), that is taken and the step back put at the unit's end. The second search ran for 96 of
+   15 000 such units on dots1, 2 on live5.
+5. **Nine steps are a native sample.** 9 x 14 = 126 bins against 125: a unit's reads fit a count and that count
+   and nine alike. In the first unit of a pair, where the total is only a limit, 2 steps at the 207th burst were
+   read as 11, nothing was left for the second unit, and that one, with 9 steps of its own in three pieces, was
+   not searched: 4 and 5 rows (dd/r2 field 146, dd/r10 field 177). The smaller count is taken now unless the
+   larger fits better by a jump's price.
+6. Left: 11 rows in 8 of the 1987 fields, single rows but one of 3 (dd/r10, field 177: the pieces of that stretch
+   read 9, 4 and 5 clock cycles by the bursts' fit, and the search places whole steps of 2).
+
+(What looked like a seventh, one step missing wherever the antenna changes after an unstamped unit - 35 of 37
+such pairs fitted badly and the unit after stood 14 bins on - is the fade itself: that unit is the one read while
+the old antenna was gone, and the 14 bins are the next unit's own stretch. Searching it with a step more made
+the count worse, 20 rows to 38, and was taken out.)
 
 The lock watchdog (above) fired every 3 s in pit mode: reads under 4 in size leave the C/N figure as it was, 33 dB
 of the signal before. The fast decoder now reports no C/N for an antenna with nothing to measure.
@@ -622,13 +641,16 @@ Pit mode on for 4 s and off, every capture frame (`sh/pitin.sh`, `py/pitin_an.py
 picture: the classic 66 and 59 in two runs, the fast decoder 53, 57 and 51 in three (the last with this build:
 no frame of something else between picture and snow).
 
-Cost, on the box, receiver stopped, best of three, us a frame, the build before / this one with Fade hold 1 s:
-t1 88.8 / 92.4, p5 89.1 / 92.1, j1 126.3 / 132.2, ns 76.2 / 79.5, asw_mix 139.6 / 141.4. Live 140 us a frame on
-a steady signal, nothing dropped. Latency, three starts each: row on air -> field ready 4.41, 4.42, 4.44 ms
-before, 4.41, 4.45, 4.44 ms now; shown 6.31, 6.32, 6.52 before, 6.30, 6.33, 6.33 ms now.
+Cost, on the box, receiver stopped, best of three, us a frame, the build before / 035f9c9 with Fade hold 1 s:
+t1 88.8 / 92.4, p5 89.1 / 92.1, j1 126.3 / 132.2, ns 76.2 / 79.5, asw_mix 139.6 / 141.4; this one against
+035f9c9, both with the hold: t1 93.3 / 93.4, p5 93.0 / 92.7, j1 134.3 / 130.5, ns 78.4 / 78.1, asw_mix 142.0 /
+141.5. Live 140 us a frame on a steady signal, nothing dropped. Latency, three starts each: row on air -> field
+ready 4.41, 4.42, 4.44 ms before, 4.41, 4.45, 4.44 ms with 035f9c9, 4.45, 4.40, 4.43 ms now; shown 6.31, 6.32,
+6.52 before, 6.30, 6.33, 6.33, then 6.35, 6.28, 6.33 ms.
 
-Checks of this step: NEON and the C reference agree on the box with the hold off and on (t1, p5, j1, ns,
-asw_mix); the 90 recordings of the corpus, no result line changed, the 13 new ones all lock with no lock lost;
+Checks of this step, both builds: NEON and the C reference agree on the box with the hold off and on (t1, p5, j1,
+ns, asw_mix, one of rec/dd); the 90 recordings of the corpus, no result line changed, the 13 new ones all lock
+with no lock lost;
 weak recordings at full length as before (pit1 18 locks lost, 50 814 lines; same_a 57, 65 976; topit 60, 44 968;
 pitc 0, 25 535); `make apptest` 0 failed.
 

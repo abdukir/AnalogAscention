@@ -149,7 +149,7 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
-    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
+    int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good; double fd_us, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
@@ -759,6 +759,12 @@ static int tl_place2(const aaf_t *d, int v0, int base, int C, int exact, int sta
     }
     if (exact && C - base <= PMAX) for (int s = 0; s <= S; s++) if (s != C - base) best[s] += LAM_UC;
     int s = 0; for (int i = 1; i <= S; i++) if (best[i] < best[s]) s = i;
+    // (Nine steps are 126 bins, a native sample and a bin: a unit's reads fit a count and that count and nine
+    // alike. Where the total is not asked for exactly - the first unit of a pair - the smaller one is taken unless
+    // the larger fits better by a jump's price, and the nine are left for the second unit, where they are when the
+    // radio delays that much: recordings dd/r2 and r10, 2 steps at the 207th burst of the first unit read as 11,
+    // the second unit, with 9 of its own in three pieces, not searched at all, and 4 rows of dashes.)
+    if (!exact && !base) while (s >= 9 && best[s - 9] < best[s] + LAM) s -= 9;
     const int send = s; int nj = 0; jump_t tmp[PMAX + 1];
     for (int b = NBUR - 1; b > 0 && s > 0; b--) { const int ps = bp[b][s]; if (ps != s) { tmp[nj].b = b; tmp[nj].c = s - ps; nj++; s = ps; } }
     for (int i = 0; i < nj; i++) jmp[i] = tmp[nj - 1 - i];
@@ -2709,6 +2715,26 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     } else if (!known || C > 0) {
         int32_t tc0; EV(); nj = tl_place(d, d->tl_v, known ? C : -1, fjb, fjc, jmp, &rest, &tc0); d->st.tl_dp++;
         if (tailk) rest = 0;                                     // (the tail's count: what the search does not place is not carried on, the next tail counts afresh)
+        // A step back (above) in a unit that has a stretch too: the stamps count the two together. Where the radio
+        // stretches 3 steps at the 30th burst of every frame's first unit and steps back at that unit's end, they
+        // say 2, the search puts 2 at the 30th burst, and the unit is a step off from there to its end: 3 rows of
+        // dashes (recording dd/r2, field 25). A unit that fits less than a quarter as well as the units of its antenna
+        // before it did (there: -1649 against a mean of -39 587; units differ by a third among themselves, on
+        // recording dots1 one in eleven fits half as well, and a limit of 8000 over the mean sent one unit in
+        // eight through the second search) is searched once more with a step more,
+        // all of it inside; better by two jumps' price (-39 807 there), that placing is taken and the step back put
+        // at the unit's end.
+        if (known && !tailk && d->early && C >= 1 && C < 8 && rest == 0) {
+            const int ta = un->ant & 1;                           // (each antenna's own mean: their levels differ)
+            if (d->tc_n[ta] >= 16 && d->tc_avg[ta] < -4000 && tc0 > d->tc_avg[ta] / 4) {
+                jump_t j2[2 * PMAX + 4]; int r2; int32_t tc1; const int n2_ = tl_place(d, d->tl_v, C + 1, fjb, fjc, j2, &r2, &tc1); d->st.tl_dp++;
+#ifdef AAF_DEBUG
+                if (getenv("AAF_TLSTAT")) fprintf(stderr, "back u %lld C %d cost %d (mean %d), with a step more %d rest %d\n", (long long)d->ucount, C, tc0, d->tc_avg[ta], tc1, r2);
+#endif
+                if (r2 == 0 && tc1 + 2 * LAM < tc0) { nj = n2_; for (int i = 0; i < n2_; i++) jmp[i] = j2[i]; early = 1; d->st.tl_early++; }
+            }
+            if (!early) { if (d->tc_n[ta] < 16) { d->tc_n[ta]++; d->tc_avg[ta] += (tc0 - d->tc_avg[ta]) / d->tc_n[ta]; } else d->tc_avg[ta] += (tc0 - d->tc_avg[ta]) / 16; }
+        }
         // A stretch the stamps count and the search does not find in the unit: carried on (below) - or the unit's
         // start is placed that stretch too late, and the stretch lies where it always did. That happens when the
         // phase was taken (tl_acquire) on a unit with a stretch in it: the larger part's phase wins, the stamps'
@@ -2879,7 +2905,7 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
-    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
+    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
