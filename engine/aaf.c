@@ -3065,8 +3065,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             // count and the same rest in this unit of the frame before, the earlier start placing all of it
             // inside within 3 bursts of where it did then and fitting better by a jump's price - three times running.
             // Only on a weak signal and where the unit's cost is not below 0 (a strong signal has the check above, and a stretch that
-            // really lies at the unit change repeats there frame after frame: searched again each time it cost 35
-            // us a frame live), and six times in a row at most while the same rest keeps coming.
+            // really lies at the unit change repeats there frame after frame: it is not to be searched for again
+            // each time), and six times in a row at most while the same rest keeps coming.
             const int ui = un->idx & 1, rpt = d->bk_C[ui] == C && d->bk_rest[ui] == rest && (uint64_t)d->ucount - d->bk_u[ui] <= 2;
             if (!rpt) d->bk_try[ui] = 0;
             const int again = d->bk_on && d->wkv && rpt && tc0 >= 0 && d->bk_try[ui] < 6;   // (wkv: the signal weak by its envelope, under 13 dB C/N)
