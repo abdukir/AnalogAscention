@@ -10,6 +10,10 @@ On an installed unit: a line `AA_DECODER=fast` in `analogascention.env` on the r
 receiver; the receiver's log then says `aa: decoder: FAST`. Take the line out for the classic decoder. The menu's
 Sharpness, DMA detail and Noise reduction act on both, and both have the colour gate.
 
+The branch's test image (`0.1.0-beta7-fast1`, "The test image" below) has `/etc/analogascention.env` with that
+line: there the fast decoder is the default, and a line `AA_DECODER=classic` in `analogascention.env` on the
+recordings card gives the classic.
+
 Everything below was measured on 2026-12-10 on a Caddx Ascent VRX Pro (RK3568, 4 x Cortex-A55 at 1.992 GHz,
 performance governor), branch `fast20`.
 
@@ -790,7 +794,7 @@ catches the fault it is for (7 repairs in 26 tunes).
 Sound: the fast decoder makes its own now, see "Sound in the fast decoder" below.
 
 Not checkable here: an antenna covered or unplugged by hand (the forced changes above lower one antenna's gain;
-the signal stays strong), an NTSC camera live (NTSC: recordings only), the regular VRX and the goggles.
+the signal stays strong), the regular VRX and the goggles. (An NTSC camera: live since the evening, below.)
 
 A data point for slower devices, not the hardware itself: the VRX Pro held to 2 of its 4 cores and a lower clock,
 the fast decoder built for ARMv8.0 (`AAF_CFLAGS=-mcpu=cortex-a53`: the kernels a Cortex-A53 would run), live, from
@@ -880,6 +884,85 @@ change (two recordings).
 Not checked: a real sound subcarrier. The bench transmitter has none; everything above about the sound itself is
 the synthetic one.
 
+## An NTSC camera, live; pit mode's gain (2026-12-11, evening)
+
+The bench camera switched to NTSC by the owner. Everything here is measured on the VRX Pro, on the capture card
+where it says frames, both decoders in turn in the same build.
+
+The running fast decoder followed the change from PAL to NTSC by itself (262 lines, 59.8 fields a second, no
+restart). The picture has a magenta and green tint in low light under both decoders alike: the camera's.
+
+### What the sweep found: a signal that drops and stays low did not get its gain
+
+36 channels (the flight controller's table), on each one 3 s on the channel, then pit mode for 4 s and out again.
+Pit mode on this bench leaves a weak carrier, 7 to 12 dB C/N: a picture deep in noise is possible. In the first
+sweep (build 4cdf9a4) the classic showed that picture after about 2 s and the fast decoder mostly not at all:
+its NO SIGNAL panel was up in 24 of the 40 frames of pit mode (median; the classic 19), and the picture came back
+1.7 s after pit mode ended (the classic 0.8 s).
+
+Cause, from the status lines: the gain stayed 21 counts (22 dB) under what the weak carrier needed, the reads 4 or
+5 counts high, for as long as pit mode lasted. Two things held it there. After a lost lock the gain control is
+told "a fade" (so that it does not follow the receiver's noise up) for 5 s; the classic's watchdog frees its gain
+after 0.75 s. And the fade hold's detector, which compares each stretch with the running level, took the weak
+carrier for a fade again and again: a stretch that passed as clean ended one fade, the next began a new one, each
+with its second of "a fade" for the gain control and its rows kept from the tracker.
+
+The change (`aaf.c`): one fade lasts one hold time and no longer; its time runs from the first low stretch on,
+recoveries of under 50 ms included, and when it is up the level there is becomes the reference. The gain hold
+after a lost lock is 0.8 s (`FADE_GAIN_S`). Nothing else: all 111 recordings decode to the same checksum as
+before (3000 frames each), the pit-mode and fade recordings over their whole length with the hold at 1 s too,
+NEON = C = the build before on the box (t1, p5, j1).
+
+### The sweep again (build adc4b9f), 36 channels, both decoders
+
+| | Classic | Fast |
+|---|---|---|
+| Channels locked as NTSC | 36 (5780 at the repeat: the test's tune command had not arrived) | 36 |
+| On the channel: frames with the NO SIGNAL panel | 0 (but for that 5780) | 0 |
+| Pit mode, 40 frames: NO SIGNAL panel up, median (range) | 21 (0 - 40) | 7 (0 - 16) |
+| After pit mode: the picture back, median / longest | 0.1 s / 2.4 s | 0.1 s / 2.3 s |
+| Lock watchdog, sampling mode repaired | 1, 1 | 0, 0 |
+
+(The panel is read from the frames themselves, `py/sweep_an3.py` in the scratch tree: someone was in the camera's
+view, and the flight controller's OSD prints messages, so a comparison with a still scene does not work here.)
+In pit mode the fast decoder's picture at 10 dB C/N has more specks than the classic's, and on a channel where
+the classic shows NO SIGNAL (5865, 7 dB) it shows a picture in noise: the weak-signal section's findings, unchanged.
+
+### Every field, the antennas, a channel change, latency
+
+| | Classic | Fast |
+|---|---|---|
+| Every field for 2 minutes (720x480 at 59.8 a second, 7182 fields): fields with a row that stands out | 0 | 0 |
+| The same: lost pictures, dropped frames | 0, - | 0, 0 |
+| The radio made to change antenna (24 s, 241 frames): frames with such a row | 0 | 0 |
+| The antenna setting changed every 0.8 s (20 s, 211 frames): frames with such a row / rows in all | 14 / 62 | 14 / 27 |
+| A channel change to an empty channel and back: frames without the picture, of 121 | 41 | 42 |
+| Latency, row 180 on air -> field ready, two starts | 7.34 / 7.36 ms | 6.11 / 6.13 ms |
+| Latency, row 180 on air -> shown | 11.60 / 11.82 ms | 8.00 / 8.38 ms |
+
+(NTSC fields have no row 259; row 180 is 59 rows before the field's last, 3.75 ms on air: from the last row the
+fast decoder's field is ready after about 2.4 ms, as with PAL's 2.6 ms. These latency figures and the three rows
+above them are from the test image's own receiver binary, below.)
+
+## The test image (2026-12-11, evening)
+
+`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7-fast1.img.xz`: the 0.1.0-beta7 test image with the
+receiver of this branch (main's 0.1.0-beta7 merged in: documentation and the version; the code of beta7 was in
+the branch already), version `0.1.0-beta7-fast1`, commit 600bc8c, and `/etc/analogascention.env` with
+`AA_DECODER=fast` (the package's new `ANALOGASCENTION_TEST_ENV`, empty in a release). Made in the beta7 image's
+build tree with only the receiver's package built again: the kernel is the beta7 image's, byte for byte.
+
+- Offline (the beta7 image's checks, with the settings file and the kernel's identity added): 74 passed, 0 failed.
+  No PC name or personal string in the card image, its files or its kernel (0 hits).
+- On the bench unit, the image's own receiver binary (Buildroot's build, linked against the codec library)
+  started the product's way with the image's `analogascention-ctl` and a settings file as the image has it: it
+  says 0.1.0-beta7-fast1 and `decoder: FAST`, locks NTSC after 1.0 s, 0 dropped frames, records (8 s, 8 MB, in the
+  recordings list afterwards), and a recordings-card file with `AA_DECODER=classic` gives the classic. The figures in the
+  table above are this binary's.
+- Not done: the image written to a card and booted (the bench unit runs an older fpvOS from its own card; the
+  0.1.0-beta7 image was not booted before its release either). The application tests and the packaging script's
+  tests pass on the merged branch (0 failed; 455 passed, 0 failed).
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
@@ -892,7 +975,7 @@ the synthetic one.
 
 ## Not done
 
-- Sound in the fast decoder itself: with Audio on the classic decodes (above).
+- A real sound subcarrier: the fast decoder's sound was checked with a synthetic one (the bench VTX sends none).
 - The antennas with a real obstacle (one covered or unplugged): the test above lowers the gain, which changes the
   antenna the same way but leaves the signal itself strong. Needs a hand at the bench.
 
