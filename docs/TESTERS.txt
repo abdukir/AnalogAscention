@@ -1,34 +1,35 @@
-AnalogAscention 0.1.0-beta7 - test guide for pilots
+AnalogAscention 0.1.0-beta8 - test guide for pilots
 ===================================================
 
 WHAT THIS IS
-A beta of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta7 is 0.1.0-beta6 with one new thing:
-the receiver now picks the HDMI mode by itself, from what the screen says it can show (its EDID).
-- Screens that only take a few fixed refresh rates (AR glasses such as XREAL, Rokid, RayNeo, VITURE) stayed dark on
-  beta6, because the receiver sent 59.94 or 50 Hz. Now it sends a rate the screen lists: 120 Hz first (least delay),
-  then 90, then exactly 60 Hz.
-- Refresh Sync is now AUTO: it is only used where the screen says it can follow it. Monitors, TVs and capture cards
-  keep it, glasses do not. A card that had Refresh Sync ON (the old default) gets AUTO once; OFF stays OFF.
-- SIGNAL > OUTPUT > HDMI test (new): tries the modes that suit your screen, best first, 10 seconds each. Press OK
-  on one you can see to keep it. RIGHT skips to the next one, ESC stops. After the last one the old mode comes back
-  by itself.
-- SYSTEM > Screen (new): the screen's name, the mode in use and why, and whether Refresh Sync is on.
-- SYSTEM > Diagnostic capture now also saves the screen's EDID (without its serial number).
-Everything else is as in beta6.
+A beta of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta8 is 0.1.0-beta7 with a new decoder,
+the "fast decoder", as the default. It turns the radio's samples into the picture in one step, as they arrive.
+- The receiver needs about a fifth of the processor time it needed (57 to 66 % of the box's 400 % instead of about
+  337 %). In our runs it dropped no frames.
+- The picture is ready about 1 ms sooner, and reaches the screen 2 ms sooner or more.
+- After a channel change or leaving pit mode the picture comes back quickly (it could take 3 to 7 seconds).
+- Colours: pale, textured colours (grass, sky, skin) are no longer washed out on a strong signal. The price is a
+  little more colour on OSD letters and sharp edges.
+- The old decoder ("classic") is still there. To use it, put a text file named analogascention.env with the line
+      AA_DECODER=classic
+  into the card's recordings folder (the "dvr" drive in a PC) and start analog mode again. Delete the file to get
+  the fast decoder back.
+Everything else is as in beta7.
 
-How it was tested: on the PC with the full test suite, including 17 real EDIDs (13 AR glasses, 2 monitors, a Sony
-head-mounted display and our capture card), and on our own box with an HDMI capture card and a PAL camera. Strict
-screens were only simulated there, with their EDIDs. It has NOT been tried with real AR glasses yet: you are the
-first.
+How it was tested: on our own box with a PAL and an NTSC camera and an HDMI capture card: all 36 channels of bands
+A, B, E, F and R with pit mode on each, channel changes, antenna changes, 27 minutes without a dropped frame, and
+in flight by the project's owner with test images. This release's own build was checked on the PC (the full test
+suite, with new tests for the fast decoder); on the box the same decoder ran as a test image. It has NOT been run
+on the regular Ascent VRX or the goggles.
 
 INSTALL
-SD card image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta7.img.xz from
-https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta7 to a microSD card with balenaEtcher (the
+SD card image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta8.img.xz from
+https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta8 to a microSD card with balenaEtcher (the
 .img.xz as it is). Boot the box (it comes up in HD), then fpvOS's menu > RADIO > Analog Receiver. The switch takes
 about 15 to 20 seconds. SHA256SUMS-image on the release page lists the image's checksum.
-Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta7-fpvos-addon.tar.gz from the same page, installed
+Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta8-fpvos-addon.tar.gz from the same page, installed
 as docs/INSTALL.md says ("Add-on for an fpvOS card you already use").
-A card that had beta5 or beta6 keeps its settings, except Refresh Sync ON becomes AUTO once.
+A card that had beta5, beta6 or beta7 keeps its settings.
 
 BACK TO HD
 The receiver's menu: SYSTEM > Back to HD, OK twice. Or switch the box off and on. To leave the test image
@@ -41,25 +42,23 @@ air: it should not sit in the sun or in a closed bag while it runs.
 
 HOW TO USE THE MENU
 In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN for the rows, OK to change, OK to keep.
-"SIGNAL > OUTPUT > HDMI test" means: tab SIGNAL, section OUTPUT, row HDMI test.
+"SIGNAL > Audio" means: tab SIGNAL, row Audio.
 
 THE SETTINGS, AS THEY COME
-Leave them as they are unless a session below says otherwise. The ones that matter here, in SIGNAL > OUTPUT:
-Resolution AUTO, Refresh rate AUTO, Refresh Sync AUTO, Display TEAR-FREE. Everything else as in beta6 (Sample path
-DMA, Narrow filter AUTO, Fade hold 1 s, Audio OFF, USB video OFF).
+Leave them as they are unless a session below says otherwise: Sample path DMA, Narrow filter AUTO, Fade hold 1 s,
+Audio OFF, USB video OFF, and in SIGNAL > OUTPUT Resolution AUTO, Refresh rate AUTO, Refresh Sync AUTO, Display
+TEAR-FREE. The fast decoder works on the default Sample path DMA; other sample paths use the classic decoder.
 
 
 WHAT MATTERS MOST TO US
-1. AR glasses and other screens that stayed dark or flickered on beta6: do they show a picture now (H1, H2)?
-2. Your usual screen or goggles: is the picture as good and as quick as on beta6 (H1)?
-3. A normal flight with the defaults: anything worse than beta6 (F1)?
+1. A normal flight with the defaults: is anything worse than beta7 (F1)?
+2. The edge of range and pit mode: noise, specks, colour, how the picture comes back (W1, W2)?
+3. Channel changes and both antennas (C1, D1).
 
 WHAT TO SEND BACK
-- What SYSTEM > Screen says (a photo of the screen is fine).
-- A SYSTEM > Diagnostic capture taken with your screen or glasses plugged in: the .zip
-  (AnalogAscention_diag_<date>_<time>.zip) in the card's recordings folder (the "dvr" drive in a PC). Its edid.bin
-  tells us what your screen lists.
 - For a flight: the recording (.mp4) and the log with the same name ending in .csv.
+- A SYSTEM > Diagnostic capture taken while the problem shows: the .zip
+  (AnalogAscention_diag_<date>_<time>.zip) in the card's recordings folder (the "dvr" drive in a PC).
 - The answers in the reply template at the end, in a "Test report" issue:
   https://github.com/abdukir/AnalogAscention/issues/new/choose
   GitHub takes .zip files up to 25 MB; for recordings a link to a cloud folder is fine.
@@ -68,32 +67,43 @@ WHAT TO SEND BACK
 TEST SESSIONS
 -------------
 
-H1  Your screen with the defaults (on the bench, VTX on low power or pit mode)
-    Plug in the screen or glasses you fly with and switch to analog mode. Change nothing.
-    Note: does the picture show? Is it steady (no flicker, no tearing, no dark blinks)? What does SYSTEM > Screen
-    say? If you have more than one screen (glasses, a monitor, a TV, goggles), try each one.
-    Make one Diagnostic capture per screen.
-
-H2  HDMI test (if a screen stays dark, flickers or blinks)
-    SIGNAL > OUTPUT > HDMI test. It shows "HDMI test 1 of N" and tries one mode after another, 10 seconds each.
-    Press OK as soon as you see a steady picture: that mode is kept.
-    Note: which mode you kept (SYSTEM > Screen shows it), or that none worked. If the picture flickers in AUTO,
-    also try SIGNAL > OUTPUT > Refresh Sync OFF and say whether that helps.
-
-H3  Plugging in and out
-    With analog mode running, unplug the screen and plug it back in. Then swap to another screen if you have one.
-    Note: does the picture come back each time, in a mode that screen can show?
-
 F1  A normal flight (one battery, 3 to 5 minutes)
     Your usual quad, VTX, channel and route, with the defaults. Start recording (REC) before take-off.
-    Note: anything that looks worse than beta6 (picture, delay, drop-outs); the time in the recording.
+    Note: anything that looks worse or better than beta7 (picture, colour, delay, drop-outs); the time in the
+    recording.
+
+W1  The edge of range
+    Fly or walk the quad to where the picture gets noisy, and back.
+    Note: does the picture get noisy gradually (it should, never a grey flash)? Rows of dots or dashes? Does colour
+    stay? How quickly is the clean picture back? If you can, repeat it with the classic decoder (the file with
+    AA_DECODER=classic, see above) and say which one you would rather fly.
+
+W2  Pit mode (on the bench)
+    Put the VTX into pit mode and back a few times.
+    Note: is the picture back at once each time, whole (not split in the middle, not rolling)?
+
+C1  Channels
+    Change through the channels you use, also to one without a signal and back.
+    Note: how long each change takes; whether the picture ever sticks, or comes back split or rolling.
+
+D1  Antennas
+    While watching a good picture, cover one antenna with your hand, then the other.
+    Note: any glitch at the moment the box changes antenna.
+
+A1  Sound (only with a camera or VTX that has a microphone)
+    SIGNAL > Audio ON, with headphones or a screen with speakers on HDMI.
+    Note: can you hear the microphone? Hum, crackle, drop-outs? Does the picture change while Audio is on?
+
+H1  Your screen (only if it gave trouble before)
+    As in beta7: if a screen stays dark or flickers, SIGNAL > OUTPUT > HDMI test, and send what SYSTEM > Screen says.
 
 
 KNOWN ISSUES
-- Not yet tried with real AR glasses: only with their EDIDs on the PC.
+- At a weak signal the fast decoder still shows about twice as many small specks as the classic one.
+- With an NTSC camera whose colour crystal is off frequency, the hue can drift slightly towards the right edge.
 - Analog audio (SIGNAL > Audio) is experimental and OFF by default. It has not been heard from a real VTX's sound
   yet.
-- Some small specks remain in the picture at a medium to weak signal.
+- The automatic HDMI mode has not been tried with real AR glasses yet: only with their EDIDs on the PC.
 - USB video (SYSTEM > USB video) is experimental and OFF by default. Leave it OFF for flying.
 - Heat: from 70 degrees C a "HOT" mark shows top left. If "CPU 1104 MHz" shows too, frames are dropped until the
   box cools down. Give the box air.
@@ -101,11 +111,12 @@ KNOWN ISSUES
 
 REPLY TEMPLATE (copy, fill in, send with the files)
 ---------------------------------------------------
-Build: 0.1.0-beta7 (SYSTEM > About)   Test image or add-on:
-Screen or glasses (make and model):
-What SYSTEM > Screen says:
-H1: picture shown in AUTO: yes / no | steady: | other screens tried:
-H2 (if needed): mode kept, or none worked: | Refresh Sync OFF helped:
-H3: back after unplug / plug: | after swapping screens:
-F1: camera (NTSC or PAL), VTX: | worse than beta6, and when:
-Files attached (Diagnostic capture .zip per screen, recording + .csv):
+Build: 0.1.0-beta8 (SYSTEM > About)   Test image or add-on:
+Camera (NTSC or PAL), VTX, antennas:
+F1: worse or better than beta7, and when:
+W1: noisy picture at the edge: gradual / flashes | dots or dashes: | colour: | fast or classic preferred:
+W2: back from pit mode each time: | whole picture:
+C1: slowest channel change (seconds): | stuck, split or rolling:
+D1: glitch at an antenna change:
+A1 (if tried): sound heard: | noise: | picture changed:
+Files attached (recording + .csv, Diagnostic capture .zip):

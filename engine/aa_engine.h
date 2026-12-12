@@ -123,7 +123,8 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated);   /* the display's c
 /* Picture settings that live in the demodulator. */
 void aa_set_sharpness(int level);         /* 0 soft .. 3 flat .. 7 strong peaking (2) */
 void aa_set_dma_detail(int mode);         /* DMA wide: 0 as designed, 1 exact notch, 2 + interpolation loss compensated (0) */
-void aa_set_dma_chroma_gate(int lo, int hi); /* DMA wide: colour gate thresholds, hundredths (20, 35) */
+void aa_set_dma_chroma_gate(int lo, int hi); /* DMA wide: colour gate thresholds, hundredths, at every level */
+void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi); /* ... weak signal (20, 35), strong (5, 15) */
 /* Sound: the transmitter's FM sound subcarrier (a VTX with a microphone: 6.5 MHz as a rule, 6.0 MHz some), decoded on
  * Sample path DMA with the wide filter only (the narrow filter cuts it off; the standard path does not carry it).
  * aa_set_audio: the subcarrier in kHz (6500, 6000; steps of 100), 0 = off (the default: nothing of it runs and the

@@ -27,6 +27,7 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | in 0.1.0-beta5, experimental, off by default |
 | DVR | H.264 MP4 recording with the hardware encoder, playback on the box, reception log | stable (known issue: levels, see [limits](#safety-and-limits)) |
 | Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | beta (0.1.0-beta5), **the default** |
+| | **Fast decoder** for the DMA path: the frames decoded as they are read, on one thread, at about a fifth of the receiver's CPU time and with less delay ([docs/FAST.md](FAST.md)) | beta (0.1.0-beta8), **the default**; the classic decoder stays for the other stream modes and behind `AA_DECODER=classic` |
 | | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | beta (0.1.0-beta5), the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
 | | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; from 0.1.0-beta5 the automatic fallback and a menu choice |
 | | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | beta (0.1.0-beta5) |
@@ -185,8 +186,10 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta7**: some small specks remain at a medium to weak signal on the DMA path (from the FM
-  signal's own noise; far fewer than in the earlier candidates since radio image tb1 and the hole fix);
+- **Known issues in 0.1.0-beta8**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+  signal's own noise; the fast decoder, the default since 0.1.0-beta8, shows about twice as many there as the classic
+  one); the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
+  crystal is off frequency the hue drifts slightly along the line;
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
   bench with a PAL camera, not yet in flight; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
   (16 - 235) while tagged full range, so players crush blacks slightly; the radio has no watchdog of its own yet (a

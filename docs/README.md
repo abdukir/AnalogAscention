@@ -23,6 +23,7 @@ on recordings, or a model).
 | [DIVERSITY.md](DIVERSITY.md) | two-antenna reception: how the radio switches antennas, the schemes tried, measurements and simulations |
 | [COLOUR.md](COLOUR.md) | turning the demodulated composite signal into luma and colour (NTSC and PAL), the picture controls |
 | [LATENCY.md](LATENCY.md) | latency and CPU, stage by stage, with the measurement log behind every number |
+| [FAST.md](FAST.md) | the fast decoder, the default for the DMA path since 0.1.0-beta8: what it costs, its delay, how it was compared with the classic decoder, its tests |
 
 ## Building on it
 

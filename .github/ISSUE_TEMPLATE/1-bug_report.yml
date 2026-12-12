@@ -20,7 +20,7 @@ body:
     attributes:
       label: AnalogAscention version
       description: SYSTEM > About in the analog menu, or the release you downloaded.
-      placeholder: 0.1.0-beta7
+      placeholder: 0.1.0-beta8
     validations:
       required: true
   - type: dropdown

@@ -32,6 +32,8 @@ into fpvOS as a package. Until an fpvOS release includes it, you install it with
 - **NTSC and PAL in colour**, detected automatically.
 - **Two-antenna diversity**: the better antenna is chosen for every video line.
 - **About 20 ms median latency**, glass to glass.
+- **Light on the box**: the whole receiver uses about a sixth of the box's processor (the fast decoder, the default
+  since 0.1.0-beta8).
 - **HDMI output** at your screen's own resolution, 4:3, 16:9 or zoom. The receiver reads what your screen or AR
   glasses support and picks the mode with the least delay by itself.
 - **DVR**: H.264 recording to the SD card, with playback on the box.

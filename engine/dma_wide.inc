@@ -1734,19 +1734,27 @@ typedef float dmaw_f4 __attribute__((vector_size(16)));
 // 0.2, 0.35. It holds back the colour where the band's energy is not one tone: noise, and luma detail in the band. It
 // also takes colour from textured coloured surfaces (live36 chair: 21 % less than with 0.1, 0.25) and, on a weak
 // signal, from the burst before the picture (the burst's gain control then lifts the colour: 1.04 - 1.07 x at 6 - 8 dB).
-// ardsp_set_dma_chroma_gate / ARDSP_DMAW_GTH=lo,hi (hi <= lo: no gate). Read once a chunk by the workers (two floats,
-// relaxed: a change lands within a frame).
-static uint32_t dmaw_gka_u = 0x40d570a4u, dmaw_gkb_u = 0x3faac083u;   // (6.67f, 1.334f as bits: atomics on uint32)
-static void dmaw_gate_set(float lo, float hi) {
+// Two gates (2026-12-10, colorgate): the weak signal's (above, the noise is what it is for) below a video SNR of
+// ARDSP_CGCN, 11 dB (v3_cg_weak in ardsp.c, with the measurement that put it there), again above 12, and a lower one,
+// 0.05, 0.15, on a stronger signal. There the noise does not close the gate, but the textured, pale colours of a scene do: foliage,
+// dark tape rolls (box, C/N 20 dB, sync tip -0.8 MHz, the AFC's target below the LO): trees |C| 1.1 -> 5.4 (no gate
+// 6.8), a navy roll 7.0 -> 24.9 (27.0), grass 16.2 -> 21.6 (22.0); their hue as with no gate. The weak gate stays the
+// default's, bit for bit. ardsp_set_dma_chroma_gate / ARDSP_DMAW_GTH=lo,hi: one gate at every level (as before);
+// ardsp_set_dma_chroma_gates / ARDSP_DMAW_GTH=lo,hi,slo,shi: the weak and the strong one (hi <= lo: no gate). Read
+// once a chunk by the workers (two floats, relaxed: a change lands within a frame); the plan's cweak picks.
+static uint32_t dmaw_gka_u[2] = {0x40d570a4u, 0x41200000u}, dmaw_gkb_u[2] = {0x3faac083u, 0x3f000000u};   // ([0] weak 6.67f, 1.334f; [1] strong 10.0f, 0.5f: as bits, atomics on uint32)
+static void dmaw_gate_set(int strong, float lo, float hi) {
     float a = 6.67f, b = 1.334f; uint32_t ua, ub;
-    if (!(lo == 0.2f && hi == 0.35f)) { if (hi > lo) { a = 1.0f / (hi - lo); b = lo / (hi - lo); } else { a = 1e9f; b = 0; } }   // (the default: the old constants, bit for bit)
+    if (!(lo == 0.2f && hi == 0.35f)) { if (hi > lo) { a = 1.0f / (hi - lo); b = lo / (hi - lo); } else { a = 1e9f; b = 0; } }   // (0.2, 0.35: the old constants, bit for bit)
     memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
-    __atomic_store_n(&dmaw_gkb_u, ub, __ATOMIC_RELAXED); __atomic_store_n(&dmaw_gka_u, ua, __ATOMIC_RELAXED);
+    __atomic_store_n(&dmaw_gkb_u[strong], ub, __ATOMIC_RELAXED); __atomic_store_n(&dmaw_gka_u[strong], ua, __ATOMIC_RELAXED);
 }
 static void dmaw_gate_init(void) {
     static int done; if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
-    const char *e = getenv("ARDSP_DMAW_GTH"); float lo, hi;
-    if (e && sscanf(e, "%f,%f", &lo, &hi) == 2) dmaw_gate_set(lo, hi);
+    const char *e = getenv("ARDSP_DMAW_GTH"); float g[4];
+    const int k = e ? sscanf(e, "%f,%f,%f,%f", &g[0], &g[1], &g[2], &g[3]) : 0;
+    if (k == 4) { dmaw_gate_set(0, g[0], g[1]); dmaw_gate_set(1, g[2], g[3]); }
+    else if (k >= 2) { dmaw_gate_set(0, g[0], g[1]); dmaw_gate_set(1, g[0], g[1]); }
     __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
 }
 // (CW: blocks a window, 6 (24 natives, 1.07 us at 22.4 MS/s); the matched rate's 4 (16 natives, 0.97 us at 16.43): dmaw_work)
@@ -2464,7 +2472,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     // (units: luma a Q14 sum of g; the tracking value 32 vt + p (vt' - vt), less the half unit; chroma: y in 2 U, R and
     // I in y x 32000 / 32768, E in y^2 / 16, so the gate's ratio (R^2 + I^2) / (W E) takes 16 (32000 / 32768)^2)
     const float kvv = U / 16384.0f, kvt = U / 32.0f, aq = 32000.0f / 32768.0f, KG = 16.0f * aq * aq, Kc = 2.0f * U * gcomp / aq;
-    float ga_, gb_; { const uint32_t a_ = __atomic_load_n(&dmaw_gka_u, __ATOMIC_RELAXED), b_ = __atomic_load_n(&dmaw_gkb_u, __ATOMIC_RELAXED); memcpy(&ga_, &a_, 4); memcpy(&gb_, &b_, 4); }
+    float ga_, gb_; { const int gs_ = !pl->cweak; const uint32_t a_ = __atomic_load_n(&dmaw_gka_u[gs_], __ATOMIC_RELAXED), b_ = __atomic_load_n(&dmaw_gkb_u[gs_], __ATOMIC_RELAXED); memcpy(&ga_, &a_, 4); memcpy(&gb_, &b_, 4); }   // (the weak or the strong gate: pl->cweak)
     const int gdef_ = ga_ == 6.67f && gb_ == 1.334f;
     double cl[8], sl[8]; for (int l = 0; l < 8; l++) { cl[l] = cos(2 * M_PI * kf * l); sl[l] = sin(2 * M_PI * kf * l); }
     const int16_t rr = (int16_t)lrint(32767.0 * cos(16 * M_PI * kf)), ri = (int16_t)lrint(-32767.0 * sin(16 * M_PI * kf));

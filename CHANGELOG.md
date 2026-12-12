@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.1.0-beta8 (2026-12-12)
+
+A new decoder for the DMA stream, the fast decoder, is the default. It decodes the radio's frames as they are read,
+on one thread, where the classic decoder planned, searched and decoded on five. Measured on the bench box (VRX Pro,
+live PAL camera, the two decoders in turn): the whole receiver takes 57 to 66 % of the box's 400 % CPU instead of
+336 to 338 %, no frame is dropped, and a field is ready 4.4 ms after its last row was on air instead of 5.5 ms (the
+vblank that shows it: 6.3 ms median instead of 8.4 to 11.7 ms, by where the classic's display lock settles). The picture was compared on the HDMI capture card
+with a PAL and an NTSC camera. How everything was measured: docs/FAST.md.
+
+- **The fast decoder** (`engine/aaf.c`, `engine/aa_fast.c`) decodes stream mode 59 (Sample path DMA with its
+  diversity, the default path). Lock, colour, the picture settings, Sharpness, DMA detail, Noise reduction, Fade hold,
+  the colour gate, snow without a signal and the reception log work as before. The classic decoder is still in the
+  build: it decodes the other stream modes (the narrow filter, the other Diversity schemes, the Standard path), and a
+  line `AA_DECODER=classic` in `analogascention.env` on the recordings card (read at each start of the receiver)
+  gives it for mode 59 too. The receiver's log says which one runs (`aa: decoder: FAST` or `classic`).
+- What was checked on the bench, both decoders: all 36 channels of bands A, B, E, F and R with pit mode on each,
+  PAL and NTSC (all lock); a channel change (40 to 42 frames of 121 without the picture, classic 41); antenna
+  changes forced by the radio's gain (0 frames with a faulty row); 12 starts (locked within the first second);
+  27 minutes without a dropped frame or a lost picture. In NTSC pit mode the fast decoder shows NO SIGNAL in 7 of
+  40 frames where the classic shows it in 21. The owner flew the test images of the branch, also with an antenna
+  covered.
+- **Weak signal**: at 10 to 11 dB C/N the fast picture still has about twice the classic's single-field specks
+  (median 99 to 116 a field against 50 to 51). At the weakest pit-mode level neither decoder shows a picture.
+- **Colour gate, a second pair of thresholds on a strong signal** (by CapnBry, branch `colorgate`; both decoders).
+  The gate that keeps false colour off OSD letters and sharp edges also took pale, textured colours away on a strong
+  signal. Above 11 to 12 dB the thresholds are now 0.05 / 0.15 instead of 0.2 / 0.35: 91 to 92 % of the pale colours
+  are kept where 50 to 53 % were (two recordings), at the price of more colour on letters and edges (3.4 to 4.3
+  levels from 1.1 to 1.5; without a gate 6.9 to 7.3). Below that the gate is as before. Lab command
+  `dmagate LO HI [SLO SHI]`. Measured on recordings; not yet looked at on the capture card.
+- **Engine fixes that help both decoders**: after a channel change or leaving pit mode the picture could take 3 to
+  7 s to come back (the slow watchdog was needed in 4 of 40 channel changes, now in none); the radio's sampling
+  mode is repaired within about 40 ms when the switch after a tune fails; the gain control was fed the wrong
+  antenna's amplitude; the classic's worker threads no longer wake every 2 ms while they are not used.
+- **Sound** (SIGNAL > Audio, experimental, off by default): the fast decoder makes its own block sums for the sound
+  reader (25 us a frame more when on, nothing when off). Checked with a synthetic subcarrier only (23.9 to 40.9 dB
+  on eight recordings, the classic 9.7 to 38.0 dB); still not heard from a real VTX's sound. `AA_FAST_AUDIO=0`
+  hands the frames to the classic while Audio is on, as the test images did at first.
+- **Tests**: `make fasttest` runs the fast decoder against a synthetic camera, transmitter and radio stream (22
+  cases: lock, the standard, levels, colour against BT.601, geometry, stretched reads, units without a time stamp,
+  antenna changes, weak and no signal, a drop-out, a change of standard, the picture settings, sound, and how soon
+  a row comes out); `make fasttest-a64` proves the NEON kernels against the plain C reference byte for byte under
+  qemu. Both run in CI.
+- Not done: the regular Ascent VRX and the goggles (not run there); 20 times less decoder time, the aim, is not
+  reached (6 to 10 times on the decoder, 5 to 6 on the whole receiver); with an NTSC camera whose subcarrier is off
+  frequency the hue drifts along the line (1.9 degrees at the right edge for 100 Hz).
+- Not verified on the bench box: this release's own binary (the box was not connected when the decoder became the
+  default; the same decoder ran there as the test image 0.1.0-beta7-fast2 with `AA_DECODER=fast`).
+
+The beta8 test guide (docs/TESTERS.txt): fly as usual and say what is worse or better than beta7; at the edge of
+range and in pit mode compare with the classic decoder (`AA_DECODER=classic`); try your channels, both antennas, and
+a camera with a microphone if you have one.
+
 ## 0.1.0-beta7 (2026-12-10)
 
 HDMI screens that only take certain modes (AR glasses) get a picture without costing anyone delay: the receiver
