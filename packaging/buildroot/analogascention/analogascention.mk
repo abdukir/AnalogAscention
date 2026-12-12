@@ -18,7 +18,7 @@
 # ANALOGASCENTION_OVERRIDE_SRCDIR=/path/to/AnalogAscention (in local.mk or on the
 # make command line); run firmware/build.sh in that checkout first, so that it
 # holds firmware/analogascention.img.
-ANALOGASCENTION_VERSION ?= 0.1.0-beta7
+ANALOGASCENTION_VERSION ?= 0.1.0-beta8
 ANALOGASCENTION_SITE ?= https://github.com/abdukir/AnalogAscention/releases/download/v$(ANALOGASCENTION_VERSION)
 ANALOGASCENTION_LICENSE = GPL-3.0-or-later, GPL-2.0-or-later (radio link client), OFL-1.1 (font), MIT or Public Domain (stb_truetype)
 ANALOGASCENTION_LICENSE_FILES = LICENSE ui/font/OFL-ChakraPetch.txt ui/third_party/LICENSE-stb.txt
@@ -92,14 +92,21 @@ endef
 # line), becomes /etc/analogascention.env, which analogascention-ctl reads at
 # each start of the receiver, before the same file on the recordings card: a
 # line there still decides. Empty (the default, and what a release has): no
-# such file. (The fast20 test images had AA_DECODER=fast here; the fast decoder
-# is the default since 0.1.0-beta8, AA_DECODER=classic gives the other.)
+# such file, and one left in the target directory by an earlier build with test
+# settings is taken out (Buildroot does not clean the target directory between
+# builds: the first 0.1.0-beta8 image had the fast20 test image's file). (The
+# fast20 test images had AA_DECODER=fast here; the fast decoder is the default
+# since 0.1.0-beta8, AA_DECODER=classic gives the other.)
 ifneq ($(strip $(ANALOGASCENTION_TEST_ENV)),)
 define ANALOGASCENTION_INSTALL_TEST_ENV
 	printf '%s\n' $(ANALOGASCENTION_TEST_ENV) > $(TARGET_DIR)/etc/analogascention.env
 endef
-ANALOGASCENTION_POST_INSTALL_TARGET_HOOKS += ANALOGASCENTION_INSTALL_TEST_ENV
+else
+define ANALOGASCENTION_INSTALL_TEST_ENV
+	rm -f $(TARGET_DIR)/etc/analogascention.env
+endef
 endif
+ANALOGASCENTION_POST_INSTALL_TARGET_HOOKS += ANALOGASCENTION_INSTALL_TEST_ENV
 
 # Start-up mode (the receiver's "Start-up: REMEMBER"): after S60ar8030 and
 # S70kestrel, see the script.

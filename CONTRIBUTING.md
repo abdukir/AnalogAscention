@@ -7,7 +7,7 @@ from other units and other boards are as welcome as code.
 
 | Branch | What it holds |
 |---|---|
-| `main` | released code only. Every commit on `main` is a release and has a tag (`v0.1.0-beta7`). |
+| `main` | released code only. Every commit on `main` is a release and has a tag (`v0.1.0-beta8`). |
 | `develop` | the next release. All new work is merged here first. |
 | `feature/<name>`, `fix/<name>` | one change each, started from `develop`. |
 | `release/<version>` | made from `develop` when a release is prepared (version, changelog, release tests), then merged into `main` and back into `develop`. |
