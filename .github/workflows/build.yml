@@ -14,13 +14,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross busybox
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross busybox qemu-user-static
       - name: Menu library test (also compiles the library for aarch64)
         run: bash ui/build.sh build/ui-out
       - name: Replay tool (x86-64)
         run: make tools
       - name: Display mode choice and display lock (x86-64)
         run: make apptest
+      - name: Fast decoder against a synthetic radio stream (x86-64)
+        run: make fasttest
+      - name: Fast decoder, NEON kernels against the C reference (aarch64 under qemu)
+        run: make fasttest-a64
       - name: fpvOS scripts against a fake fpvOS
         run: |
           bash packaging/fpvos/desktest.sh ash

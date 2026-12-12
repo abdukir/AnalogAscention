@@ -1413,7 +1413,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     }
     {   // reception options: as v3
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
-        d->lowsnr_now = weak;
+        d->lowsnr_now = weak; pl->cweak = v3_cg_weak(d);          // (the DMA wide colour gate: the weak one below its own level)
         pl->cr = v3_cr >= 0 ? v3_cr : 3;
         static float ncr_rip = -1;
         if (ncr_rip < 0) ncr_rip = (float)pow(10.0, -((getenv("ARDSP_NCR_CN") ? atof(getenv("ARDSP_NCR_CN")) : 10.5) + 3.0) / 20.0);

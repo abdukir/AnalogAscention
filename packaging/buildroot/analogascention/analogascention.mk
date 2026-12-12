@@ -87,6 +87,20 @@ define ANALOGASCENTION_INSTALL_TARGET_CMDS
 	fi
 endef
 
+# A test image can ship test settings for the receiver (docs/TESTERS.txt):
+# ANALOGASCENTION_TEST_ENV, NAME=VALUE words (in local.mk or on the make command
+# line), becomes /etc/analogascention.env, which analogascention-ctl reads at
+# each start of the receiver, before the same file on the recordings card: a
+# line there still decides. Empty (the default, and what a release has): no
+# such file. (The fast20 test images had AA_DECODER=fast here; the fast decoder
+# is the default since 0.1.0-beta8, AA_DECODER=classic gives the other.)
+ifneq ($(strip $(ANALOGASCENTION_TEST_ENV)),)
+define ANALOGASCENTION_INSTALL_TEST_ENV
+	printf '%s\n' $(ANALOGASCENTION_TEST_ENV) > $(TARGET_DIR)/etc/analogascention.env
+endef
+ANALOGASCENTION_POST_INSTALL_TARGET_HOOKS += ANALOGASCENTION_INSTALL_TEST_ENV
+endif
+
 # Start-up mode (the receiver's "Start-up: REMEMBER"): after S60ar8030 and
 # S70kestrel, see the script.
 define ANALOGASCENTION_INSTALL_INIT_SYSV

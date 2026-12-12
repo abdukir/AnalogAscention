@@ -1613,7 +1613,11 @@ static void cmd_if_asked(void) {
         fprintf(stderr, "app: audio %d kHz %+.1f kHz, %s (spread %.2f, ~%.0f kHz deviation), engine samples %llu; player: played %llu, ran dry %llu, dropped %llu, buffer %.1f ms, trim %+.0f ppm\n",
                 ai.khz, ai.off_khz, ai.playing ? "subcarrier found" : "no subcarrier", ai.spread, ai.dev_khz, (unsigned long long)ai.samples, pl_, dry_, drp_, lead_, trim_);
     }
-    else if (sscanf(ln, "dmagate %d %d", &a, &b) == 2) { aa_set_dma_chroma_gate(a, b); fprintf(stderr, "app: DMA colour gate %d %d\n", a, b); }
+    else if (strncmp(ln, "dmagate ", 8) == 0) {   // dmagate LO HI: one gate at every level; dmagate LO HI SLO SHI: weak, strong
+        int g[4]; const int k = sscanf(ln + 8, "%d %d %d %d", &g[0], &g[1], &g[2], &g[3]);
+        if (k == 4) { aa_set_dma_chroma_gates(g[0], g[1], g[2], g[3]); fprintf(stderr, "app: DMA colour gate weak %d %d, strong %d %d\n", g[0], g[1], g[2], g[3]); }
+        else if (k >= 2) { aa_set_dma_chroma_gate(g[0], g[1]); fprintf(stderr, "app: DMA colour gate %d %d (weak and strong)\n", g[0], g[1]); }
+    }
     else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }
     else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
     else if (sscanf(ln, "trk %d", &a) == 1) { aa_set_dma_track(a); fprintf(stderr, "app: DMA tracking filter %d\n", a); }

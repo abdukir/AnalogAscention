@@ -135,7 +135,7 @@ typedef struct {
 // a stream's start: what the plan's watchdog does (reads and no sample kept for ~0.5 s); the engine's too.
 void ardsp_dma_restart(ardsp_tbd_t *tb);
 typedef struct {
-    int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
+    int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg, cweak;   // (cweak: v3_cg_weak, the colour gate's choice)
     int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
@@ -167,6 +167,8 @@ void ardsp_audio_done(const ardsp_dplan_t *pl);
 int ardsp_audio_read(int16_t *pcm, int max);
 void ardsp_audio_trim(double ppm);
 void ardsp_audio_stat(ardsp_audio_stat_t *s);
+void ardsp_audio_ext_rate(double hz, double k);     // (another decoder's blocks: dma_audio.inc)
+void ardsp_audio_ext(int64_t blk, int32_t re, int32_t im);
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
 // buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work: the same buffers, unchanged in
@@ -276,7 +278,8 @@ void ardsp_set_standard(ardsp_t *d, int mode);
 #define ARDSP_SHARP_LEVELS 8
 void ardsp_set_sharpness(ardsp_t *d, int level);
 void ardsp_set_dma_detail(ardsp_t *d, int mode);              // DMA wide only: the luma taps (dma_wide.inc dmaw_lshape): 0 as designed (default)
-void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi);   // DMA wide only: the colour gate's thresholds in hundredths (20, 35)
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi);   // DMA wide only: the colour gate's thresholds in hundredths, one gate at every level
+void ardsp_set_dma_chroma_gates(ardsp_t *d, int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15)
 void ardsp_set_dma_native(double tn);                         // DMA wide only: the tap's native period in radio cycles at the matched rate (the engine
                                                               // wrote BB+0x20c, AA_DMA_RATE); 0: the default 22.4 MS/s. Before the stream starts
 double ardsp_dma_native(void);                                // (the period set, 0 for the default)
