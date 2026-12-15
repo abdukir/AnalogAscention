@@ -331,8 +331,15 @@ image, its patch and its checksum are unchanged. (The image before chained units
   both clock words hold this image's boot values; a dead man (the host renews it; at its end the stream stops and
   the clock goes back); the clock goes back at every stop of mode 61, at any other STREAM request and on error,
   always after the DMA channels are off. The only clock words written: 0x14001101, 0x94001101, 0x12001101.
-- **The rate word and the filter taps stay host POKEs** (BB+0x20c = 0x30000000: native 20.0 MS/s; the taps w20a);
-  `engine/aa_fusion.c` writes them with the radio's read-back and puts the radio's own back at the end.
+- **The rate word is not used** (bench 2026-12-16, VTX on, `dmafuse/BENCH.md`): BB+0x20c = 0x30000000 does not make
+  a 20.0 MS/s native stream. With the real signal the pairs show a ~22.7 MS/s timebase with irregular ~2-sample
+  skips (inner step 0.88), also in the lab's own order (periodic sweep step, the rate POKE with its held restart,
+  aaprec -W): the word thins the 22.4 MS/s-grid stream instead of resampling it. Not a latch. The earlier
+  "every native sample read once" result came from the x7 duplicate test, which cannot tell the two apart. The
+  pair stream runs at the radio's own rate word (0x276db6dc) and its own taps. At the default rate the reads beat
+  cleanly against the 22.4 MS/s grid: one skip every 8.18 reads, deterministic. No radio change was needed.
+  `engine/aa_fusion.c` can still write the rate word and the taps w20a (AA_FUSION_RATE / AA_FUSION_TAPS), with
+  the radio's read-back, and puts the radio's own back at the end.
 - **Checked offline**: `make fusiontest` (the radio code against a simulated DMA controller, clock block and USB
   queue; the host side against a simulated radio); `dmafuse/clkscan.py` on the image's disassembly (clock-block
   stores only in `ar_fu_ck_up` / `ar_fu_ck_down` with the three words, and stock boot code; no BB store by the new

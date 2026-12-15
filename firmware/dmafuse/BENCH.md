@@ -57,3 +57,19 @@ For a decoder that needs the pairing, the measured choice is no chaining (op 10 
 A chain length of 3-4 (op 10 a [15:8]) would keep |o| <= 8 in > 99.9 % of units [inferred from the measured steps]
 with ~0.6 % gap, but its chained units are only ~90 % right. Not yet run: chain lengths, policies with the counter
 source, the end-stamp rule for probe-tail units (order_conf 0 for them).
+
+## The rate word 0x20c = 0x30000000 is not used (bench 2026-12-16, VTX on)
+
+[measured, coordinator's session]
+- **Not a native-rate change.** With a real signal, the pair data at 0x30000000 show a ~22.7 MS/s timebase with
+  irregular ~2-sample skips (inner step 0.88), although the header's rate word reads 0x30000000.
+- **Not an engine or latch effect.** The same happens in the lab's own order: the ordinary periodic sweep step, the
+  rate POKE with its held restart, aaprec -W. The word thins the 22.4 MS/s-grid stream instead of resampling it.
+- **Not visible in the earlier tests.** F3, F6 and g2 ran with the noise floor or the counter source. The earlier
+  "every native sample read once" (lab mr2) rests on the x7 duplicate test, which cannot tell resampling from thinning.
+- **The default rate word (0x276db6dc) gives a clean, deterministic beat** against the reads: one skip every
+  8.18 reads.
+- **Decision:** the pair stream moves to the radio's own rate word and taps. No radio change is needed: the image
+  never writes 0x20c or the taps.
+- **Open:** the engine (`engine/aa_fusion.c`) still writes 0x30000000 and w20a by default. AA_FUSION_RATE=0
+  AA_FUSION_TAPS=0 turns both off.
