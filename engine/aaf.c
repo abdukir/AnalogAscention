@@ -159,6 +159,7 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
+    int chk_due;   // (the check every CHECK units: its turn, or one asked for, waits for a unit without a count of its own)
     int drift, dr_dir, dr_P; uint32_t dr_last;   // (the read phase's drift looked for on a unit's tail every drift units: AAF_DRIFT; 0 only every CHECK units, as before. dr_*: its steps' way and spacing, so as to look only where the next is due)
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
@@ -3127,15 +3128,22 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         if (dv) { d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0); if (fine) d->st.tl_drift++; if (K >= 7) d->st.tl_slip++; }
         C = K >= 7 ? 0 : K; known = 1; tailk = 1;
     }
-    if (live && known && C == 0 && !d->tl_carry && (d->ucount % CHECK) == CHECK - 1) {
+    // The check needs a unit with no count of its own, so a turn that lands on one waits for the next unit that can
+    // have it. Units with a carried count or an odd stamp can leave the phase a whole sample off: they ask for a check too.
+    if ((d->ucount % CHECK) == CHECK - 1 || d->tl_carry || un->r != nx->r) d->chk_due = 1;
+    if (live && known && C == 0 && !d->tl_carry && d->chk_due) {
+        d->chk_due = 0;
         // the phase against its neighbours (a slow drift of the two clocks) and against a jump missed or made up
         static const int cand[9] = {0, -1, 1, -2, 2, -14, 14, -28, 28};
         EV(); int bc = 0, bi = 0, c0 = 0, dv = 0;
         for (int i = 0; i < 9; i++) { const int c = tl_cost(d, d->tl_v + cand[i]); if (!i) c0 = bc = c; else if (c < bc) { bc = c; bi = i; } }
-        if (bi && bc + (bi < 5 ? 300 : 3000) < c0) {
+        // (a check out of its turn comes mostly on a weak signal, so it needs evidence above the noise to move the phase)
+        const int extra = (d->ucount % CHECK) != CHECK - 1;
+        const int th1 = extra && c0 / 128 > 300 ? c0 / 128 : 300, thj = extra && c0 / 16 > 3000 ? c0 / 16 : 3000;
+        if (bi && bc + (bi < 5 ? th1 : thj) < c0) {
             dv = bi < 5 ? (cand[bi] > 0 ? 1 : -1) : cand[bi];
             if (bi < 5) { d->st.tl_drift++; drift_seen(d, dv); } else d->st.tl_slip++;
-        } else if (c0 > 2015 * 100 && (d->ucount / CHECK) % 16 == 15) {   // (nothing fits: is there a better phase at all?)
+        } else if (!extra && c0 > 2015 * 100 && (d->ucount / CHECK) % 16 == 15) {   // (nothing fits: is there a better phase at all?)
             int ca; const int va = tl_acquire(d, &ca);
             if (ca + 6000 < c0) { dv = (va - d->tl_v + 125) % 125; if (dv > 62) dv -= 125; d->st.tl_slip++; }
         }
@@ -3158,7 +3166,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // 0.53 -> 0.24). Looked at everywhere its price on the box was 86 -> 96 us a frame (every unit: 104 and no
     // better; every fourth: 92, but the worst field 12); where the next step is due (drift_due), 86 -> 87 (long1,
     // 6.5 s: 3144 tails looked at for 21 987, the same picture).
-    else if (live && d->vlock && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
+    else if (live && known && C == 0 && !d->tl_carry && drift_due(d)) {
         d->st.tl_drscr++;
         if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }
         int32_t tc[3] = {0, 0, 0}, c1;
@@ -3170,7 +3178,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         if (tc[0] + 40 < tc[1] || tc[2] + 40 < tc[1]) {
             EV(); d->st.tl_drchk++;
             const int c0 = tl_cost(d, d->tl_v), cm = tl_cost(d, d->tl_v - 1), cp = tl_cost(d, d->tl_v + 1);
-            dv = cm + 300 < c0 && cm <= cp ? -1 : cp + 300 < c0 && cp < cm ? 1 : 0;
+            const int th = c0 / 128 > 300 ? c0 / 128 : 300;
+            dv = cm + th < c0 && cm <= cp ? -1 : cp + th < c0 && cp < cm ? 1 : 0;
         }
         if (dv) {
             d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); d->st.tl_drift++; drift_seen(d, dv);
