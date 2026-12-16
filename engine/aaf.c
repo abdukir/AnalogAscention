@@ -140,6 +140,9 @@ struct aaf {
     aaf_picture_t pic; int pic_dirty, pic_pal, colour, sharp, detail, half;
     double black_g, span_g, ygain, ybias; float cg_u, cg_v, off_u, off_v, hue_t;
     uint16_t kn_w1, kn_w2; int16_t kn_c1, kn_c2; int lut_on; uint8_t lut[256];
+    // the level colour fix (levelfix, NTSC; lf_row): the levels of the line drawn last as frequencies (black, MHz per
+    // output level, the burst's blanking), those the table was made for, the table per output byte (Q12)
+    int lf_on; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
     int tab_pal, tab_colour, tab_sharp, tab_detail;
     // colour
@@ -1128,7 +1131,52 @@ static void pic_apply(aaf_t *d) {
     d->cg_u = (float)(-cg / (1.772 * 0.492111)); d->cg_v = (float)(-cg / (1.402 * 0.877283));
     d->hue_t = d->pal ? 0.0f : (float)(uh / 360.0);
     d->off_u = 0.30f * (float)ut + 0.20f * (float)un; d->off_v = -0.26f * (float)ut + 0.25f * (float)un;
+    d->lf_on = p->levelfix != 0 && !d->pal; d->lf_tm = 0;       // (the table is made again for the new curve)
     d->pic_dirty = 0; d->pic_pal = d->pal;
+}
+// The level colour fix (NTSC). The radio's gain and phase for the colour subcarrier depend on the carrier's frequency
+// against the LO, which the picture's level moves by several MHz, so bright colours come out turned and scaled
+// against the burst's (yellow as orange, green as pink). The table is that error, G(f), on a grid of frequencies;
+// each cell's colour is divided by G(f) / G(f_burst), f taken from its pixels' levels.
+#define LF_N 38
+#define LF_F0 (-1.6)                    // MHz from the LO of the first point; the points 0.2 MHz apart, downwards
+static const float lf_rot[LF_N] = {5.4f, 5.1f, 4.7f, 3.8f, 2.3f, -0.0f, -2.8f, -4.4f, -2.9f, 4.6f, 20.1f, 34.5f, 43.9f, 48.3f, 49.0f, 47.9f, 46.0f, 44.1f, 43.0f, 42.1f, 40.4f, 37.4f, 33.5f, 28.1f, 22.4f, 16.5f, 10.7f, 4.9f, -0.9f, -6.7f, -12.5f, -18.3f, -24.1f, -29.9f, -35.7f, -41.5f, -47.3f, -53.1f};   // turn, degrees
+static const float lf_gain[LF_N] = {0.712f, 0.767f, 0.825f, 0.883f, 0.939f, 1.000f, 1.086f, 1.188f, 1.373f, 1.660f, 1.909f, 1.941f, 1.780f, 1.604f, 1.471f, 1.387f, 1.355f, 1.375f, 1.415f, 1.461f, 1.512f, 1.549f, 1.581f, 1.621f, 1.664f, 1.708f, 1.753f, 1.800f, 1.847f, 1.896f, 1.946f, 1.998f, 2.050f, 2.105f, 2.160f, 2.217f, 2.276f, 2.336f};
+static double lf_eval(double f, double *g) {
+    double x = (LF_F0 - f) / 0.2; x = x < 0 ? 0 : x > LF_N - 1 ? LF_N - 1 : x;
+    int i = (int)x; if (i > LF_N - 2) i = LF_N - 2; const double u = x - i;
+    *g = lf_gain[i] + u * (lf_gain[i + 1] - lf_gain[i]);
+    return (lf_rot[i] + u * (lf_rot[i + 1] - lf_rot[i])) * (M_PI / 180.0);
+}
+static void lf_build(aaf_t *d) {
+    double g0; const double r0 = lf_eval(d->lf_fb, &g0);
+    // (U and V as sent: V is made smaller by cg_v / cg_u, so a turn of the subcarrier is a turn of (Cb, Cr / r))
+    const double r = fabs((double)d->cg_v / (double)(fabsf(d->cg_u) > 1e-6f ? d->cg_u : -1e-6f)), w1 = d->kn_w1, w2 = d->kn_w2;
+    const double c1 = d->kn_c1 / 32768.0, c2 = d->kn_c2 / 32768.0, a1 = 1 - c1, a2 = 1 - c1 - c2 > 0.02 ? 1 - c1 - c2 : 0.02;
+    for (int b = 0; b < 256; b++) {
+        double o = b;
+        if (d->lut_on) { int lo = 0, hi = 255; while (lo < 255 && d->lut[lo + 1] <= b) lo++; while (hi > 0 && d->lut[hi - 1] >= b) hi--; o = 0.5 * (lo + hi); }
+        const double v = 32.0 * o + 16.0, h1 = w1, h2 = w2 - c1 * (w2 - w1);    // (the knee undone: its two corners as drawn)
+        const double vi = v <= h1 ? v : v <= h2 || w2 <= w1 ? w1 + (v - h1) / a1 : w2 + (v - h2) / a2;
+        double g; const double rot = lf_eval((double)d->lf_fblk - vi / 32.0 * (double)d->lf_mpl, &g) - r0;
+        g /= g0; g = g < 0.25 ? 0.25 : g > 4.0 ? 4.0 : g;
+        d->lf_c[b] = (int16_t)lrint(4096.0 * g * cos(rot)); d->lf_s1[b] = (int16_t)lrint(4096.0 * g * sin(rot) / r); d->lf_s2[b] = (int16_t)lrint(4096.0 * g * sin(rot) * r);
+    }
+    d->lf_tb = d->lf_fblk; d->lf_tm = d->lf_mpl; d->lf_tfb = d->lf_fb;
+}
+// A row's colour, the table's mean over each cell's four pixels divided out (around the colour's zero, ou / ov)
+static void lf_row(aaf_t *d, int row, uint8_t *pc, int ou, int ov) {
+    if (!(d->lf_mpl > 0)) return;
+    if (fabsf(d->lf_fblk - d->lf_tb) > 0.03f || fabsf(d->lf_mpl - d->lf_tm) > 0.01f * d->lf_mpl || fabsf(d->lf_fb - d->lf_tfb) > 0.03f) lf_build(d);
+    const uint8_t *y = d->field[row];
+    for (int i = 0; i < NC; i++) {
+        const uint8_t *p = y + 4 * i;
+        const int32_t C = d->lf_c[p[0]] + d->lf_c[p[1]] + d->lf_c[p[2]] + d->lf_c[p[3]], S1 = d->lf_s1[p[0]] + d->lf_s1[p[1]] + d->lf_s1[p[2]] + d->lf_s1[p[3]];
+        const int32_t S2 = d->lf_s2[p[0]] + d->lf_s2[p[1]] + d->lf_s2[p[2]] + d->lf_s2[p[3]], u = pc[4 * i] - ou, v = pc[4 * i + 1] - ov;
+        int nu = ((C * u - S1 * v + 8192) >> 14) + ou, nv = ((S2 * u + C * v + 8192) >> 14) + ov;
+        nu = nu < 0 ? 0 : nu > 255 ? 255 : nu; nv = nv < 0 ? 0 : nv > 255 ? 255 : nv;
+        pc[4 * i] = pc[4 * i + 2] = (uint8_t)nu; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)nv;
+    }
 }
 // The line filters, made for the standard, colour on / off and the sharpness.
 // Luma: a pixel is 9/8 slot; pixel j of a burst at grid position ph lies PC0 + 9/8 (j + ph / 8) slots after the
@@ -1756,6 +1804,7 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
     }
     if (!fresh) d->cnz += (16 * nsum / NC - d->cnz) / 32;       // (the cells' usual change, levels x 16)
+    if (d->lf_on && !d->pal) lf_row(d, row, pc, ou, ov);
 }
 
 // ---------------------------------------------------------------- tracker
@@ -2405,6 +2454,8 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         int sh = 0; while (sh < 8 && 383.0 / K * (double)(2 << sh) <= 32767.0) sh++;
         const double gq = K * 32.0 / (double)(1 << sh) * 32768.0;
         d->ln_black = sat16((int64_t)lrint(black)); d->ln_sh = (int16_t)sh; d->ln_gain = (int16_t)(gq > 32767.0 ? 32767 : lrint(gq));
+        // (for the level colour fix: an output level o lies at lf_fblk - o lf_mpl MHz, the burst at lf_fb)
+        d->lf_fblk = (float)(KF * ((double)d->Bv - d->black_g * gd + (d->ybias + 0.5) / K)); d->lf_mpl = (float)(KF / K); d->lf_fb = (float)(KF * d->Bv);
     }
     chroma_begin(d, n0, row);
     if (held) d->ln_cuse = 0;                                    // (nor is its colour the next line's partner)
