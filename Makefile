@@ -10,6 +10,8 @@
 #   make whooptest       a tester's whoops (no clamp, sync pre-shoot): lock, no fades, vertical, picture flag (skipped without them)
 #   make acqbench        time to picture after each kind of event (cold start, retune, fade, VTX on, channel away and back)
 #   make acqtest         the same against its regression limits (strong signal)
+#   make fusiontest      the two-antenna pair stream (test setting AA_FUSION_STREAM): the radio code of
+#                        firmware/dmafuse against a simulated DMA controller and clock, and the engine's side
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -17,16 +19,16 @@ HOSTCC  ?= gcc
 BOARD   ?= ascent_vrx_pro
 VERSION := $(shell cat VERSION)
 CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
-DEFS    := -DAA_VERSION=\"$(VERSION)\" -DAA_FAST
+DEFS    := -DAA_VERSION=\"$(VERSION)\" -DAA_FAST -DAA_FUSION
 
-ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c engine/aa_fast.c
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c engine/aa_fast.c engine/aa_fusion.c
 # The lean decoder (engine/aaf.c, chosen with AA_DECODER=fast) is built on its own: its reference arithmetic models
 # the CPU's half-precision floats exactly and must not be compiled with -ffast-math.
 AAF_OBJ := build/aaf.o
 AAF_CFLAGS ?= -O3 -mcpu=cortex-a55 -Wall
 ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
-APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/lowmargin.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
+APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/lowmargin.c app/fusionsel.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
 
 # Recording and playback use the box's hardware codec (Rockchip MPP). Give its headers and library to build them
 # in (the application is then linked dynamically); without, the application is static and has no DVR. The 2D engine
@@ -42,11 +44,11 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h app/fusionsel.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
 
-$(AAF_OBJ): engine/aaf.c engine/aaf.h
+$(AAF_OBJ): engine/aaf.c engine/aaf.h engine/aaf_pairs.inc
 	@mkdir -p build
 	$(CC) $(AAF_CFLAGS) -c -o $@ engine/aaf.c
 
@@ -71,10 +73,13 @@ test:
 # engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures), and the
 # narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c), fields without
 # signal in every Without signal mode (engine/tests/nosignal_test.c: the engine watchdog ends a run with none for 5 s),
-# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), and USB video's picture
+# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), the carrier placement
+# (AA_PLACE, engine/tests/place_test.c: the same model with the picture's brightness steps and field tilt), and USB video's picture
 # conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip), the Display by the screen (app/tests/byscreen_test.c:
 # LOW DELAY where Refresh Sync runs at the camera's rate, whole fields elsewhere, a menu choice kept) and LOW DELAY's
-# margin (app/tests/lowmargin_test.c: what may enter it, its window)
+# margin (app/tests/lowmargin_test.c: what may enter it, its window), SIGNAL > Antennas (app/tests/fusionsel_test.c: the
+# row, a step's restart, the exit to today's path) (the mode switch's side:
+# packaging/fpvos/desktest_fusion.sh, by hand as desktest.sh)
 apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c app/edid.c -lm && build/modepick_test
@@ -82,27 +87,67 @@ apptest:
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
 	$(HOSTCC) -O2 -Wall -Wextra -o build/byscreen_test app/tests/byscreen_test.c app/modepick.c app/edid.c -lm && build/byscreen_test app/tests/edid
 	$(HOSTCC) -O2 -Wall -Wextra -o build/lowmargin_test app/tests/lowmargin_test.c app/lowmargin.c -lm && build/lowmargin_test
+	$(HOSTCC) -O2 -Wall -Wextra -o build/fusionsel_test app/tests/fusionsel_test.c app/fusionsel.c && build/fusionsel_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -pthread -o build/usbvideo_test app/tests/usbvideo_test.c app/usbvideo.c && build/usbvideo_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/narrow_test engine/tests/narrow_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/narrow_test 2>build/narrow_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/nosignal_test engine/tests/nosignal_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/nosignal_test 2>build/nosignal_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/afc_test engine/tests/afc_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/afc_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/place_test engine/tests/place_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/place_test
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
 # The fast decoder (engine/aaf.c) against a synthetic radio stream: lock, standard, levels, colour, geometry, the
-# stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c).
+# stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c);
+# the weak-signal stages without a step: the same row, the levels of a bright picture (engine/tests/weakstage_test.c).
 fasttest:
 	@mkdir -p build
-	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+	$(HOSTCC) -O2 -Wall -Wno-unused-function -Iengine -pthread -o build/weakstage_test engine/tests/weakstage_test.c engine/aaf.c -lm && build/weakstage_test
+
+# The two-antenna pair stream (AA_FUSION_STREAM=1, radio image analogascention-dmafuse.img): the radio's own code
+# (firmware/dmafuse/fuse.inc: STREAM mode 61, the guarded bus clock, the per-unit sources) against a simulated DMA
+# controller, clock block and USB queue, its frames read by the engine's parser too (and the patch checked to carry that
+# code: patchcheck.py); then the engine's side
+# (engine/aa_fusion.c: the requests of a run against a simulated radio, the parser, the counters, the hook; the
+# automatic choice, and its decoder-health rule against a simulated decoder: fusion_health_test; rule 1, through the
+# dips: fusion_rule_test; the decoder's envelope figures of the chain in use: pair_env_test; each chain's figures, the
+# stages' chain and the gain control's: pair_rate_test)
+fusiontest:
+	@mkdir -p build
+	python3 -I firmware/dmafuse/patchcheck.py
+	$(HOSTCC) -O1 -Wall -Wextra -Iengine -o build/fuse_test firmware/dmafuse/fuse_test.c engine/aa_fusion.c -lm && build/fuse_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -o build/fusion_test engine/tests/fusion_test.c engine/aa_fusion.c -lm && build/fusion_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_auto_test engine/tests/fusion_auto_test.c engine/aa_fusion.c -lm && build/fusion_auto_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_health_test engine/tests/fusion_health_test.c engine/aa_fusion.c -lm && build/fusion_health_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_rule_test engine/tests/fusion_rule_test.c engine/aa_fusion.c -lm && build/fusion_rule_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_env_test engine/tests/pair_env_test.c -lm && build/pair_env_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_rate_test engine/tests/pair_rate_test.c -lm && build/pair_rate_test
+
+# The fast decoder's level colour fix on its own: the radio's colour gain of the model against values worked out
+# independently, the per-level table and the cell multiply, the bounds and the fade (engine/tests/aaf_levelfix_test.c)
+levelfixtest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix_test engine/tests/aaf_levelfix_test.c -lm && build/aaf_levelfix_test
+
+# The level colour fix's model 2 (levelfix 2, the refit on the known-source bench) on its own
+levelfix2test:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix2_test engine/tests/aaf_levelfix2_test.c -lm && build/aaf_levelfix2_test
+
+# The fast decoder told of an LO move (aaf_lo_shift, the carrier placement AA_PLACE): the levels move with it at the
+# field line it lands at (engine/tests/aaf_shift_test.c, its stream from aaf_test.c's generator).
+shifttest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_shift_test engine/tests/aaf_shift_test.c engine/aaf.c -lm && build/aaf_shift_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
 fasttest-a64:
 	@mkdir -p build
-	$(CC) $(AAF_CFLAGS) -Wno-unused-function -static -Iengine -o build/aaf_test_a64 engine/tests/aaf_test.c engine/aaf.c -lm && $(QEMU) build/aaf_test_a64 -q
+	$(CC) $(AAF_CFLAGS) -Wno-unused-function -static -Iengine -pthread -o build/aaf_test_a64 engine/tests/aaf_test.c engine/aaf.c -lm && $(QEMU) build/aaf_test_a64 -q
 
 colourtest:
 	@mkdir -p build
@@ -161,4 +206,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest shifttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

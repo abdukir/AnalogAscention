@@ -49,7 +49,11 @@ enum { HDR_PLAIN, HDR_OUTPUT };      /* id of a ROW_HEADER: HDR_OUTPUT is shown 
 enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD, ACT_GOGGLE, ACT_HDMI_TEST };
 enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP, INFO_SCREEN };
 
-typedef struct { int kind, id; const char *label; const char *help; } ui_row_t;
+/* level: LV_BASIC rows show always (an everyday pilot's rows); LV_ADV rows only with SYSTEM > Advanced settings ON
+ * (ui_set_advanced_toggle). A new row names its level as the last field; headers are LV_BASIC and hide by themselves
+ * when nothing under them shows. */
+enum { LV_BASIC, LV_ADV };
+typedef struct { int kind, id; const char *label; const char *help; int level; } ui_row_t;
 typedef struct { const char *name; const ui_row_t *rows; int nrows; } ui_tab_t;
 
 #define UI_NTABS 5
@@ -150,6 +154,7 @@ struct ui {
     unsigned char levels[96];          /* from the last search, for the grid bars */
 
     /* menu */
+    int adv_toggle;                    /* ui_set_advanced_toggle: 1 = UI_SET_ADVANCED decides which rows show */
     int tab, sel[UI_NTABS];
     int editing, edit_old, edit_old_band, edit_old_ch;
     int details;
@@ -214,7 +219,10 @@ void ui_render(ui_t *ui, ui_surface_t *dst);     /* ui_draw.c */
 int  ui_cur_khz(const ui_t *ui);
 int  ui_cur_channel(const ui_t *ui, int khz, int *band, int *ch);  /* 1 if on the table */
 int  ui_row_selectable(const ui_row_t *r);
-int  ui_row_visible(const ui_t *ui, const ui_row_t *r);   /* 0: its feature is absent */
+int  ui_row_visible(const ui_t *ui, const ui_row_t *r);   /* 0: its feature is absent, or an advanced row in the basic menu */
+int  ui_menu_basic(const ui_t *ui);                       /* 1: the basic menu (the toggle on, Advanced settings OFF) */
+int  ui_rows_any(const ui_t *ui, const ui_row_t *rows, int n);   /* 1: one of these rows can be selected and shows */
+int  ui_tab_visible(const ui_t *ui, int tab);             /* 0: no row of the tab shows (the tab bar leaves it out) */
 
 /* display modes (ui.c) */
 int  out_res_list(const ui_t *ui, int *w, int *h);              /* distinct WxH, largest first */

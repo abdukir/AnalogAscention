@@ -170,11 +170,14 @@ gh release create v$V --draft --title "AnalogAscention $V" --notes-file notes.md
    analogascention-source` with the package, no `OVERRIDE_SRCDIR`): both downloads say `OK`. Commit:
    `git commit -am "Buildroot package: the X.Y.Z tarball's hash"`. (For 0.1.0-beta1 this was done before the push:
    the assets were built on the PC from the tagged commit, so the hash was known; the tag stays on the release commit.)
-2. **fpvOS** (once the repository is public): a fork of https://github.com/gehee/fpvOS, then
-   `packaging/fpvos/fpvos-pr.sh /path/to/the/fork` makes the branch (two commits, from this repository's package
-   files); push it to the fork and open the pull request with `packaging/fpvos/PR-fpvos.md` as its text.
-3. **kestrel-gnd:** the launcher row is its own pull request to https://github.com/gehee/kestrel-gnd
-   (`packaging/fpvos/PR-kestrel.md`; the commit is `packaging/fpvos/kestrel-gnd-analog-receiver-row.patch`, made
-   with `git format-patch`: on a branch of a fork, `git am` it). fpvOS takes it by moving its kestrel pin.
-4. A later release: the version line and the hash file of the fpvOS package change, nothing else
-   (`fpvos-pr.sh` again, or the two lines by hand).
+2. **fpvOS:** the package is fpvOS's own (`br-external/package/analogascention` and `analogascention-radio`,
+   since gehee/fpvOS#19; it has diverged from `packaging/buildroot/`, see `packaging/fpvos/README.md`). A release
+   there is a pull request to fpvOS's `next` with the version line in `analogascention.mk` and the tarball's line in
+   `analogascention.hash`, nothing else while `firmware/build.sh` pins the same Open8030 commit. Check it with a
+   Buildroot build of `analogascention` and `analogascention-radio`: every radio image the same as its
+   `firmware/*.img.sha256`. (`fpvos-pr.sh` made the first pull request; it does not make this one.)
+3. **kestrel-gnd:** fpvOS's own program carries a copy of `engine/` (`third_party/analogascention`, its `README.md`
+   says which commit). A release with engine changes is a pull request to https://github.com/gehee/kestrel-gnd that
+   copies the engine files of the tagged commit unchanged, then a pin move in fpvOS. The launcher row
+   (`packaging/fpvos/kestrel-gnd-analog-receiver-row.patch`, gehee/kestrel-gnd#16) is no longer in kestrel-gnd's
+   `next`; it is only built into this project's own test image.

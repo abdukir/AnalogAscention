@@ -12,6 +12,23 @@
    pixel-identical to `test_ref_hashes.txt` (FNV-1a hashes of the UI surface, 84 renders);
 4. if `qemu-aarch64-static` is installed, runs the aarch64 `ui_test` too (renders go to `build/out_arm`).
 
+It also builds and runs `safe_test` (ESC held for 10 s) and `ui_adv_test` (SYSTEM > Advanced settings, below): the
+basic menu's rows on every tab, the advanced menu against the menu before, the cursor never on a hidden row, hidden
+values kept and acting, the settings file (a beta9 file, round trip), and 30 renders of both menus checked against
+`test_adv_hashes.txt` (PNGs in OUTDIR: `*_basic_*`, `*_advanced_*`).
+
+## Basic and advanced menu (SYSTEM > Advanced settings)
+
+Every menu row carries a level, the last field of its `ui_row_t` in `ui.c`: `LV_BASIC` (an everyday pilot's row) or
+`LV_ADV` (radio, decoder and picture fine-tuning, test tools). A new row names its level there; that is all.
+`ui_set_advanced_toggle(ui, 1)`, which the receiver calls once after `ui_new` (`app/main.c`), shows the row
+SYSTEM > Advanced settings (`UI_SET_ADVANCED`, key `advanced_settings`, default OFF) and, while it is OFF, hides the
+`LV_ADV` rows, a section header with no row left under it, and a tab with no row left (none today). Without the call
+(the library's default, and what `ui_test.c` draws and checks against `test_ref_hashes.txt`) every row shows and the
+Advanced settings row does not: the menu as before. Hidden rows keep their stored values, `ops->setting` still gets
+them at `ui_new`, Reset picture and Goggle look still set every picture row; the cursor skips hidden rows the same way
+it skips rows of absent features (`ui_row_visible`), so wrap-around, tabs and the help line need nothing else.
+
 `check_asan.sh` runs the test again under AddressSanitizer and UBSan.
 
 To link into the receiver, compile `ui.c ui_draw.c osd.c settings.c chan.c stbtt_impl.c` (or link

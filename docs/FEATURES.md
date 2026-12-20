@@ -14,6 +14,7 @@ Settings are kept on the card in `/etc/analogascention.conf` (one `key: value` l
 are saved a moment after each change and survive a power cut. A key missing from the file takes its default.
 
 - [Keys](#keys)
+- [Basic and advanced menu](#basic-and-advanced-menu)
 - [CHANNEL](#channel)
 - [PICTURE](#picture)
 - [SIGNAL](#signal)
@@ -40,6 +41,31 @@ The Caddx Ascent VRX Pro has seven front keys: UP, DOWN, LEFT, RIGHT, OK, ESC an
 
 When the menu opens, the cursor is never left on a row where a single OK would change the picture or the channel
 (Auto search, Reset picture, the presets).
+
+## Basic and advanced menu
+
+*On `develop`, after 0.1.0-beta9.* The menu starts with the everyday rows only. **SYSTEM > Advanced settings** (OFF,
+ON; default OFF; key `advanced_settings`) shows every row below: the radio, decoder and picture fine-tuning and the
+test tools, in the same places as before. Hiding a row changes nothing about it: a hidden setting keeps its value
+and keeps acting (a Fade hold or a Gamma set before still applies), and Reset picture still resets every picture
+row, hidden ones included. A settings file without the key (0.1.0-beta9 and older) starts with Advanced settings OFF
+and keeps all its values.
+
+| Tab | Rows of the basic menu (Advanced settings OFF) |
+|---|---|
+| CHANNEL | Band, Channel, Frequency, *SEARCH* Auto search, Search bands, *VIDEO* Standard |
+| PICTURE | Brightness, Contrast, Saturation, Sharpness, *SCREEN* Aspect, Mirror, Flip, *PRESETS* Goggle look, Reset picture |
+| SIGNAL | *ON SCREEN* Banner, Signal readout, Without signal, *OUTPUT* Display, Resolution, Refresh rate, Signal details |
+| DVR | Record, Recordings, Quality, When signal is lost, Space left, Recording mark |
+| SYSTEM | Back to HD, Start-up, Menu side, Advanced settings, *INFO* About, Temperature |
+
+Every other row is an advanced row: Fine tune; Hue, Gamma, Black level, White level, Highlights, Colour temp, Tint,
+Level colour fix (ON by default: it works hidden), DMA detail, Noise reduction, Colour, Negative, Field display, Preset
+slot, Save to slot, Load slot; Antenna, Gain, HDMI test, Refresh Sync, the whole RECEPTION section (Diversity, Antennas,
+Weak signal assist, Narrow filter, Fade hold, Audio, Sample path); Format, Reception log; Look, Debug log, USB video,
+Diagnostic capture, Radio image, Screen. A section header with no row left under it is hidden too (SIGNAL's
+RECEPTION). The rows' own conditions still apply in both menus (Antenna only with a radio that can hold one, Hue
+only off PAL, and so on). The safe HDMI output (ESC held for 10 s) works the same in both.
 
 ## CHANNEL
 
@@ -77,7 +103,7 @@ else ([COLOUR.md](COLOUR.md)).
 | Highlights | CUT AT 100, ROLL OFF, STRONG | ROLL OFF | `highlights` | Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them. |
 | Colour temp *new* | -50 to +50 | 0 | `colour_temp` | White balance: minus warmer (amber), plus cooler (blue). |
 | Tint *new* | -50 to +50 | 0 | `tint` | White balance: minus greener, plus more magenta. |
-| Level colour fix *new* | OFF, ON | OFF | `level_colour_fix` | Corrects the colour shift the radio gives bright parts (pink walls). NTSC only. |
+| Level colour fix *new* | OFF, ON | ON (on `develop`; OFF up to 0.1.0-beta9) | `level_colour_fix` | Corrects the colour the radio loses and turns in bright parts (pale or pink walls), NTSC and PAL, in the fast decoder (the default one; the classic decoder no longer takes the row). ON is the model refitted on a known test source; it fades out on a weak signal, so a noisy picture gets no extra colour noise. An advanced row. Settings version 10: a card's OFF from beta9 or older (the default then) becomes ON; a card set to OFF on this version stays OFF. [COLOUR.md](COLOUR.md#the-picture-tab) |
 | Sharpness | OFF, LOW, MEDIUM, HIGH, PEAK 1 to 4 | MEDIUM | `sharpness` | Sharpens edges; PEAK 1 to 4 boost them further and show more noise. |
 | Noise reduction | OFF, ON | ON | `noise_reduction` | Smooths the grain of a weak picture at the cost of some detail. |
 | Colour | OFF, ON | ON | `colour` | OFF shows black and white, which can look cleaner on a weak signal. |
@@ -136,6 +162,7 @@ assist and Fade hold becomes the new default once):
 | Narrow filter *new* | OFF, AUTO, ALWAYS | AUTO | `narrow_filter` | AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it narrow. |
 | Fade hold *new* | OFF, 0.25 s, 0.5 s, 1 s | 1 s | `fade_hold_ms` | Keeps the last picture through a short fade instead of noise or static. The fast decoder (since the weak-signal stutter fix): makes fades of up to 12 rows again from the rows around them and never freezes the picture - longer fades and the moment after a lost lock show the signal as it comes (`AAF_FLUID=0`: the last picture as before; docs/FAST.md). |
 | Sample path *new* | STANDARD, DMA (on `main`; 0.1.0-beta4: DMA (EXPERIMENTAL)) | DMA on `main` (settings version 8); STANDARD in 0.1.0-beta4 | `sample_path` | On `main`: DMA reads every sample of the radio's tap by DMA, with antenna diversity per line (radio image `analogascention-dmadiv.img`); STANDARD is the radio CPU's line reads, also the automatic fallback when DMA fails. A settings file older than version 8 holds STANDARD as the old default and is read as DMA. A change restarts the receiver, about 30 s. (0.1.0-beta4's DMA was narrow-only.) |
+| Antennas (on `main`, experimental) | SELECT, FUSION | SELECT | `fusion` | Shown on Sample path DMA when the pair-stream radio image `analogascention-dmafuse.img` is installed (the package and the add-on install it since 0.1.0-beta10). SELECT: today's antenna choice per line. FUSION: both antennas read and decoded together, staying on both through a dip of one (rule 1, the default on `develop`; AA_FUSION_AUTO_RULE=0 gives the older rule that leaves for one antenna 20 ms into a dip): less frame-to-frame noise with both antennas up (about 0.65x); after the weak-stage fixes rule 1 matches SELECT on emulated alternating fades and on bars, but still has more break-ups than SELECT on a pastel picture's random fades (2.3 against 1.3 % of the frames); about 3.5 times the CPU and +0.02-0.04 ms decode delay. An advanced row. A change restarts the receiver, about 16 s; if the pair stream does not start the receiver runs as SELECT. [FAST.md](FAST.md) has the measurements. |
 | Audio (on `main`) | OFF, ON (6.5 MHz), ON (6.0 MHz) | OFF | `audio` | Shown with Sample path DMA. The transmitter's FM sound subcarrier over HDMI; tried only with a synthetic subcarrier so far. |
 
 The weak-signal decoder (robust levels, click repair, low-signal sync) and colour with the narrow filter are always
@@ -190,6 +217,7 @@ test images and the fpvOS add-on have.
 | Debug log | OFF, ON | OFF | `debug_log` | Meant to write a log file for reporting problems. In this version the receiver writes `/var/log/analogascention.log` whatever this row says. |
 | USB video (experimental) | OFF, ON | OFF | `usb_video` | Sends the picture as a USB webcam over the box's USB-C port, next to its USB network, for a phone or a PC. See below. |
 | Diagnostic capture | action | | | Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report. |
+| Advanced settings (on `develop`) | OFF, ON | OFF | `advanced_settings` | OFF shows the everyday rows only; ON shows every row ([Basic and advanced menu](#basic-and-advanced-menu)). Hidden rows keep their values and their effect. |
 | *INFO* | | | | |
 | About | info | | | AnalogAscention and its version. Free software, GPL-3.0. |
 | Radio image | info | | | The radio firmware in use; it is loaded into memory only, nothing is flashed. |

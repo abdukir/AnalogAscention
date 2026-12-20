@@ -831,6 +831,7 @@ static void draw_menu(dc_t *c)
     /* tabs */
     float tx = p0 + 22, tb = 55 + 8 + OSD_ASC * 16;
     for (int i = 0; i < UI_NTABS; i++) {
+        if (!ui_tab_visible(ui, i)) continue;              /* (basic menu: a tab with no row left) */
         int on = i == ui->tab;
         float e = text(c, on ? BD : SB, 16, 1, tx, tb, on ? C_TEXT : C_QUIET, ui_tabs[i].name);
         if (on) fill(c, tx, 55 + 8 + 20.8f + 6, e - tx, OUTLINE, C_ACCENT);

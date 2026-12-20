@@ -9,7 +9,8 @@
 # (analogascention-VERSION.tar.gz, made by git archive) and the analog radio
 # images (analogascention.img, the standard path's, and its DMA-stream variants
 # analogascention-dmadiv.img, the default sample path's, and
-# analogascention-dmawide.img; built by firmware/build.sh from Open8030 and a
+# analogascention-dmawide.img, and the two-antenna pair stream's
+# analogascention-dmafuse.img, from 0.1.0-beta10 on; built by firmware/build.sh from Open8030 and a
 # patch, with Open8030's own RISC-V toolchain: they are not in the source
 # tree). All are checked against analogascention.hash. A new release changes the
 # version line below and the hash file, nothing else (docs/RELEASING.md).
@@ -18,7 +19,7 @@
 # ANALOGASCENTION_OVERRIDE_SRCDIR=/path/to/AnalogAscention (in local.mk or on the
 # make command line); run firmware/build.sh in that checkout first, so that it
 # holds firmware/analogascention.img.
-ANALOGASCENTION_VERSION ?= 0.1.0-beta9
+ANALOGASCENTION_VERSION ?= 0.1.0-beta10
 ANALOGASCENTION_SITE ?= https://github.com/abdukir/AnalogAscention/releases/download/v$(ANALOGASCENTION_VERSION)
 ANALOGASCENTION_LICENSE = GPL-3.0-or-later, GPL-2.0-or-later (radio link client), OFL-1.1 (font), MIT or Public Domain (stb_truetype)
 ANALOGASCENTION_LICENSE_FILES = LICENSE ui/font/OFL-ChakraPetch.txt ui/third_party/LICENSE-stb.txt
@@ -40,13 +41,20 @@ ANALOGASCENTION_EXTRA_DOWNLOADS = analogascention.img analogascention-dmawide.im
 ifneq ($(ANALOGASCENTION_NO_DMADIV),y)
 ANALOGASCENTION_EXTRA_DOWNLOADS += analogascention-dmadiv.img
 endif
+# (the pair stream of the menu's Antennas FUSION; a release before 0.1.0-beta10 has no dmafuse asset: set
+# ANALOGASCENTION_NO_DMAFUSE=y for one)
+ifneq ($(ANALOGASCENTION_NO_DMAFUSE),y)
+ANALOGASCENTION_EXTRA_DOWNLOADS += analogascention-dmafuse.img
+endif
 ANALOGASCENTION_RADIO_IMAGE = $(ANALOGASCENTION_DL_DIR)/analogascention.img
 ANALOGASCENTION_RADIO_IMAGE_DMA = $(ANALOGASCENTION_DL_DIR)/analogascention-dmawide.img
 ANALOGASCENTION_RADIO_IMAGE_DIV = $(ANALOGASCENTION_DL_DIR)/analogascention-dmadiv.img
+ANALOGASCENTION_RADIO_IMAGE_FUSE = $(ANALOGASCENTION_DL_DIR)/analogascention-dmafuse.img
 else
 ANALOGASCENTION_RADIO_IMAGE = $(@D)/firmware/analogascention.img
 ANALOGASCENTION_RADIO_IMAGE_DMA = $(@D)/firmware/analogascention-dmawide.img
 ANALOGASCENTION_RADIO_IMAGE_DIV = $(@D)/firmware/analogascention-dmadiv.img
+ANALOGASCENTION_RADIO_IMAGE_FUSE = $(@D)/firmware/analogascention-dmafuse.img
 endif
 
 ANALOGASCENTION_BOARD = $(call qstrip,$(BR2_PACKAGE_ANALOGASCENTION_BOARD))
@@ -84,6 +92,9 @@ define ANALOGASCENTION_INSTALL_TARGET_CMDS
 	fi
 	if [ -f $(ANALOGASCENTION_RADIO_IMAGE_DIV) ]; then \
 		$(INSTALL) -D -m 0644 $(ANALOGASCENTION_RADIO_IMAGE_DIV) $(TARGET_DIR)/lib/firmware/analogascention-dmadiv.img; \
+	fi
+	if [ -f $(ANALOGASCENTION_RADIO_IMAGE_FUSE) ]; then \
+		$(INSTALL) -D -m 0644 $(ANALOGASCENTION_RADIO_IMAGE_FUSE) $(TARGET_DIR)/lib/firmware/analogascention-dmafuse.img; \
 	fi
 endef
 

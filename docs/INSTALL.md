@@ -10,8 +10,12 @@ system for these receivers. The box keeps its HD mode; analog is a second mode y
 | [fpvOS build with the package](#fpvos-build-with-the-package) | people who build fpvOS | a Buildroot build of fpvOS |
 
 **AnalogAscention and fpvOS.** AnalogAscention is developed in its own repository and goes into fpvOS as a
-package. The package and the RADIO > Analog Receiver menu row are in fpvOS's `next` branch (gehee/fpvOS#19,
-gehee/kestrel-gnd#16). Until an fpvOS release includes it, this project publishes the SD card image below.
+package. In fpvOS's `next` branch (since 2026-12-18) the analog receiver is built into fpvOS's own program,
+kestrel-gnd: RADIO > Receiver switches between HD and ANALOG, with kestrel-gnd's own menu and this project's engine
+inside it (gehee/kestrel-gnd#21). The package there (gehee/fpvOS#19) supplies the radio images. The RADIO > Analog
+Receiver row that started this project's own receiver (gehee/kestrel-gnd#16) is no longer in `next`. Until an fpvOS
+release includes it, this project publishes the SD card image below: it is an older fpvOS snapshot with this
+project's own receiver and menu, started with RADIO > Analog Receiver.
 
 ## Before you start
 
@@ -58,27 +62,33 @@ Notes:
 For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card and changes nothing else.
 
 1. From the [Releases page](https://github.com/abdukir/AnalogAscention/releases), download
-   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta9:
-   `analogascention-0.1.0-beta9-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
+   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta10:
+   `analogascention-0.1.0-beta10-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
 2. Copy it to the box and unpack it there. `<box address>` is how you reach the box over ssh (see fpvOS's
    documentation); the box has no sftp, so `scp` needs `-O`, and its BusyBox `tar` has no `-z`, so the bundle is
    unpacked through `gunzip`.
    ```sh
-   scp -O analogascention-0.1.0-beta9-fpvos-addon.tar.gz root@<box address>:/tmp/
+   scp -O analogascention-0.1.0-beta10-fpvos-addon.tar.gz root@<box address>:/tmp/
    ssh root@<box address>
-   cd /tmp && gunzip -c analogascention-0.1.0-beta9-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta9-fpvos-addon
+   cd /tmp && gunzip -c analogascention-0.1.0-beta10-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta10-fpvos-addon
    sh install-addon.sh
    ```
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,
    `S75analogascention` to `/etc/init.d` and the radio image `analogascention.img` to `/lib/firmware`. It then
    checks that the radio config for analog mode can be made from the box's own HD config, and says so. The DMA
-   radio images (`analogascention-dmadiv.img`, `analogascention-dmawide.img`) are installed too when they are in
+   radio images (`analogascention-dmadiv.img`, `analogascention-dmawide.img`, and from 0.1.0-beta10 the pair stream's
+   `analogascention-dmafuse.img` for SIGNAL > RECEPTION > Antennas) are installed too when they are in
    the directory; from 0.1.0-beta5 on the add-on carries them, and the receiver then runs the DMA
    path with antenna diversity by default. Without them it runs the standard path.
 3. Start analog mode:
-   - from fpvOS's menu, RADIO > Analog Receiver, if your fpvOS build has that row (fpvOS's `next` branch since
-     2026-11-28, and the SD card images);
+   - from fpvOS's menu, RADIO > Analog Receiver, if your fpvOS build has that row (fpvOS's `next` branch from
+     2026-11-28 to 2026-12-17, and this project's SD card images);
    - otherwise over ssh: `analogascention-ctl start`.
+
+   **Not for an fpvOS card built from `next` since 2026-12-18.** There, kestrel-gnd has the analog receiver itself
+   (RADIO > Receiver) and offers it as soon as `/lib/firmware/analogascention.img` is there. The add-on would put a
+   second receiver next to it, and the two are not made to share the radio. On such a card use RADIO > Receiver;
+   the fpvOS package already installs the radio images it needs.
 
 Over ssh:
 
@@ -98,6 +108,10 @@ The Buildroot package is in [`packaging/buildroot/analogascention/`](../packagin
 fpvOS tree it takes one directory and two lines (`BR2_PACKAGE_ANALOGASCENTION=y` in the board's defconfig);
 fpvOS's `next` branch has it already. Details, including building from a local checkout instead of a release:
 [packaging/fpvos/README.md](../packaging/fpvos/README.md). For other Linux systems: [INTEGRATION.md](INTEGRATION.md).
+
+fpvOS's own package has moved on from the copy in this repository: it builds the radio images from Open8030 and the
+patches in this project's source (its package `analogascention-radio`), and in `next` the receiver that runs is
+kestrel-gnd's, with this project's engine vendored in kestrel-gnd (`third_party/analogascention`).
 
 ## Start-up mode
 

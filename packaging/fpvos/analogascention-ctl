@@ -7,6 +7,8 @@
 #                                 (the receiver's menu runs it when SIGNAL > Sample path asks for the other image)
 #   analogascention-ctl fallback  as restart, but on the standard path until the next stop or restart (the supervisor
 #                                 runs it when the DMA path does not start or keeps failing; see supervise)
+#   analogascention-ctl fusionoff as restart, but with the standard DMA image (antennas as SELECT) until the next stop or
+#                                 restart (the supervisor runs it when the pair stream of Antennas FUSION does not start)
 #   analogascention-ctl status
 #   analogascention-ctl config [OUT]   make the radio config (see below) and check it; into OUT if given
 # Nothing is written to the radio's or the box's flash: a reboot always ends in normal fpvOS, unless the receiver's
@@ -28,6 +30,14 @@ IMG=${AA_IMG:-analogascention.img}
 IMG_DIV=${AA_IMG_DIV:-analogascention-dmadiv.img}
 IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
 IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
+# The two-antenna pair stream (the menu's SIGNAL > Antennas FUSION, "fusion: 1" in the settings file; off by default;
+# or AA_FUSION_STREAM=1 in the environment or a test-settings file below, which win over the menu): IMG_FUSE
+# (firmware/open8030-analog-dmafuse.patch: the dmadiv image plus STREAM mode 61 and the guarded bus clock) on the DMA
+# path instead of IMG_DIV, when it is there (a release asset since 0.1.0-beta10, installed with the others). Without the
+# setting, or without the file, nothing changes. The receiver is told AA_FUSION_LOADED=1 / 0. Where the pair stream
+# does not start (the receiver's exit 6) or its runs fail twice, the supervisor goes on with IMG_DIV ($STATE/nofusion,
+# "fusionoff") until the next stop or restart: today's path, not the standard one.
+IMG_FUSE=${AA_IMG_FUSE:-analogascention-dmafuse.img}
 # The receiver's settings file (its menu's SIGNAL > Sample path: "sample_path: 0" there for STANDARD)
 CONF=${AA_CONF:-/etc/analogascention.conf}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
@@ -181,11 +191,17 @@ conf_path() {
     if [ "$v" = 0 ] && [ "${ver:-0}" -ge 8 ]; then echo cpu
     elif [ "$v" = 1 ]; then echo dma; fi
 }
+# the settings file's Antennas (SIGNAL > Antennas: "fusion: 1" FUSION, else SELECT; a file without it: SELECT)
+conf_fusion() {
+    [ -f "$CONF" ] || return 0
+    tr -d '\r' < "$CONF" | sed -n 's/^fusion: *\([0-9]*\)$/\1/p' | tail -n 1
+}
 pick_image() {
     # (an image given by hand, AA_IMG: the receiver as its settings say, without the fallback)
     RADIO_IRQ_DEF=8
-    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; case "$AA_IMG" in *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
+    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK AA_FUSION_LOADED; case "$AA_IMG" in *dmafuse*) RADIO_IRQ_DEF=1 ;; *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
     AA_PATH_LOADED=cpu; export AA_PATH_LOADED; unset AA_PATH_FALLBACK
+    AA_FUSION_LOADED=0; AA_FUSION_AVAIL=0; export AA_FUSION_LOADED AA_FUSION_AVAIL   # (AVAIL: the menu shows SIGNAL > Antennas)
     sp=$AA_SAMPLE_PATH
     [ -z "$sp" ] || pick_note "sample path $sp: from the environment (AA_SAMPLE_PATH)"
     if [ -z "$sp" ]; then
@@ -206,12 +222,33 @@ pick_image() {
         pick_note "sample path standard: the fallback after DMA failed ($(cat "$STATE/fallback" 2> /dev/null)); DMA again after a stop or restart"
     fi
     [ "$sp" = dma ] || return 0
-    if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
+    [ -f "$FWDIR/$IMG_FUSE" ] && AA_FUSION_AVAIL=1
+    fu=$AA_FUSION_STREAM; fusrc=
+    if [ -z "$fu" ]; then
+        for f in "$TESTENV" "$DVRENV"; do
+            [ -f "$f" ] || continue
+            v=$(tr -d '\r' < "$f" | sed -n 's/^AA_FUSION_STREAM=\([0-9]*\)$/\1/p' | tail -n 1)
+            [ -z "$v" ] || fu=$v
+        done
+        [ -z "$fu" ] || fusrc="AA_FUSION_STREAM=$fu"
+    else fusrc="AA_FUSION_STREAM=$fu"; fi
+    if [ -z "$fu" ]; then fu=$(conf_fusion); [ "$fu" = 1 ] && fusrc="the menu's Antennas FUSION"; fi
+    if [ "$fu" = 1 ] && [ -f "$STATE/nofusion" ]; then
+        fu=0; pick_note "Antennas FUSION ($fusrc), but the pair stream failed ($(cat "$STATE/nofusion" 2> /dev/null)): the standard DMA image until the next stop or restart"
+    fi
+    # (the pair stream's quiet units, AA_FUSION_OPT=1, as on every bench of it; a test setting of its own wins)
+    if [ "$fu" = 1 ] && [ -f "$FWDIR/$IMG_FUSE" ]; then IMG=$IMG_FUSE; AA_FUSION_LOADED=1; [ -n "$AA_FUSION_OPT" ] || { AA_FUSION_OPT=1; export AA_FUSION_OPT; }; pick_note "sample path DMA: radio image $IMG (the pair stream, $fusrc; mode 59 as the dmadiv image too)"
+    elif [ "$fu" = 1 ]; then pick_note "$fusrc but no $FWDIR/$IMG_FUSE: the default image, antennas as SELECT"; fi
+    if [ "$IMG" = "$IMG_FUSE" ] && [ "$fu" = 1 ]; then :
+    elif [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
     elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
     else pick_note "sample path DMA asked for, but no DMA radio image ($FWDIR/$IMG_DIV) is there: $IMG, the standard path"; return 0; fi
     AA_PATH_LOADED=dma; RADIO_IRQ_DEF=4     # (the interrupt follows the path actually loaded: a fallback gets core 3)
+    # (the pair stream: core 0 - its decoder's middle stage has core 2, where the interrupt took 14 % of the core: 89 % busy
+    # against 78 %, the cost governor 6.5 % of the units against 0.3 %; explore/fusionmc, 2026-12-17)
+    [ "$IMG" = "$IMG_FUSE" ] && RADIO_IRQ_DEF=1
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio
@@ -222,7 +259,7 @@ pick_image() {
 # row (any other end but a stop or a missing radio, each within 5 min of the start of the one before).
 supervise() {
     echo $$ > "$STATE/supervisor"
-    fails=0; noradio=0; dmafails=0
+    fails=0; noradio=0; dmafails=0; fusefails=0
     while [ -f "$STATE/want" ]; do
         t0=$(cut -d. -f1 /proc/uptime)
         load_testenv
@@ -232,7 +269,17 @@ supervise() {
         wait $!; rc=$?
         [ -f "$STATE/want" ] || break
         up=$(($(cut -d. -f1 /proc/uptime) - t0))
-        if [ "$AA_PATH_LOADED" = dma ] && [ $rc != 0 ] && [ $rc != 3 ]; then
+        if [ "$AA_FUSION_LOADED" = 1 ] && [ $rc != 0 ] && [ $rc != 3 ]; then
+            # (the pair stream: back to today's DMA path - IMG_DIV, mode 59 - not to the standard one)
+            if [ $up -lt 300 ]; then fusefails=$((fusefails + 1)); else fusefails=1; fi
+            if [ $rc = 6 ] || [ $rc = 5 ] || [ $fusefails -ge 2 ]; then
+                if [ $rc = 6 ] || [ $rc = 5 ]; then why="the pair stream did not start"; else why="$fusefails failed runs in a row, the last exit $rc after $up s"; fi
+                echo "Antennas FUSION: $why: to the standard DMA image (fusionoff)" >> "$LOG"
+                AA_CTL_INNER=1 AA_FALLBACK_WHY="$why" setsid "$SELF" fusionoff < /dev/null >> "$LOG" 2>&1 &
+                exit 0
+            fi
+        fi
+        if [ "$AA_PATH_LOADED" = dma ] && [ "$AA_FUSION_LOADED" != 1 ] && [ $rc != 0 ] && [ $rc != 3 ]; then
             if [ $up -lt 300 ]; then dmafails=$((dmafails + 1)); else dmafails=1; fi
             if [ $rc = 5 ] || [ $dmafails -ge 2 ]; then
                 if [ $rc = 5 ]; then why="the DMA stream did not start"; else why="$dmafails failed runs in a row, the last exit $rc after $up s"; fi
@@ -288,7 +335,7 @@ restore() {
     # (and the config made for the radio, with the link to its image: the loader reads them at the radio's start)
     rm -f "$STATE/governors" "$STATE/irqs" "$STATE/fwpath" "$STATE/active"
     # (a fallback to the standard path lasts until analog mode is stopped: the next start tries DMA again)
-    [ "$1" = nohd ] || rm -f "$STATE/fallback"
+    [ "$1" = nohd ] || rm -f "$STATE/fallback" "$STATE/nofusion"
     rm -rf "$STATE/fw"
     # The radio must be free before S60ar8030 unloads its driver, or the driver stays loaded with the analog
     # image as its parameter and the chip would come back with it: the receiver has been waited for above.
@@ -303,7 +350,7 @@ restore() {
 # start that fails goes back to HD as usual.
 restart() {
     [ -z "$SCHED_NOTE" ] || say "restart $SCHED_NOTE" >> "$LOG" 2> /dev/null
-    rm -f "$STATE/fallback"                         # (a restart asked for tries the DMA path again)
+    rm -f "$STATE/fallback" "$STATE/nofusion"       # (a restart asked for tries the DMA path, and the pair stream, again)
     if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
     start
 }
@@ -313,6 +360,14 @@ restart() {
 fallback() {
     if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
     echo "${AA_FALLBACK_WHY:-asked for}" > "$STATE/fallback"
+    start
+}
+
+# The pair stream failed (the supervisor runs this): as restart, with $STATE/nofusion set, so that pick_image loads
+# the standard DMA image (antennas as SELECT) until the next stop or restart.
+fusionoff() {
+    if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
+    echo "${AA_FALLBACK_WHY:-asked for}" > "$STATE/nofusion"
     start
 }
 
@@ -440,7 +495,7 @@ stop() {
 }
 
 case "$1" in
-    start|stop|restart|fallback)
+    start|stop|restart|fallback|fusionoff)
         mkdir -p "$STATE"
         # start is run by the HD program it stops (fpvOS's menu), stop by the receiver it stops (its menu's
         # "Back to HD"): the work is done in a session of its own, with no terminal and none of the caller's
@@ -488,5 +543,5 @@ case "$1" in
         else say "not running"; exit 1
         fi
         ;;
-    *) echo "usage: $0 {start|stop|restart|fallback|status|config [OUT]}"; exit 1 ;;
+    *) echo "usage: $0 {start|stop|restart|fallback|fusionoff|status|config [OUT]}"; exit 1 ;;
 esac

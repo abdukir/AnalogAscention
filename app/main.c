@@ -41,6 +41,7 @@
 #include "modepick.h"
 #include "vlock.h"
 #include "lowmargin.h"
+#include "fusionsel.h"
 
 static drmout_t out; static volatile int have_out, out_open;    // out_open: the card is open (a screen may come later)
 static int xmap[4096];
@@ -1358,7 +1359,7 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // the recordings get them too). The HDMI connector's own brightness / contrast / saturation / hue stay at neutral
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
-static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
+static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 1};   // (levelfix 1: the menu's default since settings version 10)
 // SIGNAL > RECEPTION > Sample path (DMA by default, STANDARD the fallback): the DMA path needs the radio image's
 // DMA-stream variant, which the mode switch (analogascention-ctl) loads at its start from this setting (the settings
 // file's sample_path); so a change restarts the receiver: 4 s after the last step (the row is stepped live), the
@@ -1380,6 +1381,23 @@ static void sample_path_poll(void) {
     char cmd[320]; snprintf(cmd, sizeof cmd, "setsid %s restart < /dev/null > /dev/null 2>&1 &", ctl);
     if (system(cmd)) {}
     sp_run = sp_menu;                                   // (once: the restart ends this run)
+}
+// SIGNAL > RECEPTION > Antennas (SELECT / FUSION, app/fusionsel.h): the pair stream's radio image is loaded by the mode
+// switch from the settings file's "fusion", so a step of the row restarts the receiver the same way (4 s after the last
+// step, the settings written first). fu_menu: the row's value after a step; the run's is aa_fusion_active().
+static volatile int fu_menu = -1; static volatile unsigned fu_due;
+static void fusion_poll(void) {
+    if (fu_menu < 0 || !fu_due || (int)(now_ms() - fu_due) < 0) return;
+    fu_due = 0;
+    if (!fsel_restart(fu_menu, aa_fusion_active())) return;
+    const char *ctl = getenv("AA_CTL") ? getenv("AA_CTL") : aa_board.restart;
+    if (!ctl) { fprintf(stderr, "app: antennas %s asked: this board has no restart command (taken at the next start)\n", fu_menu ? "FUSION" : "SELECT"); return; }
+    if (g_ui) ui_save_now(g_ui);
+    dvr_rec_finish();
+    fprintf(stderr, "app: antennas %s asked: restarting the receiver (%s restart)\n", fu_menu ? "FUSION" : "SELECT", ctl);
+    char cmd[320]; snprintf(cmd, sizeof cmd, "setsid %s restart < /dev/null > /dev/null 2>&1 &", ctl);
+    if (system(cmd)) {}
+    fu_menu = -1;                                       // (once: the restart ends this run)
 }
 // the settings file's sample_path (read before the engine starts; the menu itself loads the file later): DMA (1) by
 // default and in files older than settings version 8, whose 0 was everybody's (ui/settings.c set_load: the same rule)
@@ -1454,7 +1472,8 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
         case UI_SET_NARROW:     aa_set_narrow(v); break;
-        case UI_SET_SAMPLE_PATH:   if (g_ui) { sp_menu = v; sp_due = now_ms() + 4000; } break;   // (a step of the row: a restart, see sample_path_poll; not the menu's first reading)
+        case UI_SET_SAMPLE_PATH:   if (g_ui) { sp_menu = v; sp_due = now_ms() + 4000; } break;
+        case UI_SET_FUSION:        if (g_ui) { fu_menu = v; fu_due = now_ms() + 4000; } break;   // (a step of the row: a restart, see fusion_poll)   // (a step of the row: a restart, see sample_path_poll; not the menu's first reading)
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
@@ -1567,6 +1586,11 @@ static void ui_fill(ui_state_t *s) {
     { const int rt = aa_radio_temp_c(); s->radio_temp_c = rt <= -1000 ? 0 : rt == 0 ? 1 : rt; }
     s->dvr_free_mb = free_mb; s->temp_c = temp; s->cpu_cap_mhz = cap_mhz; s->radio_image = radio_image_name(); s->version = AA_VERSION;
     s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
+#ifdef AA_FUSION
+    s->can_fusion = fsel_can(1, sp_run, getenv("AA_FUSION_AVAIL"), aa_fusion_active());
+#else
+    s->can_fusion = 0;
+#endif
     // (sample path DMA on the 16 MHz stream: one antenna in the stream, said under the Antenna row)
     s->antenna_hint = !st.auto_is_a ? "" : st.b_narrow ? "DMA: AUTO stays on antenna A; B uses the narrow filter" : "DMA: antenna A only on this radio image";
     rxlog_poll();
@@ -1802,7 +1826,10 @@ static void *uithread(void *arg) {
         usleep(25000);
         const unsigned t = now_ms();
         int nkeys = 0;
-        if (!g_ui && out.oplane && !getenv("AA_NOMENU")) g_ui = ui_new(ops, NULL, conf_path);   // (also when a screen comes later)
+        if (!g_ui && out.oplane && !getenv("AA_NOMENU")) {             // (also when a screen comes later)
+            g_ui = ui_new(ops, NULL, conf_path);
+            if (g_ui) ui_set_advanced_toggle(g_ui, 1);   // SYSTEM > Advanced settings (OFF by default): the everyday rows only
+        }
         if (g_ui && seen_osd != osd_gen) {             // the menu buffers' size (new after a mode change)
             seen_osd = osd_gen;
             pthread_mutex_lock(&osd_m); const int w = out.oplane ? out.ow : 0, h = out.oplane ? out.oh : 0; pthread_mutex_unlock(&osd_m);
@@ -1827,6 +1854,7 @@ static void *uithread(void *arg) {
                 ui_state_t s; ui_fill(&s);
                 const int dirty = ui_tick(g_ui, &s, t);
                 sample_path_poll();    // (may call out_apply: a mode change, done by the display thread)
+                fusion_poll();
                 ui_list_read = 0;
                 if ((dirty || uistress == 1) && shadow && seen_osd == osd_gen) {
                     // Drawn in ordinary memory and copied over: the display buffer is mapped uncached, and blending
@@ -2109,6 +2137,17 @@ int main(int argc, char **argv) {
             usleep(1000000);
         }
         if (tries) fprintf(stderr, "app: the engine started at try %d (%.1f s)\n", tries + 1, (now_ms() - ts0) / 1000.0);
+    }
+    {   // the pair stream's radio image loaded by the mode switch (AA_FUSION_LOADED=1, SIGNAL > Antennas FUSION) but the
+        // pair stream did not start: exit 6, and the mode switch goes on with today's DMA image (analogascention-ctl
+        // fusionoff) - not the standard path
+        const int x = fsel_exit_code(getenv("AA_FUSION_LOADED"), aa_fusion_active());
+        if (x) {
+            fprintf(stderr, "app: Antennas FUSION: the pair stream did not start: ending the run for today's DMA path (exit %d)\n", x);
+            aa_stop(); if (out_open) drmout_close(&out);
+            return x;
+        }
+        if (aa_fusion_active()) fprintf(stderr, "app: Antennas FUSION: the two-antenna pair stream runs\n");
     }
     {   // the DMA path loaded by the mode switch (AA_PATH_LOADED=dma) but its stream did not start (the engine went on with
         // the standard path on the DMA image): exit 5, and the supervisor reloads the radio with the standard image

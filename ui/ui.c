@@ -10,94 +10,96 @@
 /* ------------------------------------------------------------------ menu map (MenuMap.dc.html, LATER rows left out) */
 
 static const ui_row_t rows_channel[] = {
-    { ROW_BAND,   UI_SET_BAND,         "Band",          "The band of the channel you watch; changing it keeps the channel number." },
-    { ROW_CHAN,   UI_SET_CHANNEL,      "Channel",       "Channel 1 to 8 in the band; the picture follows as you step." },
-    { ROW_FREQ,   UI_SET_FREQ_MHZ,     "Frequency",     "Any frequency in 1 MHz steps; while editing, LEFT and RIGHT jump 10 MHz." },
-    { ROW_SET,    UI_SET_FINE_TUNE,    "Fine tune",     "AUTO follows a transmitter that is a little off its channel, or set -3 to +3 MHz by hand." },
-    { ROW_HEADER, 0,                   "SEARCH",        NULL },
-    { ROW_ACTION, ACT_SEARCH,          "Auto search",   "Checks every channel and lists the ones that show a picture." },
-    { ROW_SET,    UI_SET_SEARCH_BANDS, "Search bands",  "ALL checks 88 channels; COMMON checks only bands A, B, E, F, R and L." },
-    { ROW_HEADER, 0,                   "VIDEO",         NULL },
-    { ROW_SET,    UI_SET_STANDARD,     "Standard",      "AUTO detects NTSC or PAL from the camera; set it by hand if the picture rolls." },
+    { ROW_BAND,   UI_SET_BAND,         "Band",          "The band of the channel you watch; changing it keeps the channel number.", LV_BASIC },
+    { ROW_CHAN,   UI_SET_CHANNEL,      "Channel",       "Channel 1 to 8 in the band; the picture follows as you step.", LV_BASIC },
+    { ROW_FREQ,   UI_SET_FREQ_MHZ,     "Frequency",     "Any frequency in 1 MHz steps; while editing, LEFT and RIGHT jump 10 MHz.", LV_BASIC },
+    { ROW_SET,    UI_SET_FINE_TUNE,    "Fine tune",     "AUTO follows a transmitter that is a little off its channel, or set -3 to +3 MHz by hand.", LV_ADV },
+    { ROW_HEADER, 0,                   "SEARCH",        NULL, LV_BASIC },
+    { ROW_ACTION, ACT_SEARCH,          "Auto search",   "Checks every channel and lists the ones that show a picture.", LV_BASIC },
+    { ROW_SET,    UI_SET_SEARCH_BANDS, "Search bands",  "ALL checks 88 channels; COMMON checks only bands A, B, E, F, R and L.", LV_BASIC },
+    { ROW_HEADER, 0,                   "VIDEO",         NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_STANDARD,     "Standard",      "AUTO detects NTSC or PAL from the camera; set it by hand if the picture rolls.", LV_BASIC },
 };
 
 static const ui_row_t rows_picture[] = {
-    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Lifts or lowers the picture; 0 is the camera's own. LEFT / RIGHT or a held key: 10 a step." },
-    { ROW_SET,    UI_SET_CONTRAST,        "Contrast",        "Stretches or squeezes dark to light, and the colour with it; 100 % is the camera's own." },
-    { ROW_SET,    UI_SET_SATURATION,      "Saturation",      "How strong the colours are: 100 % is what the camera sends, 0 % is black and white." },
-    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours, all the way round; 0 follows the colour burst." },
-    { ROW_SET,    UI_SET_GAMMA,           "Gamma",           "Above 1.00 lighter mid-tones, below darker; black and white stay where they are." },
-    { ROW_SET,    UI_SET_BLACK_LEVEL,     "Black level",     "The camera's black: AUTO is 7.5 IRE on NTSC, 0 on PAL. Lower it if shadows look crushed." },
-    { ROW_SET,    UI_SET_WHITE_LEVEL,     "White level",     "The level shown as white, 100 IRE by the standard. Higher if bright parts blow out." },
-    { ROW_SET,    UI_SET_HIGHLIGHTS,      "Highlights",      "Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them." },
-    { ROW_SET,    UI_SET_COLOUR_TEMP,     "Colour temp",     "White balance: - warmer (amber), + cooler (blue)." },
-    { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta." },
-    { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour shift the radio gives bright parts (pink walls). NTSC only." },
-    { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise." },
-    { ROW_SET,    UI_SET_DMA_DETAIL,      "DMA detail",      "DMA only. FINE: less dot crawl on colour edges. CRISP: sharper as well (FINE when the signal is weak)." },
-    { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },
-    { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal." },
-    { ROW_HEADER, 0,                      "SCREEN",          NULL },
-    { ROW_SET,    UI_SET_ASPECT,          "Aspect",          NULL /* per value, see aspect_help */ },
-    { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored." },
-    { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down." },
-    { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark." },
-    { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY keeps picture and OSD still. STEADY OSD / STEADY PICTURE show one field at a time." },
-    { ROW_HEADER, 0,                      "PRESETS",         NULL },
-    { ROW_SET,    UI_SET_PIC_SLOT,        "Preset slot",     "Which of the three presets Save and Load use." },
-    { ROW_ACTION, ACT_SLOT_SAVE,          "Save to slot",    "Keeps brightness ... colour above in the chosen slot, for this camera or this light." },
-    { ROW_ACTION, ACT_SLOT_LOAD,          "Load slot",       "Sets brightness ... colour above from the chosen slot." },
-    { ROW_ACTION, ACT_GOGGLE,             "Goggle look",     "Sets the rows above to a goggle-like look: colour fix on, richer colour, crisper." },
-    { ROW_ACTION, ACT_RESET,              "Reset picture",   "Puts every setting on this tab back to its starting value; the slots stay." },
+    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Lifts or lowers the picture; 0 is the camera's own. LEFT / RIGHT or a held key: 10 a step.", LV_BASIC },
+    { ROW_SET,    UI_SET_CONTRAST,        "Contrast",        "Stretches or squeezes dark to light, and the colour with it; 100 % is the camera's own.", LV_BASIC },
+    { ROW_SET,    UI_SET_SATURATION,      "Saturation",      "How strong the colours are: 100 % is what the camera sends, 0 % is black and white.", LV_BASIC },
+    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours, all the way round; 0 follows the colour burst.", LV_ADV },
+    { ROW_SET,    UI_SET_GAMMA,           "Gamma",           "Above 1.00 lighter mid-tones, below darker; black and white stay where they are.", LV_ADV },
+    { ROW_SET,    UI_SET_BLACK_LEVEL,     "Black level",     "The camera's black: AUTO is 7.5 IRE on NTSC, 0 on PAL. Lower it if shadows look crushed.", LV_ADV },
+    { ROW_SET,    UI_SET_WHITE_LEVEL,     "White level",     "The level shown as white, 100 IRE by the standard. Higher if bright parts blow out.", LV_ADV },
+    { ROW_SET,    UI_SET_HIGHLIGHTS,      "Highlights",      "Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them.", LV_ADV },
+    { ROW_SET,    UI_SET_COLOUR_TEMP,     "Colour temp",     "White balance: - warmer (amber), + cooler (blue).", LV_ADV },
+    { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta.", LV_ADV },
+    { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour the radio loses and turns in bright parts (pale or pink walls).", LV_ADV },
+    { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise.", LV_BASIC },
+    { ROW_SET,    UI_SET_DMA_DETAIL,      "DMA detail",      "DMA only. FINE: less dot crawl on colour edges. CRISP: sharper as well (FINE when the signal is weak).", LV_ADV },
+    { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail.", LV_ADV },
+    { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal.", LV_ADV },
+    { ROW_HEADER, 0,                      "SCREEN",          NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_ASPECT,          "Aspect",          NULL /* per value, see aspect_help */, LV_BASIC },
+    { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored.", LV_BASIC },
+    { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down.", LV_BASIC },
+    { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark.", LV_ADV },
+    { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY keeps picture and OSD still. STEADY OSD / STEADY PICTURE show one field at a time.", LV_ADV },
+    { ROW_HEADER, 0,                      "PRESETS",         NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_PIC_SLOT,        "Preset slot",     "Which of the three presets Save and Load use.", LV_ADV },
+    { ROW_ACTION, ACT_SLOT_SAVE,          "Save to slot",    "Keeps brightness ... colour above in the chosen slot, for this camera or this light.", LV_ADV },
+    { ROW_ACTION, ACT_SLOT_LOAD,          "Load slot",       "Sets brightness ... colour above from the chosen slot.", LV_ADV },
+    { ROW_ACTION, ACT_GOGGLE,             "Goggle look",     "Sets the rows above to a goggle-like look: colour fix on, richer colour, crisper.", LV_BASIC },
+    { ROW_ACTION, ACT_RESET,              "Reset picture",   "Puts every setting on this tab back to its starting value; the slots stay.", LV_BASIC },
 };
 
 static const ui_row_t rows_signal[] = {
-    { ROW_SET,    UI_SET_ANTENNA,   "Antenna",        "AUTO uses the stronger antenna; A or B keeps one fixed." },
-    { ROW_SET,    UI_SET_GAIN,      "Gain",           "AUTO sets the receiver gain itself; a fixed level can help very close to the transmitter." },
-    { ROW_HEADER, 0,                "ON SCREEN",      NULL },
-    { ROW_SET,    UI_SET_BANNER,    "Banner",         "When the channel banner shows: never, for 4 seconds after a change, or all the time." },
-    { ROW_SET,    UI_SET_READOUT,   "Signal readout", "How the banner shows the signal: bars, a dB number, or both." },
-    { ROW_SET,    UI_SET_NO_SIGNAL, "Without signal", "What the screen shows when the picture is lost; NO SIGNAL always shows." },
-    { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL },
-    { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE shows whole frames; LOW DELAY shows rows as they come; LOWEST DELAY may tear." },
-    { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO: the screen's best. A new mode is undone after 10 s unless you press OK." },
-    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO: the least delay the screen takes. Undone after 10 s without OK." },
-    { ROW_ACTION, ACT_HDMI_TEST,    "HDMI test",      "Tries the modes that suit this screen, best first, 10 s each. Press OK on one you can see to keep it." },
-    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Screen in step with the camera: less delay. AUTO: where the screen takes it. OFF if it flickers or goes dark." },
-    { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
-    { ROW_HEADER, 0,                "RECEPTION",      NULL },
-    { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
-    { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
-    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
-    { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
-    { ROW_SET,    UI_SET_AUDIO,     "Audio",          "DMA only. The transmitter's microphone over HDMI: most send it on 6.5 MHz, some on 6.0." },
-    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "DMA (default) reads every sample, antenna diversity per line; STANDARD is the fallback. Restarts, ~30 s." },
+    { ROW_SET,    UI_SET_ANTENNA,   "Antenna",        "AUTO uses the stronger antenna; A or B keeps one fixed.", LV_ADV },
+    { ROW_SET,    UI_SET_GAIN,      "Gain",           "AUTO sets the receiver gain itself; a fixed level can help very close to the transmitter.", LV_ADV },
+    { ROW_HEADER, 0,                "ON SCREEN",      NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_BANNER,    "Banner",         "When the channel banner shows: never, for 4 seconds after a change, or all the time.", LV_BASIC },
+    { ROW_SET,    UI_SET_READOUT,   "Signal readout", "How the banner shows the signal: bars, a dB number, or both.", LV_BASIC },
+    { ROW_SET,    UI_SET_NO_SIGNAL, "Without signal", "What the screen shows when the picture is lost; NO SIGNAL always shows.", LV_BASIC },
+    { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE shows whole frames; LOW DELAY shows rows as they come; LOWEST DELAY may tear.", LV_BASIC },
+    { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO: the screen's best. A new mode is undone after 10 s unless you press OK.", LV_BASIC },
+    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO: the least delay the screen takes. Undone after 10 s without OK.", LV_BASIC },
+    { ROW_ACTION, ACT_HDMI_TEST,    "HDMI test",      "Tries the modes that suit this screen, best first, 10 s each. Press OK on one you can see to keep it.", LV_ADV },
+    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Screen in step with the camera: less delay. AUTO: where the screen takes it. OFF if it flickers or goes dark.", LV_ADV },
+    { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops.", LV_BASIC },
+    { ROW_HEADER, 0,                "RECEPTION",      NULL, LV_BASIC },
+    { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line.", LV_ADV },
+    { ROW_SET,    UI_SET_FUSION,    "Antennas",       "SELECT: the better antenna. FUSION: both decoded together (experimental, more CPU). Restarts, ~30 s.", LV_ADV },
+    { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged.", LV_ADV },
+    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it.", LV_ADV },
+    { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static.", LV_ADV },
+    { ROW_SET,    UI_SET_AUDIO,     "Audio",          "DMA only. The transmitter's microphone over HDMI: most send it on 6.5 MHz, some on 6.0.", LV_ADV },
+    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "DMA (default) reads every sample, antenna diversity per line; STANDARD is the fallback. Restarts, ~30 s.", LV_ADV },
 };
 
 static const ui_row_t rows_dvr[] = {
-    { ROW_ACTION, ACT_RECORD,            "Record",              "Starts or stops recording, the same as the REC key." },
-    { ROW_ACTION, ACT_RECORDINGS,        "Recordings",          "Plays or deletes the recordings on the memory card." },
-    { ROW_SET,    UI_SET_DVR_QUALITY,    "Quality",             "A higher bit rate looks better and fills the card faster." },
-    { ROW_INFO,   INFO_FORMAT,           "Format",              "Recordings are H.264 video in MP4 files." },
-    { ROW_SET,    UI_SET_DVR_ON_LOSS,    "When signal is lost", "KEEP goes on recording the static; PAUSE waits until the picture comes back." },
-    { ROW_INFO,   INFO_SPACE,            "Space left",          "Free space on the memory card." },
-    { ROW_SET,    UI_SET_RXLOG,          "Reception log",       "Writes a small signal log (.csv) next to each recording, or always, for test reports." },
-    { ROW_SET,    UI_SET_REC_MARK,       "Recording mark",      "ON shows REC and the time in a corner of the picture while recording; OFF keeps it clean." },
+    { ROW_ACTION, ACT_RECORD,            "Record",              "Starts or stops recording, the same as the REC key.", LV_BASIC },
+    { ROW_ACTION, ACT_RECORDINGS,        "Recordings",          "Plays or deletes the recordings on the memory card.", LV_BASIC },
+    { ROW_SET,    UI_SET_DVR_QUALITY,    "Quality",             "A higher bit rate looks better and fills the card faster.", LV_BASIC },
+    { ROW_INFO,   INFO_FORMAT,           "Format",              "Recordings are H.264 video in MP4 files.", LV_ADV },
+    { ROW_SET,    UI_SET_DVR_ON_LOSS,    "When signal is lost", "KEEP goes on recording the static; PAUSE waits until the picture comes back.", LV_BASIC },
+    { ROW_INFO,   INFO_SPACE,            "Space left",          "Free space on the memory card.", LV_BASIC },
+    { ROW_SET,    UI_SET_RXLOG,          "Reception log",       "Writes a small signal log (.csv) next to each recording, or always, for test reports.", LV_ADV },
+    { ROW_SET,    UI_SET_REC_MARK,       "Recording mark",      "ON shows REC and the time in a corner of the picture while recording; OFF keeps it clean.", LV_BASIC },
 };
 
 static const ui_row_t rows_system[] = {
-    { ROW_ACTION, ACT_BACK_HD,      "Back to HD",   "Restarts the radio in HD digital mode; press OK twice." },
-    { ROW_SET,    UI_SET_STARTUP,   "Start-up",     "What the box starts in after power-on: ALWAYS HD is its normal HD mode, REMEMBER the mode in use last." },
-    { ROW_SET,    UI_SET_LOOK,      "Look",         "The colour theme; this version has the fpvOS look only." },
-    { ROW_SET,    UI_SET_MENU_SIDE, "Menu side",    "Puts the menu and the channel panel on the left or the right edge." },
-    { ROW_SET,    UI_SET_DEBUG_LOG, "Debug log",    "Writes a log file for reporting problems." },
-    { ROW_SET,    UI_SET_USB_VIDEO, "USB video",    "ON sends the picture as a webcam over the USB-C port, for a phone or PC. The USB link drops for a second." },
-    { ROW_ACTION, ACT_DIAG,         "Diagnostic capture", "Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report." },
-    { ROW_HEADER, 0,                "INFO",         NULL },
-    { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
-    { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed." },
-    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box; with a radio that reports it, the radio's own too." },
-    { ROW_INFO,   INFO_SCREEN,      "Screen",       "The screen's name as it reports it (EDID), the display mode in use and why." },
+    { ROW_ACTION, ACT_BACK_HD,      "Back to HD",   "Restarts the radio in HD digital mode; press OK twice.", LV_BASIC },
+    { ROW_SET,    UI_SET_STARTUP,   "Start-up",     "What the box starts in after power-on: ALWAYS HD is its normal HD mode, REMEMBER the mode in use last.", LV_BASIC },
+    { ROW_SET,    UI_SET_LOOK,      "Look",         "The colour theme; this version has the fpvOS look only.", LV_ADV },
+    { ROW_SET,    UI_SET_MENU_SIDE, "Menu side",    "Puts the menu and the channel panel on the left or the right edge.", LV_BASIC },
+    { ROW_SET,    UI_SET_DEBUG_LOG, "Debug log",    "Writes a log file for reporting problems.", LV_ADV },
+    { ROW_SET,    UI_SET_USB_VIDEO, "USB video",    "ON sends the picture as a webcam over the USB-C port, for a phone or PC. The USB link drops for a second.", LV_ADV },
+    { ROW_ACTION, ACT_DIAG,         "Diagnostic capture", "Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report.", LV_ADV },
+    { ROW_SET,    UI_SET_ADVANCED,  "Advanced settings", "ON shows every row: radio, decoder and picture fine-tuning, test tools. OFF: the everyday rows only.", LV_BASIC },
+    { ROW_HEADER, 0,                "INFO",         NULL, LV_BASIC },
+    { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0.", LV_BASIC },
+    { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed.", LV_ADV },
+    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box; with a radio that reports it, the radio's own too.", LV_BASIC },
+    { ROW_INFO,   INFO_SCREEN,      "Screen",       "The screen's name as it reports it (EDID), the display mode in use and why.", LV_ADV },
 };
 
 #define TAB(name, r) { name, r, (int)(sizeof r / sizeof r[0]) }
@@ -108,14 +110,58 @@ const ui_tab_t ui_tabs[UI_NTABS] = {
 
 int ui_row_selectable(const ui_row_t *r) { return r->kind != ROW_HEADER; }
 
+/* the basic menu: the receiver turned the Advanced settings row on (ui_set_advanced_toggle) and the row says OFF */
+int ui_menu_basic(const ui_t *ui) { return ui->adv_toggle && !ui->val[UI_SET_ADVANCED]; }
+
+void ui_set_advanced_toggle(ui_t *ui, int on)
+{
+    ui->adv_toggle = on != 0;
+    ui->dirty = 1;
+}
+
+int ui_rows_any(const ui_t *ui, const ui_row_t *rows, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (ui_row_selectable(&rows[i]) && ui_row_visible(ui, &rows[i])) return 1;
+    return 0;
+}
+
+int ui_tab_visible(const ui_t *ui, int tab)
+{
+    if (tab < 0 || tab >= UI_NTABS) return 0;
+    return !ui_menu_basic(ui) || ui_rows_any(ui, ui_tabs[tab].rows, ui_tabs[tab].nrows);
+}
+
+/* basic menu: a header shows only with a row under it (up to the next header or the tab's end). Headers outside
+   ui_tabs (none today) show. */
+static int header_has_rows(const ui_t *ui, const ui_row_t *h)
+{
+    for (int t = 0; t < UI_NTABS; t++) {
+        const ui_tab_t *tab = &ui_tabs[t];
+        if (h < tab->rows || h >= tab->rows + tab->nrows) continue;
+        int i = (int)(h - tab->rows) + 1, j = i;
+        while (j < tab->nrows && tab->rows[j].kind != ROW_HEADER) j++;
+        return ui_rows_any(ui, tab->rows + i, j - i);
+    }
+    return 1;
+}
+
 int ui_row_visible(const ui_t *ui, const ui_row_t *r)
 {
+    if (r->kind == ROW_SET && r->id == UI_SET_ADVANCED) return ui->adv_toggle;
+    if (ui_menu_basic(ui)) {                              /* (the rows' own conditions below still apply) */
+        if (r->level == LV_ADV) return 0;
+        if (r->kind == ROW_HEADER && !header_has_rows(ui, r)) return 0;
+    }
     if (r->kind == ROW_ACTION && r->id == ACT_RECORDINGS) return ui->ops.rec_count && ui->ops.rec_info;
     if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA) return ui->st.can_force_antenna;  /* needs radio support */
     if (r->kind == ROW_SET && r->id == UI_SET_DIVERSITY) return ui->st.can_diversity;
+    if (r->kind == ROW_SET && r->id == UI_SET_FUSION) return ui->st.can_fusion;     /* the DMA path, the pair stream built in, its radio image there */
     if (r->kind == ROW_SET && r->id == UI_SET_VSYNC_LOCK) return ui->st.can_vsync_lock;
-    if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
-        return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
+    if (r->kind == ROW_SET && r->id == UI_SET_HUE)
+        return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel) */
+    /* (Level colour fix: shown with PAL too - the fast decoder's fix is PAL's and NTSC's and ON by default, so it must
+        be reachable to turn it off on a PAL picture) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
     if (r->kind == ROW_ACTION && r->id == ACT_HDMI_TEST) return ui->ops.out_modes && ui->ops.out_apply && ui->ops.out_candidates;
     if (r->kind == ROW_INFO && r->id == INFO_SCREEN) return ui->st.screen_name != NULL;
@@ -141,6 +187,11 @@ static void menu_safe_rows(ui_t *ui)
 /* keep the menu cursor off rows that are hidden (on opening, changing tab, or when a row goes away) */
 static void menu_fix_sel(ui_t *ui)
 {
+    if (!ui_tab_visible(ui, ui->tab)) {                  /* (basic menu: a tab with no row left; SYSTEM always has one) */
+        for (int n = 1; n < UI_NTABS; n++)
+            if (ui_tab_visible(ui, (ui->tab + n) % UI_NTABS)) { ui->tab = (ui->tab + n) % UI_NTABS; break; }
+        ui->editing = 0;
+    }
     const ui_tab_t *t = &ui_tabs[ui->tab];
     int i = ui->sel[ui->tab];
     if (ui_row_selectable(&t->rows[i]) && ui_row_visible(ui, &t->rows[i])) return;
@@ -927,7 +978,9 @@ static void key_menu(ui_t *ui, ui_key_t key)
         break;
     case UI_KEY_LEFT:
     case UI_KEY_RIGHT: {
-        int t = ui->tab + (key == UI_KEY_RIGHT ? 1 : -1);
+        const int d = key == UI_KEY_RIGHT ? 1 : -1;
+        int t = ui->tab + d;
+        while (t >= 0 && t < UI_NTABS && !ui_tab_visible(ui, t)) t += d;    /* (basic menu: past a tab with no row) */
         if (t >= 0 && t < UI_NTABS) {
             ui->tab = t;
             ui->hd_armed = 0;

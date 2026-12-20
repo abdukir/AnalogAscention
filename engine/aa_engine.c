@@ -28,6 +28,7 @@
 #include "aa_latdbg.h"
 #include "aa_fast.h"
 #include "aa_rxlog.h"
+#include "aa_fusion.h"
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -336,7 +337,127 @@ static void dma_taps_init(void) {
     dma_taps_have_old = 1;
     fprintf(stderr, "aa: AA_DMA_TAPS: %d words from BB+0x%03x (radio's 0x%08x -> 0x%08x ...)\n", dma_ntaps, dma_ntaps ? dma_taps[0] : 0, dma_ntaps ? dma_taps_old[0] : 0, dma_ntaps ? dma_taps[1] : 0);
 }
+// The two-antenna pair stream (test setting AA_FUSION_STREAM=1 with the DMA sample path; radio image
+// analogascention-dmafuse.img, firmware/dmafuse; engine/aa_fusion.h): STREAM mode 61 with the bus clock at 300 MHz (the
+// receiver's own rate word and taps; AA_FUSION_RATE=1 / AA_FUSION_TAPS=1: 0x30000000, 20.0 MS/s, and w20a), all set by
+// aa_fusion_radio_start and put back by aa_fusion_radio_stop. Its frames ('AAP1') go to aa_fusion_frame (counted, then the hook aa_fusion_set_hook: the
+// pair decoder's meeting point; without one nothing is shown). The fusion thread renews the clock's dead man every
+// second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
+// setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual; sel: the
+// radio puts the stronger antenna on both channels per unit, AA_FUSION_SEL_HYS / _DWELL / AA_FUSION_AVG) and
+// logs the stream. A start the radio refuses (another image, a clock not at stock): mode 59 as without the setting.
+static uint64_t fus_pushed, fus_dropped;   // (fusion_to_fast: frames into the fast decoder's queue, dropped there)
+// The radio's options (HCLK op 10, sent at every start): AA_FUSION_OPT (bits: 1 no chained units, 2 the counter
+// source for the bench, 4 / 8 channel 0 / 1 priority, 16 no link check; [15:8] chain length), AA_FUSION_N0 / _N1
+// (stamp reads 1 .. 3).
+static int fusion_on, fus_auto; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
+static int fus_req(void *u, uint32_t id, const void *in, uint32_t inlen, void *out, uint32_t cap, uint32_t *got) {
+    (void)u; pthread_mutex_lock(&req_mu);
+    const int r = arlink_request(id, in, inlen, out, cap, got, 2000);
+    pthread_mutex_unlock(&req_mu);
+    return r;
+}
+static int fusion_request(void) {
+    pthread_mutex_lock(&fus_mu);
+    const int r = aa_fusion_radio_start(&fus);
+    fprintf(stderr, "aa: pair stream (STREAM mode 61, hclk %s, rate word %s, taps %s, policy %d) -> %d%s%s\n", fus.hclk ? "300" : "stock",
+            fus.rate ? "0x30000000" : "as it is", fus.taps ? "w20a" : "as they are", fus.policy, r, r ? " at " : "", r && fus.last_step ? fus.last_step : "");
+    pthread_mutex_unlock(&fus_mu);
+    if (!r) { dma_mode = AA_FUSION_MODE; dma_chain = 0; }
+    return r;
+}
+static void fusion_stop(void) {
+    pthread_mutex_lock(&fus_mu);
+    aa_fusion_radio_stop(&fus);
+    fprintf(stderr, "aa: pair stream stopped: STREAM 0, hclk back (0x%08x), rate word 0x%08x and the radio's taps back%s\n", fus.hclk_reply[0], fus.rate_old,
+            fus.rate_set || fus.taps_set ? " (NOT all written back)" : "");
+    pthread_mutex_unlock(&fus_mu);
+}
+static void pin(int core);
+static void *fusionctl(void *arg) {
+    (void)arg; pin(3);
+    const int pol0 = fus.policy; int pol_sent = fus.policy; double t_renew = now_s(), t_log = t_renew, t_rs = 0, back = 1, t_ok = t_renew;
+    aa_fusion_stats_t s0; aa_fusion_stats(&s0);
+    aa_fusion_auto_t au0; aa_fusion_auto_get(&au0);
+    uint64_t ap_n = 0, ap_fail = 0, ev_seen = 0; double ap_sum = 0, ap_max = 0;   // (the automatic choice's requests: count, refused, time taken; its moves logged)
+    while (running) {
+        // (the automatic choice - fusion-auto, aa_fusion.h - is asked every 2 ms, its policy sent at once: a request
+        // takes ~1 - 3 ms; the reader decides per unit and never waits for the radio)
+        usleep(fus_auto ? 2000 : 20000);
+        const double now = now_s();
+        {   // (the menu's antenna: A / B held = that antenna on both channels; AUTO = AA_FUSION_POLICY's, default dual - or,
+            // with the automatic choice on, the one it asks for now)
+            const int aw = ant_want, aww = fus_auto && !aw ? aa_fusion_auto_want() : -1, pol = aw == 1 ? 2 : aw == 2 ? 3 : aww >= 0 ? aww : pol0;
+            if (pol != pol_sent) {
+                const double tq = now_s();
+                pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_policy(&fus, pol); pthread_mutex_unlock(&fus_mu);
+                if (aww >= 0) { const double q = now_s() - tq; ap_n++; ap_sum += q; if (q > ap_max) ap_max = q; if (r) ap_fail++; }
+                else fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : pol == 3 ? "antenna B on both channels" : "the stronger antenna per unit (sel)", r);
+                if (!r) pol_sent = pol;
+            }
+        }
+        if (fus_auto) {   // (the choice's moves as they happen: the reader's time, monotonic us)
+            aa_fusion_auto_health_set(aa_fast_health());              // (the decoder's lock losses + re-levels for the choice's health rule: two loads)
+            aa_fast_set_pair_select(!ant_want && aa_fusion_auto_dsel());   // (its first answer: the decoder's per-block selection; never with the menu's antenna held)
+            aa_fusion_auto_ev_t ev[8]; const int n = aa_fusion_auto_events(&ev_seen, ev, 8);
+            for (int i = 0; i < n; i++) fprintf(stderr, "aa: pair auto: at %.3f s %s -> %s (C/N A %.1f B %.1f dB)%s\n", ev[i].t_us / 1e6, ev[i].from == 0 ? "both antennas" : "one antenna",
+                                                ev[i].to == 0 ? "both antennas" : ev[i].ant ? "antenna B" : "antenna A", ev[i].cn_a, ev[i].cn_b,
+                                                ev[i].why == 1 ? " - the decoder losing its lock on both" : ev[i].why == 2 ? " - both again, a try" : ev[i].why == 3 ? " - both again: one antenna no better, the health rule rests" : ev[i].why == 4 ? " - the decoder losing its lock: one antenna per block" : "");
+        }
+        if (now - t_renew >= 1.0) {                                   // (the clock's dead man: renewed every second)
+            t_renew = now;
+            pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_renew(&fus); const uint32_t code = fus.hclk_reply[11]; pthread_mutex_unlock(&fus_mu);
+            if (r == -1 && running && now - t_rs >= back) {           // (the radio lowered it: its dead man, or mode 61 stopped)
+                fprintf(stderr, "aa: pair stream: the radio has lowered the bus clock (mode 61's last stop code %u): the stream asked for again\n", code);
+                t_rs = now; back = back * 2 > 10 ? 10 : back * 2;
+                (void)fusion_request();
+            } else if (r && r != -1) fprintf(stderr, "aa: pair stream: dead-man renewal -> %d\n", r);
+            if (now - t_rs > 30) back = 1;
+        }
+        if (now - t_log >= 5.0) {
+            aa_fusion_stats_t s; aa_fusion_stats(&s); const double dt = now - t_log; t_log = now;
+            const uint64_t df = s.frames - s0.frames, dp = s.pairs - s0.pairs;
+            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in; channel order sure / likely / none %llu / %llu / %llu), levels A %u B %u, antenna switches %llu, units chosen from the unit before %llu; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
+                    df / dt, dp / dt / 1e6, (double)dp * 4.0 / dt / 1e6, s.p256 / 256.0, s.rate_word,
+                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), (unsigned long long)(s.order_conf[2] - s0.order_conf[2]), (unsigned long long)(s.order_conf[1] - s0.order_conf[1]), (unsigned long long)(s.order_conf[0] - s0.order_conf[0]), s.level_a, s.level_b, (unsigned long long)(s.switches - s0.switches), (unsigned long long)(s.near - s0.near),
+                    (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
+                    s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
+            if (s.hooked && fast_dec) {                                  // (the pair decoder: its CPU a frame - one unit, about 204 us of signal at hclk 300)
+                aa_fast_info_t fi; aa_fast_info(&fi); const double fus_us = df ? dt * 1e6 / (double)df : 0;
+                fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f, p99 %.0f; since the start mean %.0f p99 %.0f most %.0f); C/N %.1f dB; governor: %llu units as one chain (%llu weak class), asked %llu queue / %llu budget, %llu frames skipped to catch up, load %.0f %%; fields %llu, without lock %llu, lock losses %llu\n",
+                        (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.lat_p99_us, fi.lat_all_us, fi.lat_all_p99_us, fi.lat_all_max_us, fi.cn_a,
+                        (unsigned long long)fi.gov_cheap, (unsigned long long)fi.gov_weak, (unsigned long long)fi.gov_queue, (unsigned long long)fi.gov_budget, (unsigned long long)fi.skipped, 100 * fi.load, (unsigned long long)fi.fields, (unsigned long long)fi.nosig_fields, (unsigned long long)fi.lock_losses);
+                fprintf(stderr, "aa: pair levels: the check's looks off the signal's top %llu, window moves held for one %llu, windows put back to their start %llu (by the check, the lock ended %llu)\n",
+                        (unsigned long long)fi.tc_wrong, (unsigned long long)fi.tc_held, (unsigned long long)fi.tw_rec, (unsigned long long)fi.tw_top);
+                if (fi.e2e_us > 0)                                       // (the pipeline: the whole way to the slots, and the stages after the first)
+                    fprintf(stderr, "aa: pair pipeline: read -> slots done %.0f us (last window mean %.0f, p99 %.0f; since the start mean %.0f, most %.0f); second stage %.1f us a unit (p99 %.0f, most %.0f); middle stage %s %.1f us a unit (p99 %.0f, most %.0f), %llu units; waits: the first stage on the middle %llu, the stage before the second on it %llu\n",
+                            fi.e2e_wus, fi.e2e_wus, fi.e2e_p99_us, fi.e2e_us, fi.e2e_max_us, fi.back_us, fi.back_p99_us, fi.back_max_us, fi.mid_on ? "on" : "off", fi.mid_us, fi.mid_p99_us, fi.mid_max_us,
+                            (unsigned long long)fi.mid_units, (unsigned long long)fi.mid_waits, (unsigned long long)fi.pipe_waits);
+            }
+            { char sl[2048]; if (fast_dec && aa_fast_stage_line(sl, sizeof sl)) fprintf(stderr, "aa: pair stages (AA_PAIR_STAGES): %s\n", sl); }
+            if (fus_auto) {   // (the automatic choice over the last 5 s: units per kind, kind changes, its moves, each antenna's C/N)
+                aa_fusion_auto_t a; aa_fusion_auto_get(&a);
+                const uint64_t ku = a.units - au0.units;
+                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most; dwells started again %llu; health: %s, left both %llu (per-block selection %llu, now %d), tries %llu, rests %llu, hold %u ms, count %.1f\n",
+                        a.state == 0 ? "both antennas" : a.state == 2 ? "probing" : a.ant ? "antenna B" : "antenna A", aa_fusion_cn_db(a.r[0]), aa_fusion_cn_db(a.r[1]),
+                        ku ? 100.0 * (double)(a.kinds[0] - au0.kinds[0]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[1] - au0.kinds[1]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[2] - au0.kinds[2]) / (double)ku : 0.0, (unsigned long long)ku,
+                        (unsigned long long)(a.kind_changes - au0.kind_changes), (unsigned long long)(a.probes - au0.probes), (unsigned long long)(a.fade_probes - au0.fade_probes), (unsigned long long)(a.probe_fail - au0.probe_fail),
+                        (unsigned long long)(a.to_single - au0.to_single), (unsigned long long)(a.to_dual - au0.to_dual), (unsigned long long)(a.swaps - au0.swaps),
+                        (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max, (unsigned long long)(a.holds - au0.holds),
+                        a.health ? "on" : "off", (unsigned long long)(a.h_exits - au0.h_exits), (unsigned long long)(a.h_sels - au0.h_sels), a.dsel, (unsigned long long)(a.h_tries - au0.h_tries), (unsigned long long)(a.h_mutes - au0.h_mutes), a.hold_cur, a.hs);
+                if (a.rule == 1)   // (rule 1, through the dips: its moves to one antenna over the last 5 s, and the antennas found unusable)
+                    fprintf(stderr, "aa: pair auto: rule 1 (through the dips): to one antenna after a dip of %u ms %llu, the dual failing in a dip %llu; unusable now: %s\n", a.dip_ms,
+                            (unsigned long long)(a.dip_long - au0.dip_long), (unsigned long long)(a.dip_fail - au0.dip_fail), a.dead == 3 ? "A and B" : a.dead == 1 ? "A" : a.dead == 2 ? "B" : "none");
+                au0 = a; ap_n = ap_fail = 0; ap_sum = ap_max = 0;
+            }
+            s0 = s;
+            if (df) t_ok = now; else if (now - t_ok > 5) fprintf(stderr, "aa: pair stream: no frames for %.0f s\n", now - t_ok);
+        }
+    }
+    return NULL;
+}
 static int dma_request(int chain) {
+    if (fusion_on) return fusion_request();
     if (dma_base == 53) chain = 0;                                    // (mode 53: the radio picks the chain; tap A in the request)
     const int mode = dma_base == 29 || chain ? 29 : dma_base;          // (chain B: mode 29 of the same image, above)
     const int r = dma_send(mode, chain);
@@ -350,6 +471,7 @@ static int dma_request(int chain) {
     return r;
 }
 static int stream(int on) {
+    if (sample_dma && fusion_on && !on) { fusion_stop(); return 0; }
     if (sample_dma && on) return dma_request(dma_chain);
     uint8_t in[12] = {0}; in[0] = on ? stream_mode : 0;
     uint8_t o[16]; uint32_t got = 0;
@@ -1086,8 +1208,35 @@ static int stall_test_drop(int64_t now) {          // AA_STALLTEST=S:D: this fra
     const double s = (double)(now - t_start) * 1e-9;
     return s >= stall_t0 && s < stall_t0 + stall_d;
 }
+// (the pair stream, AA_FUSION_STREAM: counted and handed to the hook, aa_fusion.c; the "rec" hook records it as aaprec
+// does ('AADR' records), for the lab's prana.py)
+// The pair decoder: the fast decoder takes 'AAP1' frames as they are (aaf_frame, the pair branch: two antennas on
+// alternate native samples combined into one stream; units of one antenna on both channels as that antenna at
+// 20 MS/s). The hook runs on the reader thread: the frame is copied into the decoder's queue (aa_fast_push) and decoded
+// on its own thread, as mode 59's frames are.
+static void fusion_to_fast(void *user, const uint8_t *p, size_t len, const aa_fusion_frame_t *f, int64_t t_rd) {
+    (void)user; (void)f;
+    if (!fast_live()) return;                                         // (the classic decoder - sound on with AA_FAST_AUDIO=0 - has no pair branch)
+    const int r = aa_fast_push(p, len, t_rd, 0);
+    if (r == 0) fus_pushed++; else if (r == -1) { fus_dropped++; dma_drop(1); }
+}
+static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
+    aa_fusion_frame(p, len, t_rd);
+    if (fus_auto) aa_fusion_auto_frame(p, len, mono_ns() / 1000);   // (after the frame is with the decoder: its figures cost the reader ~2 us, not the picture)
+    {   // (each antenna's level, as modes 53 - 59 count it: the endless step's own gain per antenna, AA_PG, and its log line)
+        uint64_t s_[2] = {0, 0}, n_[2] = {0, 0}, k_[2] = {0, 0};
+        if (aa_fusion_amp(p, len, s_, n_, k_)) for (int x = 0; x < 2; x++) { pa_sum[x] += s_[x]; pa_cnt[x] += n_[x]; pa_clip[x] += k_[x]; }
+    }
+    r_frames++; r_bytes += len;
+    if (rec_f) {
+        const uint32_t rh[2] = {0x52444141u, (uint32_t)len}; const uint64_t ns = (uint64_t)(now_s() * 1e9);
+        fwrite(rh, 4, 2, rec_f); fwrite(&ns, 8, 1, rec_f); fwrite(p, 1, len, rec_f);
+        if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
+    }
+}
+static int reader_core = 3;            // (the pair stream with the fast decoder: core 0 - aa_engine_start)
 static void *reader(void *arg) {
-    (void)arg; pin(3); rt_prio(10);
+    (void)arg; pin(reader_core); rt_prio(10);
     int64_t t_fill = 0; last_frame_ns = mono_ns();
     static uint8_t buf[16384];
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
@@ -1116,6 +1265,7 @@ static void *reader(void *arg) {
         }
         const uint8_t *p = buf + sizeof(struct arlink_sock_rec);
         size_t len = (size_t)r - sizeof(struct arlink_sock_rec);
+        if (sample_dma && fusion_on) { reader_fusion(p, len, t_rd); continue; }
         if (sample_dma) { reader_dma(p, len, t_rd, &last_seq, &have); continue; }
         if (memcmp(p, "AAS3", 4)) continue;                    // the analog image's frame format 3 only
         uint32_t seq = le32(p + 4), nl = le32(p + 8);
@@ -1383,6 +1533,7 @@ static void es_enter(const char *why) {
 static int rx_narrow, wide_code;
 // An LO move by a direct write (above), timed to field line es_line like a restart; the demodulator's levels move at
 // that line (ardsp_set_rxfilter_line). 0 = written; -1 = not possible here (the caller restarts).
+static int place_tell;   // (AA_PLACE: the fast decoder told of each direct LO move, aa_fast_lo_shift; AA_PLACE_TELL=0 not)
 static int es_lo_direct(int lo_khz, double shift_mhz) {
     if (!es_on || !es_lo_on || es_band_khz < 0 || lo_khz < 4900000 || lo_khz > 6100000) return -1;
     const uint64_t n = (uint64_t)lo_khz * 16777216ull / 20000ull, nb = (uint64_t)es_band_khz * 16777216ull / 20000ull;
@@ -1392,9 +1543,12 @@ static int es_lo_direct(int lo_khz, double shift_mhz) {
     pthread_mutex_lock(&es_mu);
     const int timed = !vbi_wait(es_line, es_lead_us);
     ardsp_set_rxfilter_line(dsp, rx_narrow, shift_mhz, timed ? (int)lrint(es_line) : -1);
+    if (place_tell && fast_live()) aa_fast_lo_shift(shift_mhz, timed ? (int)ceil(es_line) : -1);
+    if (place_tell && getenv("AA_PLACE_DEBUG")) { double lt, lp; int fl = -1, pl = 0; eng_line_timing(&lt, &lp, &fl, &pl); fprintf(stderr, "aa: LO write %+.3f MHz: timed %d, decoder field line %d, at %.4f\n", shift_mhz, timed, fl, now_s()); }
     const int r = poke(0, 2, t, NULL);
     vbi_done();
     if (!r) { lo_word_khz = lo_khz; es_lo_moves++; }
+    else if (place_tell && fast_live()) aa_fast_lo_shift(-shift_mhz, -1);   // (the write failed: the decoder told back at once)
     pthread_mutex_unlock(&es_mu);
     if (r) fprintf(stderr, "aa: endless step: direct LO write -> %d\n", r);
     return r ? -1 : 0;
@@ -1434,7 +1588,7 @@ static void pa_tick(void) {
     }
 }
 // Each antenna's own gain (AA_PG; see es_pg_tick). es_delta[x]: counts above the automatic gain's hint.
-static int pg_mode = 0; static double pg_floor = 24.0; static int pg_max = 12;
+static int pg_mode = 0; static double pg_floor = 24.0; static int pg_max = 12; static double pg_band = 1.2589;   // (AA_PG_BAND: dB, as a ratio)
 static void es_set_common(int hint, int timed) {
     pthread_mutex_lock(&es_mu);
     es_common = hint;
@@ -1464,7 +1618,11 @@ static void es_pg_tick(void) {
         if (a < 0) continue;
         if (pa_n[x] >= 64 && pa_clip_pct[x] > 1.0) { nd[x] -= 6; over[x] = 0; }
         else if (pg_mode == 2) {
-            if (a < 22 || a > 100) nd[x] += (int)lrint(20.0 * log10(55.0 / (a > 1 ? a : 1)) / 1.05);
+            // (a dead band of 22 .. 100 around the target 55 (-8 / +5 dB) is wide enough for mode 59's measurements; the
+            // pair stream reads both antennas at once and B 6 dB under A stayed there (bench p10, B 24 / A 49): there
+            // +-AA_PG_BAND dB, default 2)
+            const double lo = fusion_on ? 55.0 / pg_band : 22.0, hi = fusion_on ? 55.0 * pg_band : 100.0;
+            if (a < lo || a > hi) nd[x] += (int)lrint(20.0 * log10(55.0 / (a > 1 ? a : 1)) / 1.05);
         } else {
             if (a < 0.8 * pg_floor) nd[x] += (int)ceil(20.0 * log10(pg_floor / (a > 1 ? a : 1)) / 1.05);
             else if (nd[x] > 0 && a > 1.8 * pg_floor) { if (++over[x] >= 4) { nd[x] -= (int)floor(20.0 * log10(a / (1.3 * pg_floor)) / 1.05); over[x] = 0; } }
@@ -1508,7 +1666,7 @@ static void es_tick(void) {
         }
     }
     if (scanning()) { if (es_on) es_leave("channel search"); return; }
-    if (!es_on) { if (cur_gain >= 0) es_enter(es_enters ? "again" : "mode 59"); return; }
+    if (!es_on) { if (cur_gain >= 0) es_enter(es_enters ? "again" : fusion_on ? "mode 61" : "mode 59"); return; }
     if (es_fix_t > 0 && now >= es_fix_t) {                              // (the length register back to a field, the gain words once more)
         pthread_mutex_lock(&es_mu);
         if (es_fix_t > 0 && es_on) {
@@ -2040,11 +2198,37 @@ static int narrow_switches, afc_moves, g1_kicks;
 //    trap, back to the target, without the picture flag (its step needed 2 s of flag, which that picture breaks).
 static int afc_on = 1, afc_khz, afc_max = 2500, afc_trap_ticks = 20, afc_jumps; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65, afc_zone = 0.35;
 static int afc_side_on = 1, afc_side, afc_dn, afc_bzone = 1, afc_flips; static double afc_below = -0.8, afc_blank = 1.31, afc_fade_db = 3.0, afc_cnref = -99;
-static void afc_reside(void) { afc_side = 0; afc_dn = 0; afc_cnref = -99; }   // (a start, a tune, back from narrow: decide the side again)
+static int pl_nup, pl_ndn, pl_hold; static uint64_t pl_fno; static double pl_cnref = -99, pl_g, pl_prev = 99;   // (place_tick's state: AA_PLACE, below)
+static void afc_reside(void) { afc_side = 0; afc_dn = 0; afc_cnref = -99; pl_nup = pl_ndn = pl_hold = 0; pl_fno = 0; pl_cnref = -99; pl_g = 0; pl_prev = 99; }   // (a start, a tune, back from narrow: decide the side again)
 // The dead band and the time outside it before a step, per side of the target (sessions/2026-12-08/afcsag): the high
 // side (away from the LO) and the low side (toward the LO's notch). Negative / 0: as before (0.15 MHz over 40 ticks with
 // the endless step, else 0.05 over 10). AA_AFC_DBHI, AA_AFC_DBLO (MHz), AA_AFC_NHI, AA_AFC_NLO (50 ms ticks).
 static double afc_db_hi = -1, afc_db_lo = -1; static int afc_n_hi, afc_n_lo;
+// Carrier placement (AA_PLACE; 0, the default: the rules above, unchanged). Study 2026-12-20 (explore/placement): an
+// FPV VTX's video input is AC coupled, so its carrier moves with the picture's brightness - on the bench (Pi -> FC OSD
+// chip -> VTX, LO fixed) the sync tip -0.99 MHz on black, +2.22 on white, in one field and then ringing +-1.5 MHz for
+// ~8 fields; a bright field's bottom rows another 0.2 - 0.7 MHz higher than its top. The straddle these rules hold
+// (tip +0.65: tip above the notch, blanking and burst below it) is the right place for the colour (the colour-bearing
+// levels' chroma sidebands inside the channel filter), but its window is narrow: a brighter picture puts the blanking
+// and the burst on the notch (hue flips, colour gone at the bottom of bright pictures), a darker one the tip; and the
+// rules above take seconds to follow (2 s of picture flag for a 300 kHz step; a blanking zone placed for a 1.31 MHz
+// sync depth, where the bench's camera has 1.88 and the Pi 2.16).
+//  AA_PLACE=1: the last field's MEAN tracked tip (the decoder's own levels over the picture rows, not one row's reading)
+//    held at place_tgt1 (+0.65; AA_PLACE_K > 0: k sync depths, place_lo .. place_hi): a move after place_nup ticks
+//    (200 ms) more than place_db1 away, on readings that agree within place_stab (the VTX rings ~8 fields after a
+//    brightness step), the whole way at once (place_step > 0: in steps of that much, but for a move across the LO or
+//    off the notch - the bench: many small moves during the ringing cost more locks than one). Every VTX ends above
+//    the LO (one jump for one that starts below).
+//  AA_PLACE=2: below the LO - the field's HIGHEST tip held at place_tgt (-1.2), toward the LO after place_nup ticks
+//    more than place_dbup, away after place_ndn (1 s) more than place_dbdn with the picture flag. Nothing of the sync
+//    or the burst near the notch, but the colour-bearing levels' lower chroma sidebands past the channel's edge: the
+//    bench's colour 0.44 - 0.66 of the straddle's. For comparison only.
+//  With either, the fast decoder is told of each direct LO write (place_tell, aa_fast_lo_shift -> aaf_lo_shift): untold,
+//    its levels stayed put and the move's field lost the lock (the bench: 180 - 240 rows a move). AA_PLACE_TELL=0: not.
+// AA_PLACE_TGT1, AA_PLACE_K / _LO / _HI, AA_PLACE_DB, AA_PLACE_STAB, AA_PLACE_STEP (MHz); AA_PLACE_TGT, AA_PLACE_DBUP /
+// _DBDN (MHz), AA_PLACE_NUP / _NDN (50 ms ticks); AA_PLACE_MAX (kHz); AA_PLACE_REF=0: the tracked tip of the moment.
+static int place_on, place_nup = 4, place_ndn = 20, place_max = 3500, place_ref = 1, place_moves; static double place_tgt = -1.2, place_dbup = 0.10, place_dbdn = 0.35, place_k = 0, place_tgt1 = 0.65, place_db1 = 0.10, place_lo = 0.35, place_hi = 1.2, place_stab = 0.15, place_step = 0;
+static void place_tick(const ardsp_stats_t *st, int pic);
 static void afc_tick(const ardsp_stats_t *st, int pic);
 static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }
 static int rx_tune_code(int khz) {
@@ -2214,13 +2398,28 @@ static void es_flt_tick(double now, double clip_pct) {
         es_filter(want ? es_flt_mode : 0); t_dn = t_up = -1;
     }
 }
+// (why the AFC did not act, counted per rx_tick (50 ms) and logged every 5 s while the pair stream or the endless step
+// runs: bench p11, mode 61 on the endless step, the tip on the LO's notch for minutes with 'AFC +0 kHz, 0 moves')
+enum { AW_TICK, AW_GAIN, AW_BUSY, AW_NARROW, AW_OFF, AW_LEV, AW_WEAK, AW_NOPIC, AW_SIDE, AW_HOLD, AW_N };
+static uint64_t afc_why[AW_N];
 static void rx_tick(const ardsp_stats_t *st) {
     static double t_pic, t_nopic; static int dn_n, up_n, hold_n;
     const double now = now_s();
+    {
+        static double t_aw; afc_why[AW_TICK]++;
+        if ((fusion_on || es_want) && now - t_aw >= 5.0) {
+            if (t_aw > 0)
+                fprintf(stderr, "aa: AFC: %llu ticks: no gain %llu, search / filter pending %llu, narrow change %llu, off %llu, no levels %llu, weak stage %llu, no picture %llu, side unknown %llu, hold %llu | tip %+.2f MHz, target side %d, error %+.2f, AFC %+d kHz, %d moves, %d jumps; levels %d, weak %d, locked %d\n",
+                        (unsigned long long)afc_why[AW_TICK], (unsigned long long)afc_why[AW_GAIN], (unsigned long long)afc_why[AW_BUSY], (unsigned long long)afc_why[AW_NARROW],
+                        (unsigned long long)afc_why[AW_OFF], (unsigned long long)afc_why[AW_LEV], (unsigned long long)afc_why[AW_WEAK], (unsigned long long)afc_why[AW_NOPIC],
+                        (unsigned long long)afc_why[AW_SIDE], (unsigned long long)afc_why[AW_HOLD], st->sync_mhz, afc_side, afc_err, afc_khz, afc_moves, afc_jumps, st->lev_ok, fast_live() ? st->weak_active : -1, st->locked);
+            t_aw = now; memset(afc_why, 0, sizeof afc_why);
+        }
+    }
     const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
     if (st->fade) t_nopic = now;                                      // (a fade the line loop coasts through: not a lost picture)
-    if (cur_gain < 0) return;
+    if (cur_gain < 0) { afc_why[AW_GAIN]++; return; }
     const double cn = rx_cn(st);
     narrow_cn += 0.3 * (cn - narrow_cn);
     rx_nref_tick(st, pic ? 0.0 : now - t_nopic);
@@ -2234,7 +2433,7 @@ static void rx_tick(const ardsp_stats_t *st) {
         if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now; }
         else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
     }
-    if (scanning() || eng_rxfilter_pending()) return;           // (one change at a time; the search tunes wide)
+    if (scanning() || eng_rxfilter_pending()) { afc_why[AW_BUSY]++; return; }   // (one change at a time; the search tunes wide)
     // (mode 59, range: the radio's narrow filter is not used there (grid_wide_only), so the Narrow filter setting means
     // the host's own narrowing on the wide stream, the tracking filter (dma_wide.inc dmaw_track): OFF never, AUTO at low
     // C/N with the weak-signal decoder, ALWAYS at any level. No filter change in the radio, no retune, both antennas as
@@ -2246,8 +2445,8 @@ static void rx_tick(const ardsp_stats_t *st) {
     if (grid_wide_only() && es_want) es_flt_tick(now, st->clip_pct);
     // narrow filter
     const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
-    if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
-    if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
+    if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; afc_why[AW_NARROW]++; return; }
+    if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; afc_why[AW_NARROW]++; return; }
     if (mode == 1 && !narrow_auto_old) {
         hold_n = 0;                                                   // (AUTO: rx_fast, every 10 ms)
     } else if (mode == 1) {                                          // (AA_NARROW_AUTO=1: the rule before 2026-12-04)
@@ -2269,10 +2468,12 @@ static double afc_median(const float *x, int n) {
 }
 static void afc_tick(const ardsp_stats_t *st, int pic) {
     static int afc_n, afc_hold, afc_tn, afc_tall, afc_bn, afc_other, zri, zrn; static float zr[20], dv[10];
+    if (place_on && fast_live() && !rx_narrow) { place_tick(st, pic); return; }   // (AA_PLACE: the placement rule below instead)
     // (The lean decoder shows a weak signal's picture and says so, lev_ok with weak_active: its levels are then the
     // demodulator's under the FM threshold, 1 to 2 MHz off the carrier's - not for the AFC. Live, 2026-12-10: after pit
     // mode the AFC had taken the tip for the other side of the LO and held it at -0.97 MHz for the strong signal.)
     if (!afc_on || !st->lev_ok || (fast_live() && st->weak_active)) {    // (no levels: the zone counts leak, at C/N 7 they come and go)
+        afc_why[!afc_on ? AW_OFF : !st->lev_ok ? AW_LEV : AW_WEAK]++;
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
@@ -2292,13 +2493,14 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
     if (pic && !inz && !inb) afc_cnref = afc_cnref < -90 ? st->cn_db : afc_cnref + 0.02 * (st->cn_db - afc_cnref);
     const int good = afc_fade_db <= 0 || afc_cnref < -90 || st->cn_db >= afc_cnref - afc_fade_db;
     if (!pic && !inz && !inb) {
+        afc_why[AW_NOPIC]++;
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
     }
     const double e = s - tgt;
     afc_err += 0.1 * (e - afc_err);
-    if (afc_hold > 0) { afc_hold--; afc_tn = afc_tall = afc_bn = zrn = 0; return; }
+    if (afc_hold > 0) { afc_hold--; afc_tn = afc_tall = afc_bn = zrn = 0; afc_why[AW_HOLD]++; return; }
     // (the tip, or the blanking level, on the notch: out at once. The counts leak rather than restart, and the error
     // filter runs on: bench 2026-12-07, Fine tune -1, tip -0.34 MHz: in the zone 65 % of the fields but never 5 ticks in
     // a row, and each tick in it had zeroed the step's filter, so neither rule moved the LO in 90 s)
@@ -2320,7 +2522,7 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
         return;
     }
     if (!pic) return;                                                 // (the steps below: only with the picture flag)
-    if (sided && !afc_side) return;                                   // (the side not known yet)
+    if (sided && !afc_side) { afc_why[AW_SIDE]++; return; }          // (the side not known yet)
     if (sided) {                                                      // (never across the LO: follow the VTX to that side)
         const double tf = tgt + afc_err;
         if ((tf >= 0 ? 1 : -1) != afc_side && fabs(tf) >= afc_zone) {
@@ -2354,6 +2556,58 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
         }
         afc_n = 0; afc_err = 0; afc_hold = 10;
     }
+}
+// The carrier placement (AA_PLACE, "Carrier placement" above): every 50 ms tick, on the last field's figures
+static void place_tick(const ardsp_stats_t *st, int pic) {
+    if (!afc_on) return;
+    if (pl_hold > 0) pl_hold--;
+    // (as the AFC: no levels, or the weak-signal decoder's levels - 1 to 2 MHz off under the FM threshold: nothing)
+    if (!st->lev_ok || st->weak_active) { pl_nup = pl_ndn = 0; return; }
+    double s = st->sync_mhz;
+    if (place_ref) {                                                  // (the last field's figure; only a new field's)
+        if (!st->tip_field_no || st->tip_field_no == pl_fno) return;
+        pl_fno = st->tip_field_no; s = place_on == 1 ? st->tip_field_mean : st->tip_field_hi;
+    }
+    // (a fade's dip of the C/N: its readings do not count, as the AFC's afc_fade_db)
+    if (pic) pl_cnref = pl_cnref < -90 ? st->cn_db : pl_cnref + 0.02 * (st->cn_db - pl_cnref);
+    if (afc_fade_db > 0 && pl_cnref > -90 && st->cn_db < pl_cnref - afc_fade_db) { pl_nup = pl_ndn = 0; return; }
+    double tgt = place_tgt, up = place_dbup, dn = place_dbdn; int nu = place_nup, nd = place_ndn;
+    if (place_on == 1) {                                              // (above the LO: place_tgt1, or k sync depths)
+        tgt = place_tgt1;
+        if (place_k > 0) {
+            const double g = st->gap_mhz > 0.8 && st->gap_mhz < 4.0 ? st->gap_mhz : 1.9;
+            pl_g = pl_g > 0 ? pl_g + 0.1 * (g - pl_g) : g;
+            tgt = place_k * pl_g; tgt = tgt < place_lo ? place_lo : tgt > place_hi ? place_hi : tgt;
+        }
+        up = dn = place_db1; nu = nd = place_nup;
+    }
+    const double e = s - tgt;                                         // (> 0: the tip higher than the target)
+    // (A reading counts only when it agrees with the one before within place_stab: after a brightness step the VTX's
+    // carrier rings for ~8 fields, +-1.5 MHz about where it ends (bench 2026-12-20, black <-> white, LO fixed); a move
+    // on one of those readings was off by that much, and the next step's undid it: hunting, up to 3.6 MHz a move.)
+    const int stable = fabs(s - pl_prev) < place_stab; pl_prev = s;
+    // (mode 2, below the LO: e > 0 is toward the notch. Mode 1: either way equally)
+    pl_nup = e > up && stable ? pl_nup + 1 : 0;
+    pl_ndn = e < -dn && stable && (pic || place_on == 1) ? pl_ndn + 1 : 0;   // (mode 2: away from the notch only with the picture flag)
+    if (pl_hold > 0 || (pl_nup < nu && pl_ndn < nd)) return;
+    // (at most place_step a move: the fast decoder is not told of an LO move, and its levels follow a step of up to 0.3
+    // sync depths line by line, a larger one only after 12 lines without levels - at the bench's black <-> white steps
+    // the 3.6 MHz moves came with lock losses. A move that would leave the tip on the notch or take it across the LO
+    // goes the whole way at once, as the AFC's.)
+    const double kf = -e; double k = kf;
+    if (place_step > 0 && fabs(kf) > place_step) {
+        k = kf > 0 ? place_step : -place_step;
+        const double tip = s, tip_k = tip + k;
+        if (fabs(tip_k) < afc_zone || (tip < 0) != (tip_k < 0)) k = kf;
+    }
+    int na = afc_khz + (int)lrint(k * 1000.0);                        // (vt = LO - f: the LO moves by -error)
+    na = na > place_max ? place_max : na < -place_max ? -place_max : na;
+    if (na != afc_khz) {
+        place_moves++; pl_prev = s + (na - afc_khz) / 1000.0;           // (the reading the move should bring)
+        if (cfg.verbose || fabs(e) >= 0.3) fprintf(stderr, "aa: placement: field's %s sync tip %+.2f MHz (target %+.2f), LO %+d kHz (now %+d), decoder told %llu\n", place_on == 1 ? "mean" : "highest", s, tgt, na - afc_khz, na, (unsigned long long)st->lo_told);
+        rx_move(rx_narrow, na);
+    }
+    pl_nup = pl_ndn = 0; pl_hold = 2;                                 // (the move is taken at the next field's vertical blanking)
 }
 // AUTO, every 10 ms in the gain thread (2026-12-04, owner: "we need the narrow mode switching be a lot faster"). Before,
 // on the 50 ms tick: no picture flag for 0.2 s, then the switch; and every gain change stopped the tick for 150 ms (the
@@ -2613,9 +2867,9 @@ static void *scanthread(void *arg) {
 // The tracking thread: takes the demodulated blocks in order and runs the line / field tracker over them (which
 // calls the application's line and field callbacks). Core 0 to itself, real-time priority 9, uses ~75 % of it.
 static bb_host_t *g_host;
-static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan;
+static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan, th_fusion;
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
-static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
+static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan, have_fusion;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
 // The lock watchdog (flight safety; tracker, once a second). No picture for AA_LOCKWD (3) s while the tracker measures
 // a strong signal (C/N >= AA_LOCKWD_CN, 15 dB) and no search runs: the levels, the line lock and the vertical lock start
@@ -2695,7 +2949,7 @@ static void *tracker(void *arg) {
         }
         double now = now_s();
         if (stuck_s > 0 && now - t0 >= stuck_s) { fprintf(stderr, "aa: AA_STUCKTEST: the tracker stops at %.1f s\n", now - t0); while (running) usleep(100000); break; }
-        if (sample_dma && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog)
+        if (sample_dma && !fusion_on && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog; not on the pair stream: no decoder is fed there yet)
         if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
             tk = now;
             ardsp_stats_t st; eng_stats(&st);
@@ -2833,7 +3087,7 @@ static int start_thread(pthread_t *t, int *have, void *(*fn)(void *), void *arg)
     else {                                              // (named, for top -H and /proc/PID/task/*/comm)
         char nm[32];
         snprintf(nm, sizeof nm, "%s", fn == reader ? "aa-reader" : fn == agc ? "aa-agc" : fn == sweepctl ? "aa-sweep" :
-                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == planner ? "aa-plan" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
+                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == fusionctl ? "aa-fusion" : fn == planner ? "aa-plan" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
         if (fn == worker) snprintf(nm, sizeof nm, "aa-worker%d", 1 + (int)(intptr_t)arg);
         nm[15] = 0; pthread_setname_np(*t, nm);
     }
@@ -2851,7 +3105,7 @@ static int dma_probe(void) {
         const ssize_t r = read(sfd, b, sizeof b);
         if (r < (ssize_t)(sizeof(struct arlink_sock_rec) + 46)) continue;
         const uint8_t *p = b + sizeof(struct arlink_sock_rec);
-        if (!memcmp(p, "AAD1", 4)) return 0;
+        if (!memcmp(p, "AAD1", 4) || (fusion_on && !memcmp(p, "AAP1", 4))) return 0;
         if (!memcmp(p, "AAS3", 4)) return -2;
     }
     return -3;
@@ -2875,6 +3129,14 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && !dma_fixed && (getenv("AA_DMA_DIV59") ? atoi(getenv("AA_DMA_DIV59")) != 0 : 1) && !(cfg.bwcode >= 0 && cfg.bwcode <= 5 && cfg.bwcode != 4) && !getenv("AA_DMA_RATE")) {
         dma_base = 53; dma_grid = 59; dma_try59 = 1;
     }
+    // (the pair stream - mode 61 instead, see fusion_request; off by default - where the mode switch loaded its radio
+    // image for it, AA_FUSION_LOADED=1 (the menu's SIGNAL > Antennas FUSION, analogascention-ctl pick_image); without the
+    // mode switch's word, AA_FUSION_STREAM=1 (a test setting, by hand). AA_FUSION_LOADED=0: never, whatever else asks)
+    {   const char *fl = getenv("AA_FUSION_LOADED"), *fs = getenv("AA_FUSION_STREAM");
+        fusion_on = AA_FUSION_BUILT && sample_dma && (fl && *fl ? atoi(fl) == 1 : fs && atoi(fs) == 1); }
+    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset(); aa_fusion_auto_reset(); { aa_fusion_auto_t a; aa_fusion_auto_get(&a); fus_auto = a.on; if (a.on) fprintf(stderr, "aa: pair stream: the automatic choice of the source (AA_FUSION_AUTO=0: off): both antennas, or one alone when the other is under %.1f dB and %.1f dB or more below it (back at %.1f / within %.1f dB); probes of %u dual units every %u ms; %s\n", a.in_db, a.gap_db, a.out_db, a.gap_out_db, a.probe_n, a.probe_ms,
+                a.rule == 1 ? "rule 1 (AA_FUSION_AUTO_RULE=0: the 20 ms rule): both antennas through a dip, one alone only after the other is down that far for AA_FUSION_AUTO_DIP_MS or the dual fails in the dip" : "rule 0: one alone 20 ms after the other is down that far (AA_FUSION_AUTO_DWELL_MS)"); }
+                   }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
@@ -2933,6 +3195,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         int r = poke(1, 1, t, back); fprintf(stderr, "aa: step filter code %d -> %d, reg9f8=0x%08x\n", wide_code, r, back[0]);
     }
     narrow_env = getenv("AA_NARROW") ? atoi(getenv("AA_NARROW")) : -1;   // (test switch over the menu's choice)
+    if (fusion_on) narrow_env = 0;                                     // (the pair stream: its 20 MS/s geometry is the wide code 4's; never the narrow filter)
     if (getenv("AA_NARROW_CODE")) narrow_code = atoi(getenv("AA_NARROW_CODE"));
     if (getenv("AA_NARROW_LO")) narrow_lo_khz = atoi(getenv("AA_NARROW_LO"));
     if (getenv("AA_NARROW_DN")) narrow_dn_db = atof(getenv("AA_NARROW_DN"));
@@ -2970,6 +3233,26 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_AFC_NLO")) afc_n_lo = atoi(getenv("AA_AFC_NLO"));
     if (afc_db_hi >= 0 || afc_db_lo >= 0 || afc_n_hi > 0 || afc_n_lo > 0) fprintf(stderr, "aa: AFC dead band high %.3f MHz / %d ticks, low %.3f MHz / %d ticks (-1/0: the default), target wide %+.2f MHz\n", afc_db_hi, afc_n_hi, afc_db_lo, afc_n_lo, afc_wide);
     if (getenv("AA_AFC_TRAP")) afc_trap_ticks = atoi(getenv("AA_AFC_TRAP")) > 0 ? atoi(getenv("AA_AFC_TRAP")) : 1;
+    place_on = getenv("AA_PLACE") ? atoi(getenv("AA_PLACE")) : 0; if (place_on < 0 || place_on > 2) place_on = 0;
+    if (getenv("AA_PLACE_K")) place_k = atof(getenv("AA_PLACE_K"));
+    if (getenv("AA_PLACE_TGT1")) place_tgt1 = atof(getenv("AA_PLACE_TGT1"));
+    if (getenv("AA_PLACE_DB")) place_db1 = atof(getenv("AA_PLACE_DB"));
+    if (getenv("AA_PLACE_LO")) place_lo = atof(getenv("AA_PLACE_LO"));
+    if (getenv("AA_PLACE_HI")) place_hi = atof(getenv("AA_PLACE_HI"));
+    if (getenv("AA_PLACE_TGT")) place_tgt = atof(getenv("AA_PLACE_TGT"));
+    if (getenv("AA_PLACE_DBUP")) place_dbup = atof(getenv("AA_PLACE_DBUP"));
+    if (getenv("AA_PLACE_DBDN")) place_dbdn = atof(getenv("AA_PLACE_DBDN"));
+    if (getenv("AA_PLACE_NUP")) place_nup = atoi(getenv("AA_PLACE_NUP")) > 0 ? atoi(getenv("AA_PLACE_NUP")) : 1;
+    if (getenv("AA_PLACE_NDN")) place_ndn = atoi(getenv("AA_PLACE_NDN")) > 0 ? atoi(getenv("AA_PLACE_NDN")) : 1;
+    if (getenv("AA_PLACE_MAX")) place_max = atoi(getenv("AA_PLACE_MAX"));
+    if (getenv("AA_PLACE_STAB")) place_stab = atof(getenv("AA_PLACE_STAB"));
+    if (getenv("AA_PLACE_STEP")) place_step = atof(getenv("AA_PLACE_STEP"));
+    if (getenv("AA_PLACE_REF")) place_ref = atoi(getenv("AA_PLACE_REF")) != 0;
+    place_tell = getenv("AA_PLACE_TELL") ? atoi(getenv("AA_PLACE_TELL")) != 0 : place_on != 0;
+    if (place_tell) fprintf(stderr, "aa: carrier placement: the fast decoder told of each direct LO move (AA_PLACE_TELL)\n");
+    if (place_on == 1) fprintf(stderr, "aa: carrier placement (AA_PLACE=1): the field's mean sync tip held at %+.2f MHz (k %.2f sync depths, %.2f .. %.2f, when k > 0), dead band %.2f MHz over %d ticks, at most %d kHz (fast decoder, wide filter)\n", place_tgt1, place_k, place_lo, place_hi, place_db1, place_nup, place_max);
+    if (place_on == 2) fprintf(stderr, "aa: carrier placement (AA_PLACE=2): the field's %s sync tip held at %+.2f MHz from the LO (dead band %.2f toward the LO over %d ticks, %.2f away over %d), at most %d kHz (fast decoder, wide filter)\n",
+                          place_ref ? "highest" : "tracked", place_tgt, place_dbup, place_nup, place_dbdn, place_ndn, place_max);
     g1_on = !getenv("AA_G1GUARD") || atoi(getenv("AA_G1GUARD")) != 0;
     if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO%s: narrow below %.1f dB%s, wide above %.1f dB)\n",
         narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
@@ -2983,7 +3266,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     }
     dma_rate_on = 0;
     {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
-        const char *e = sample_dma ? getenv("AA_DMA_RATE") : NULL;
+        const char *e = sample_dma && !fusion_on ? getenv("AA_DMA_RATE") : NULL;   // (the pair stream sets its own)
         if (e && *e && strcmp(e, "0") && strcmp(e, "off")) {
             const int c3 = wide_code == 3;
             const uint32_t w = !strcmp(e, "match") ? (c3 ? 0x10b100c7u : 0x4162018fu) : (uint32_t)strtoul(e, NULL, 16);
@@ -3002,10 +3285,18 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     const char *dec = getenv("AA_DECODER"); const int classic = dec && (!strcmp(dec, "classic") || !strcmp(dec, "ardsp"));
     if (sample_dma && classic) fprintf(stderr, "aa: decoder: classic (ardsp; AA_DECODER=%s)\n", dec);
     if (sample_dma && !classic) {
-        const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
+        // (the pair stream: core 1 - core 0 takes the USB interrupts, and with the decoder there frames stalled for 2.5 ms
+        // (bench) and up to 57 ms live; on core 1, with the rows on 2 (aa_fast), none over 0.7 ms and no drops after the
+        // start, 2026-12-15. Mode 59: core 0 as before.)
+        const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : fusion_on ? 1 : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
+        aa_fast_want_thread(fusion_on);                               // (the pair stream: 39 MB/s to read - the reader only queues, the decoder has a core of its own)
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)
         fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "classic (ardsp: the fast one is not in this build or did not start)");
+    }
+    if (fusion_on) {                                                  // (the pair stream's frames to the fast decoder: fusion_to_fast)
+        if (fast_dec) { aa_fusion_set_hook(fusion_to_fast, NULL); fprintf(stderr, "aa: pair stream: decoded by the fast decoder (aaf: AAP1, two antennas combined)\n"); }
+        else if (!getenv("AA_FIELD_WD") || atof(getenv("AA_FIELD_WD")) > 0) fprintf(stderr, "aa: pair stream: no fast decoder - no fields come; set AA_FIELD_WD=0 too\n");
     }
     audio_route();                                                  // (sound set before the start: the decoder that makes it)
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
@@ -3018,9 +3309,16 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             uint32_t v = 0; if (!peek_word(0x20c, &v) && v) dma_rate_old = v;
             fprintf(stderr, "aa: DMA native rate: BB+0x20c was 0x%08x\n", v);
         }
-        if (dma_rate_on || getenv("AA_DMA_TAPS")) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
+        if (!fusion_on && (dma_rate_on || getenv("AA_DMA_TAPS"))) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
         int r = stream(1);
         if (!r) r = dma_probe();
+        if (r && fusion_on) {                                          // (the pair stream not started: mode 59, as without the setting)
+            fprintf(stderr, "aa: sample path DMA: the pair stream (AA_FUSION_STREAM) did not start (%d): STREAM mode 59 instead\n", r);
+            stream(0); fusion_on = 0; aa_fusion_set_hook(NULL, NULL);
+            dma_base = dma_mode = 53; dma_grid = 59; dma_try59 = 1; dma_fixed = 0; dma_chain = 0;
+            r = stream(1);
+            if (!r) r = dma_probe();
+        }
         if (r && dma_try59) {                                          // (an image without the diversity mode: mode 43, as before)
             fprintf(stderr, "aa: sample path DMA: STREAM mode 59 (antenna diversity) -> %d (not in this radio image): mode 43\n", r);
             dma_base = dma_mode = 43; dma_grid = 0; dma_chain = 0;
@@ -3045,13 +3343,17 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
                         grid_wide_only() ? "wide (mode 59: the Narrow filter setting is the host's tracking filter on the wide stream)" : dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
                         dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : dma_base == 53 ? "both chains in this stream: AUTO = the radio picks per unit, A / B = patterns 4 / 5" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
     }
-    // (the endless step: mode 59 with the tap swap, on the sweep step. AA_ESTEP=0: the ordinary step)
-    es_want = sample_dma && sweep_ok && dma_base == 53 && dma_grid == 59 && d53_swap() && (getenv("AA_ESTEP") ? atoi(getenv("AA_ESTEP")) != 0 : 1);
+    // (the endless step: mode 59 with the tap swap, on the sweep step; the pair stream, mode 61, too: without it the step
+    // restarts every 16.6 - 16.9 ms, a hole in both antennas each time (coordinator, p7 records 2026-12-16). Mode 61
+    // reads antenna A at e78 (BB+0x014 byte 1, es_bytea 1) and B at e74 (byte 0) without the swap: the same gain map.
+    // AA_ESTEP=0: the ordinary step)
+    es_want = sample_dma && sweep_ok && ((dma_base == 53 && dma_grid == 59 && d53_swap()) || fusion_on) && (getenv("AA_ESTEP") ? atoi(getenv("AA_ESTEP")) != 0 : 1);
     es_bytea = getenv("AA_ES_GMAP") ? atoi(getenv("AA_ES_GMAP")) != 0 : 1;
     if (getenv("AA_ES_LINE")) es_line = atof(getenv("AA_ES_LINE"));
     es_lo_on = getenv("AA_ES_LODIRECT") ? atoi(getenv("AA_ES_LODIRECT")) != 0 : 1;   // (0: an AFC move is a held restart, as before)
     if (getenv("AA_ES_LOSPAN")) es_lo_span = atoi(getenv("AA_ES_LOSPAN"));
     pg_mode = getenv("AA_PG") ? atoi(getenv("AA_PG")) : 0; if (getenv("AA_PG_FLOOR")) pg_floor = atof(getenv("AA_PG_FLOOR")); if (getenv("AA_PG_MAX")) pg_max = atoi(getenv("AA_PG_MAX"));
+    { const double bd = getenv("AA_PG_BAND") ? atof(getenv("AA_PG_BAND")) : 2.0; pg_band = pow(10.0, (bd < 0.5 ? 0.5 : bd > 8 ? 8 : bd) / 20.0); }
     if (!sample_dma) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
         streaming = 1;
@@ -3074,7 +3376,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // reader's thread (plan_inline), the workers on cores 1 and 2. AA_DMA_PLANTHREAD=1: the plan thread as before;
     // =0: the plan in the reader without the evidence apart (the old AA_DMA_PLANTHREAD=0))
     plan_inline = sample_dma && !getenv("AA_DMA_PLANTHREAD") && (dma_grid == 57 || dma_grid == 59) && cfg.bwcode == 4 && !dma_rate_on;
-    plan_thread = sample_dma && !plan_inline && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
+    plan_thread = sample_dma && !plan_inline && !fusion_on && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
     { const char *e = getenv("AA_DMA_WARM_MS"); const double ms = e ? atof(e) : 300; warm_frames = sample_dma && (plan_thread || plan_inline) && ms > 0 ? (uint64_t)(ms * 1000.0 / 245.6) : 0; }
     if (plan_thread) {
         if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
@@ -3082,12 +3384,16 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 16 : 8; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
         if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
     }
+    // (the pair stream with the fast decoder: the reader on core 0, where the USB interrupt wakes it anyway and it is
+    // light; core 3 is the pipeline's second stage's alone - on core 0 the interrupts stalled it for 2.5 ms, 399b11c)
+    reader_core = getenv("AA_READER_CORE") ? atoi(getenv("AA_READER_CORE")) : fusion_on && fast_dec ? 0 : 3;
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
     for (int i = 0; i < n_workers; i++) if (start_thread(&th_worker[i], &have_worker[i], worker, (void *)(intptr_t)i)) return start_failed();
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
     if (sweep_ok && sweep_lock && start_thread(&th_sweep, &have_sweep_th, sweepctl, NULL)) return start_failed();
     if (!sample_dma && stream_mode == 27 && !getenv("AA_NOLSYNC") && start_thread(&th_lsync, &have_lsync_th, lsyncctl, NULL)) return start_failed();
-    if (sample_dma && start_thread(&th_dmadiv, &have_dmadiv, dmadiv, NULL)) return start_failed();
+    if (sample_dma && !fusion_on && start_thread(&th_dmadiv, &have_dmadiv, dmadiv, NULL)) return start_failed();
+    if (sample_dma && fusion_on && start_thread(&th_fusion, &have_fusion, fusionctl, NULL)) return start_failed();
     if (start_thread(&th_scan, &have_scan, scanthread, NULL)) return start_failed();
     if (start_thread(&th_track, &have_track, tracker, NULL)) return start_failed();
     return 0;
@@ -3097,9 +3403,12 @@ static void join(pthread_t t, int *have) { if (*have) { pthread_join(t, NULL); *
 void aa_stop(void) {
     running = 0;
     join(th_track, &have_track);
+    join(th_fusion, &have_fusion);                                // (before the stream stops: its renewals end first)
     if (connected && es_on) es_leave("stop");                     // (the radio as a fresh start has it)
     es_want = 0;
     if (streaming) { stream(0); streaming = 0; }
+    else if (fusion_on) fusion_stop();                            // (the pair stream asked for but not streaming: undone all the same)
+    fusion_on = 0;
     if (sample_dma && (d53_ds() >> 28 & 1u)) { const uint32_t t[3] = {0x208, 0, 4}; const int r = poke(1, 1, t, NULL); fprintf(stderr, "aa: tap swap off (BB+0x208 bit 2 <- 0) -> %d\n", r); }   // (AA_D53_GST bit 2)
     if (dma_rate_on) { dma_rate_write(dma_rate_old, 1); dma_rate_on = 0; ardsp_set_dma_native(0); }   // (AA_DMA_RATE: the radio's own ratio back)
     if (dma_ntaps && dma_taps_have_old) { dma_taps_write(1); fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own %d words back\n", dma_ntaps); dma_ntaps = 0; }
@@ -3130,7 +3439,12 @@ void aa_request_stop(void) { running = 0; }
 int  aa_tune(int khz) { rxl_options_changed(); return rx_tune(khz); }
 int  aa_tuned_khz(void) { return cur_khz; }
 void aa_set_narrow(int mode) { narrow_want = mode < 0 ? 0 : mode > 2 ? 2 : mode; rxl_options_changed(); }
-void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
+void aa_set_lo_offset(int khz) {
+    // (AA_LO_OFF in the environment holds for the run, as the other test switches over the menu: the application applies
+    // its Fine tune setting after aa_start, and that had put -3000 back over AA_LO_OFF=-2250 on bench p11)
+    if (getenv("AA_LO_OFF")) { if (khz != lo_off_khz) fprintf(stderr, "aa: Fine tune %d kHz asked; AA_LO_OFF=%s holds for this run\n", khz, getenv("AA_LO_OFF")); return; }
+    if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); }
+}
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
 void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
@@ -3146,10 +3460,13 @@ void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { ardsp_set_dma_c
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }
 void aa_set_colour(int on) { if (dsp) ardsp_set_colour(dsp, on); aa_fast_set_colour(on); }
+// (levelfix - PICTURE > Level colour fix - is the fast decoder's only, ON by default since 2026-12-20: the classic
+// decoder keeps its own NTSC level table OFF as it was by default before, ARDSP_CLUT=1 still turns it on)
 void aa_set_picture(const aa_picture_t *p) {
     const ardsp_picture_t q = {p->mode, p->setup, p->brightness, p->contrast, p->saturation, p->hue, p->gamma, p->highlights,
                                p->white, p->temp, p->tint, p->levelfix};
-    if (dsp) ardsp_set_picture(dsp, &q);
+    ardsp_picture_t qc = q; qc.levelfix = 0;
+    if (dsp) ardsp_set_picture(dsp, &qc);
     aa_fast_set_picture(&q);
 }
 void aa_colour_info(aa_colour_info_t *ci) {
@@ -3163,6 +3480,7 @@ void aa_set_standard(int mode) { if (dsp) ardsp_set_standard(dsp, mode); aa_fast
 void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; rxl_options_changed(); }
 void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? scheme : 0; rxl_options_changed(); }
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
+int  aa_fusion_active(void) { return fusion_on && sample_dma; }
 void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); aa_fast_set_weak_assist(weak_want); rxl_options_changed(); }
 void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); aa_fast_set_fade_hold(ms); rxl_options_changed(); }
 void aa_set_dma_track(int mode) { dma_trk_force = mode; if (mode >= 0) ardsp_set_dma_track(mode); }   // (a test's or the cmd hook's choice holds; -1: back to the Narrow filter setting, rx_tick)
@@ -3177,7 +3495,7 @@ void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
 void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz != 0) afc_wide = wide_mhz; if (narrow_mhz != 0) afc_narrow = narrow_mhz; }   // (below the LO too: 0 keeps)
 void aa_set_narrow_colour(int on) { ncol_want = on != 0; if (dsp) ardsp_set_narrow_colour(dsp, ncol_want); rxl_options_changed(); }
 // (sample path DMA: the dmadiv thread holds the chain asked for, on the 32-bit stream (mode 29) by itself)
-int  aa_can_force_antenna(void) { return (fw_level >= 1 && have_lsync_th) || (sample_dma && have_dmadiv && !dma_b_fail); }
+int  aa_can_force_antenna(void) { return (fw_level >= 1 && have_lsync_th) || (sample_dma && have_dmadiv && !dma_b_fail) || (fusion_on && have_fusion); }
 // A 43 run, from the dmadiv thread (see dma_base): antenna B held = the narrow filter first (rx_tick takes it at the next
 // sweep hole; the narrow layer decodes mode 43 at code 3), then the stream as mode 29 on chain B; back to A (or AUTO) =
 // mode 43 first, then the filter the Narrow filter setting asks for. 0.5 s at least between two changes. AUTO stays on A.

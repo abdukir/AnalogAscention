@@ -296,6 +296,100 @@ cp analogascention-dmadiv.img.sha256 /tmp/dmv/analogascention.img.sha256
 bash /tmp/dmv/build.sh            # -> /tmp/dmv/analogascention.img; install it as analogascention-dmadiv.img
 ```
 
+## The pair-stream variant (test setting AA_FUSION_STREAM=1; not the default)
+
+`open8030-analog-dmafuse.patch` replaces `open8030-analog.patch` in the same way. It is the dmadiv patch above
+(mode 59 and everything else as there; only hooks added: `ar_aa_dms` hands mode 61 on, main's loop calls the mode-61
+gate and the dead man, STREAM lowers a raised clock for any other mode, the HCLK request) plus
+`dmafuse/fuse.inc`, appended to `src/rf_device.c` by `dmafuse/mkfuse.py` (`dmafuse/mkfuse.sh` makes the patch). Its
+image, `analogascention-dmafuse.img` (a release asset since 0.1.0-beta10; the package and the add-on install it):
+
+    fb31be88a8bf07b5461d7e66e2e26166ddd97c01153822b549acf30f1efd9327  analogascention.img   (pair-stream variant)
+
+This is also in `analogascention-dmafuse.img.sha256`. Built by `build.sh` in two fresh workdirs on 2026-12-16 with
+the same toolchain that reproduced the dmadiv image `62af3c59...` byte for byte: the same bytes. The default
+image, its patch and its checksum are unchanged. (Before: `f3c67b69...` the same without policy 4 (sel), the gain-corrected
+comparison and the dual probe tail of 16 pairs that read only the other antenna; `f3fa98c0...` the same with the longer quiet gap and
+header 68 = the IN DMA offset / DTXFSTS1, bench e1run; `525537a6...` split frames, bench s1run, the same but header
+68 [31:16]; `46d1a267...` quiet units with the whole frame fetched in
+the gap, bench q2run; `8bc01654...` the first quiet units, bench q1run;
+`271f0342...` chained units and stamps, bench g1-g7 and
+the VTX-on records; `fad0062e...` before chained units, bench F1-F6. HCLK op 10 a = 0x21 gives 271f0342's
+unchained timing back.)
+
+- **STREAM mode 61, the two-antenna pair stream**: two DMA channels on the hardware handshake (the UART TX requests,
+  mux 0x0604, put back at the stop) read chain A (BB+0xe78) and chain B (BB+0xe74) in turn, units of 2016 pairs,
+  frames 'AAP1' (the lab image mr2's 78-byte header, so its tools and the fast decoder's pair branch read them). Per
+  unit the sources: both antennas, or one antenna on both channels (then every native sample of that antenna is
+  read), by the host's policy: always both, the radio's choice per unit from the levels of a unit before (within
+  3 dB both, else the stronger; a 16-read probe of the other antenna on both channels after a single unit), or A / B
+  held. Only the lab's hardware-handshake variant: no software pacing, no probes of the lab.
+- **Chained units**: while a unit's data are read, the radio links the next unit's LLIs to it (with the interrupts
+  off, only while both channels are at least 256 reads from the end of the data, then checked by the channels' LLP),
+  so the DMA goes from unit to unit without the CPU: per channel one end-stamp read of BB+0xe90 and two LLI fetches
+  between units, where the CPU arm took about 1000-1250 cycles. No free slot in time: the chain ends, the CPU arms
+  the next unit (a gap, flagged in the header). A unit is done when the DMA has written its end stamps.
+- **Quiet units** (HCLK op 10 a = 1, not chained; 2026-12-16): nothing but the two stream channels on the bus while a
+  unit's data are read. The VTX-on record of `271f0342` (not chained) had every unit's reads on the 20-cycle grid for
+  its first ~875-1000 pairs, then late with jumps (11 / 29 / 46 cycles behind at the end, p10 / median / p90): its
+  main loop packed the unit before from the arm on (RAM only, ~29000 cycles: the reads stayed on the grid), then
+  queued that frame, so the USB core's one-train fetch of it and from then on the loop's polling of USB and radio
+  registers fell inside the unit (mode 59's disturbance, fixed there by tb1's whole-frame FIFO and loop gate). Now
+  the CPU holds main's loop for the whole unit: after the enable it packs the unit before and writes it back (RAM and
+  caches only), then reads mcycle only until the end time it has learnt, then polls the stamp words in RAM. In the
+  gap after the unit: the DMAC, the frames queued for USB (the fetch starts), main's loop once (host requests,
+  replies, sockets, rf_poll, the dead man), the next unit's LLIs, a wait until the USB core's fetch is over (the IN
+  endpoint idle, or the frame in flight fetched to its end; `8bc01654` also stopped at an address still for 1000
+  cycles, and on the bench the core then fetched on inside 4901 of 4903 units: it fetches as the host takes
+  packets), the enable (channel 1 4 cycles after channel 0 by default: the order o = 0 in 4902 of 4903 units on
+  the bench; op 10 [13:8] another delay);
+- **Split frames with a planned window** (quiet units, frames over 4096 bytes; bench q2run: the core fetches only
+  ~4 KiB ahead, so waiting in the gap for a whole 8161-byte frame cost 84 us a unit, 6.45 M pairs/s): each frame goes
+  to USB as two transfers, 4096 bytes (8 full packets, so the host's transfer goes on) and the rest; the first is
+  fetched whole in the gap, the second in one planned window inside the next unit (the CPU reads the IN endpoint's
+  control word every 1600 cycles from the time it has learnt until the first is sent, then starts the second; the
+  core fetches it in one train). Header 72 gives the window's time and reads; it is the only other bus traffic in a
+  unit. op 10 a 0x8000: whole frames in the gap (46d1a267); U 992 (a 4065-byte frame) needs no window. op 10 b
+  [15:8]: main's loop once in that many units (shorter gaps; host requests wait longer). Header 68 [31:16]: the
+  bulk-IN TxFIFO's free words (DTXFSTS1) at each enable, to find what limits the fetch to ~4 KiB (since f3c67b69:
+  header 68 = the gap by phase, 52 bit 7). Since f3c67b69 a shorter quiet gap: the next unit's slot prepared in the unit
+  before (RAM only, after the window; not with 0x40 / 0x80; policies 1 / 4: every kind they may give), the rate word read only after main's loop
+  ran, main's loop once in 4 units unless b [15:8] says (b bit 16: the old gap, for comparison); header 20 (t0) is the mcycle read one instruction before the enable store. The gap costs pairs (about 6-10 %
+  expected; the bench measures it from t0); header 52 (the quiet word, 0 before) flags host packets written while a
+  unit ran (the one bus master the CPU cannot hold off) and USB fetches that moved into a unit, and gives the gap.
+  Options: 0x41 the pack and write-back in the gap too (no CPU RAM traffic in a unit; ~30000 cycles more a gap),
+  0x81 the write-back in the gap, 0x21 the old timing. Chained units have no gap and keep the old timing.
+- **Stamps for the order of the channels**: per unit and channel the e90 read just before its first data read and
+  just after its last (header 40 / 44 and 16 / 60); the DMA cannot mark exactly which channel read first (fuse.inc,
+  "THE ORDER OF THE CHANNELS"). HCLK op 10: no chaining, the counter source (both channels read e90 as data: the
+  bench's truth for the order), the stamp reads a block (1-3) and the channel priorities, for the bench.
+- **HCLK (request 0x0c5a004e, the lab's 'MRCK' layout)**: the bus clock hclk to 300 MHz for mode 61, refused unless
+  both clock words hold this image's boot values; a dead man (the host renews it; at its end the stream stops and
+  the clock goes back); the clock goes back at every stop of mode 61, at any other STREAM request and on error,
+  always after the DMA channels are off. The only clock words written: 0x14001101, 0x94001101, 0x12001101.
+- **The rate word is not used** (bench 2026-12-16, VTX on, `dmafuse/BENCH.md`): BB+0x20c = 0x30000000 does not make
+  a 20.0 MS/s native stream. With the real signal the pairs show a ~22.7 MS/s timebase with irregular ~2-sample
+  skips (inner step 0.88), also in the lab's own order (periodic sweep step, the rate POKE with its held restart,
+  aaprec -W): the word thins the 22.4 MS/s-grid stream instead of resampling it. Not a latch. The earlier
+  "every native sample read once" result came from the x7 duplicate test, which cannot tell the two apart. The
+  pair stream runs at the radio's own rate word (0x276db6dc) and its own taps. At the default rate the reads beat
+  cleanly against the 22.4 MS/s grid: one skip every 8.18 reads, deterministic. No radio change was needed.
+  `engine/aa_fusion.c` can still write the rate word and the taps w20a (AA_FUSION_RATE / AA_FUSION_TAPS), with
+  the radio's read-back, and puts the radio's own back at the end.
+- **Checked offline**: `make fusiontest` (the radio code against a simulated DMA controller, clock block and USB
+  queue; the host side against a simulated radio); `dmafuse/clkscan.py` on the image's disassembly (clock-block
+  stores only in `ar_fu_ck_up` / `ar_fu_ck_down` with the three words, and stock boot code; no BB store by the new
+  code; no BB+0xa20 store but the stock `configure_monitor`). The images before ran on the bench
+  (`dmafuse/BENCH.md`); this one (quiet units) not yet.
+
+```sh
+dmafuse/mkfuse.sh                          # after a change to fuse.inc or mkfuse.py: the patch again
+mkdir -p /tmp/dmf && cp build.sh /tmp/dmf/
+cp open8030-analog-dmafuse.patch /tmp/dmf/open8030-analog.patch
+cp analogascention-dmafuse.img.sha256 /tmp/dmf/analogascention.img.sha256
+bash /tmp/dmf/build.sh            # -> /tmp/dmf/analogascention.img; install it as analogascention-dmafuse.img
+```
+
 ## The radio config is not here
 
 The radio driver uploads a JSON config together with the image (`BB_CFG`). That config's content is the radio

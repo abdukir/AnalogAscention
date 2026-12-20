@@ -394,6 +394,10 @@ touch $H/kit/analogascention-dmadiv.img
 AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
 ok "with the diversity DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmadiv.img ]'
 rm -f $H/kit/analogascention-dmadiv.img $R/lib/firmware/analogascention-dmadiv.img
+touch $H/kit/analogascention-dmafuse.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the pair-stream image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmafuse.img ]'
+rm -f $H/kit/analogascention-dmafuse.img
 ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
 ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
 ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'
@@ -621,6 +625,16 @@ ok "no settings file: the diversity DMA image, the receiver told DMA" '[ "$(cat 
 ok "DMA: the radio's USB interrupt on core 2" '[ "$(irq 45)" = 4 ]'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
+fresh_box
+touch $H/fw/analogascention-dmadiv.img $H/fw/analogascention-dmafuse.img
+rm -f $H/etc/aa.conf
+AA_FUSION_STREAM=1 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "the pair stream (AA_FUSION_STREAM=1): its image, the radio's USB interrupt on core 0" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmafuse.img ] && [ "$(irq 45)" = 1 ]'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+ok "the pair stream: interrupts restored" '[ "$(irq 45)" = f ]'
+rm -f $H/fw/analogascention-dmafuse.img
 fresh_box
 printf 'settings_version: 7\nsample_path: 0\n' > $H/etc/aa.conf
 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1

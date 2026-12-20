@@ -96,6 +96,9 @@ int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold
  * blanking). Needs a radio image of feature level 2 (aa_can_diversity_scheme()); kept and sent once one runs. */
 void aa_set_diversity(int scheme);
 int  aa_can_diversity_scheme(void);
+/* the two-antenna pair stream (mode 61, the menu's SIGNAL > Antennas FUSION) runs in this run: 1; else 0 (the
+ * standard decoder's antenna choice, mode 59) */
+int  aa_fusion_active(void);
 /* Weak-signal assist: 0 = off, 1 = AUTO (acts only below about 15 dB of video SNR, C/N with the VTX's deviation: a softer luma filter, a stronger
  * noise filter over time, the repair of alias clicks; above it the picture is exactly as without). Fade hold: 0 = off,
  * else the longest time in ms that a fade (carrier 10 dB below its running level) or a lost lock shows the last picture

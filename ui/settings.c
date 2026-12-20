@@ -38,6 +38,7 @@ static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
 static const ui_choice_t c_rsync[]     = { { 2, "AUTO" }, { 1, "ON" }, { 0, "OFF" } };
 static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
+static const ui_choice_t c_fusion[]    = { { 0, "SELECT" }, { 1, "FUSION" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
@@ -100,7 +101,9 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_WHITE_LEVEL]     = { "white_level_ire", "White level",     100,  NUM(50, 150),         0, 0, " IRE", 0, 1, STEP(1), BIG(10) },
     [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
-    [UI_SET_LEVEL_FIX]       = { "level_colour_fix", "Level colour fix", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 1 },
+    /* (Level colour fix: ON since settings version 10 - the refitted model 2 of the fast decoder, fading out on a weak
+        signal; a stored OFF of an older file was the default then and moves to ON) */
+    [UI_SET_LEVEL_FIX]       = { "level_colour_fix", "Level colour fix", 1, 0, 0, CH(c_offon), 1, 0, NULL, 0, 1 },
     [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   2, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
     /* (DMA detail: new in the development builds after 0.1.0-beta4; a file without it starts at STANDARD, as before) */
     [UI_SET_DMA_DETAIL]      = { "dma_detail",      "DMA detail",      0, 0, 0, CH(c_dmadet),   1, 0, NULL, 0, 1 },
@@ -108,6 +111,12 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
     /* (USB video: new after 0.1.0-beta5; a file without it starts at OFF) */
     [UI_SET_USB_VIDEO]       = { "usb_video",       "USB video",       0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
+    /* (Antennas: new after 0.1.0-beta9; a file without it starts at SELECT, as before. analogascention-ctl reads it to
+        load the pair stream's radio image, by the same rule) */
+    [UI_SET_FUSION]          = { "fusion",          "Antennas",        0, 0, 0, CH(c_fusion),   1, 0, NULL, 0, 0 },
+    /* (Advanced settings: new after 0.1.0-beta9; a file without it starts at OFF, the everyday menu. No new settings
+        version: every other value of an older file is read as before) */
+    [UI_SET_ADVANCED]        = { "advanced_settings", "Advanced settings", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)
@@ -223,6 +232,10 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  * - version 8 (0.1.0-beta5, beta6): "vsync_lock" 1 (Refresh Sync ON, the default then, written to every file) moves to
  *   the new default of version 9 (AUTO: on where the screen's EDID says it takes a changing frame length; AR glasses
  *   went blank with it); OFF is kept.
+ * - version 9 (0.1.0-beta7 .. beta9 and the development builds after it): "level_colour_fix" 0 (OFF, the default then,
+ *   written to every file) moves to the new default of version 10 (ON: the fast decoder's level colour fix, model 2,
+ *   which fades out on a weak signal); ON is kept. The classic decoder no longer takes the row (aa_engine.c
+ *   aa_set_picture): its own NTSC table stays OFF as before unless ARDSP_CLUT=1.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -269,6 +282,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
                 if (ver < 7 && v == 0 && i == UI_SET_VSYNC_LOCK) break;
                 if (ver < 8 && v == 0 && i == UI_SET_SAMPLE_PATH) break;
                 if (ver < 9 && v == 1 && i == UI_SET_VSYNC_LOCK) v = 2;
+                if (ver < 10 && v == 0 && i == UI_SET_LEVEL_FIX) break;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -304,7 +318,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 9\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 10\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

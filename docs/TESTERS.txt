@@ -1,44 +1,33 @@
-AnalogAscention 0.1.0-beta9 - test guide for pilots
-===================================================
-
-RE-ISSUED on 2026-12-18 with the stutter fix below. If you downloaded beta9 before, download it again
-(SYSTEM > About says 0.1.0-beta9 for both; the new files have new checksums).
+AnalogAscention 0.1.0-beta10 - test guide for pilots
+====================================================
 
 WHAT THIS IS
-A beta of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta9 is 0.1.0-beta8 with fixes for what
-pilots saw on it, less delay on most screens, and a way out of a dark screen:
-- Stutter at a weak signal: fixed. Fields are no longer late when the signal is low, and the Fade hold no longer
-  freezes the picture: a long fade shows the live, noisy picture (black and white) instead of the last picture
-  standing still. To get the old look back: a line AAF_FLUID=3 in analogascention.env on the card's "dvr" drive
-  (AAF_FLUID=0: exactly as before; no line or AAF_FLUID=7: the fix).
-- Torn bands: after a short loss of the sync pulses in flight, bands of torn, shifted rows could come for up to 2
-  seconds. Fixed.
-- White sparkles: short bursts of white dashes, twice a second. Fixed (by CapnBry).
-- Line drops at a fade: where the signal faded, whole lines were replaced by the picture before, which looked jagged.
-  Now only real fades count, and the faded part of a line is filled from the lines around it (by CapnBry).
-- The two fields of a frame could be swapped for a moment after the picture locked (a line of up-and-down bob).
-  Fixed.
-- Less delay: on a screen where Refresh Sync runs at the camera's rate (screens that take both 50 and 60 Hz),
-  the receiver now uses Display LOW DELAY by itself: about 2 ms from the air to the HDMI port instead of about
-  23 ms. Screens with fixed rates (for example 120 Hz glasses) keep TEAR-FREE. A Display you pick in the menu is kept.
-- A dark screen after changing a resolution, a refresh rate or Refresh Sync: hold ESC for 10 seconds. The output
-  goes back to 1280x720 at 60 Hz (or a mode your screen lists), Refresh Sync OFF, Display TEAR-FREE, and this is
-  saved. No picture is needed for it.
-Everything else is as in beta8.
+A test release (pre-release) of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta10 is
+0.1.0-beta9 with:
+- A simpler menu. It shows the everyday rows only. SYSTEM > Advanced settings ON shows every row again, where it
+  was. A hidden row keeps its value and keeps working.
+- Stronger bright colours (fast decoder, PAL and NTSC): PICTURE > Level colour fix is ON by default. Pale walls,
+  skin and yellow come out closer to the camera's colours. On a weak signal it fades out by itself. To turn it off:
+  SYSTEM > Advanced settings ON, then PICTURE > Level colour fix OFF.
+- No picture jump at a weak signal: the picture no longer moves two rows down while the weak-signal stage is on.
+- FUSION (experimental, off): SIGNAL > RECEPTION > Antennas (an advanced row) can decode both antennas together.
+  It uses about 3 times the CPU and is not yet shown to be better than SELECT, the default. Try it only if you
+  want to, and tell us what you see.
+Everything else is as in beta9.
 
-How it was tested: on the PC (the full test suite) and on our own box with a PAL camera and an HDMI capture card,
-with this release's own receiver. It has NOT been flown as a whole yet, and NOT run on the regular Ascent VRX or the
+How it was tested: on the PC (the full test suite) and on our own box with PAL test patterns and an HDMI capture
+card, with this release's own receiver. It has NOT been flown yet, and NOT run on the regular Ascent VRX or the
 goggles.
 
 INSTALL
-SD card image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta9.img.xz from
-https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta9 to a microSD card with balenaEtcher (the
+SD card image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta10.img.xz from
+https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta10 to a microSD card with balenaEtcher (the
 .img.xz as it is). Boot the box (it comes up in HD), then fpvOS's menu > RADIO > Analog Receiver. The switch takes
 about 15 to 20 seconds. SHA256SUMS-image on the release page lists the image's checksum.
-Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta9-fpvos-addon.tar.gz from the same page, installed
+Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta10-fpvos-addon.tar.gz from the same page, installed
 as docs/INSTALL.md says ("Add-on for an fpvOS card you already use").
-A card that had beta5 to beta8 keeps its settings. If you never changed SIGNAL > OUTPUT > Display, beta9 picks it by
-the screen (see above); to keep TEAR-FREE, pick another Display and then TEAR-FREE again.
+A card that had beta5 to beta9 keeps its settings, with one change made once: Level colour fix becomes ON (it was
+OFF in every older settings file). If you set it OFF again, it stays OFF.
 
 BACK TO HD
 The receiver's menu: SYSTEM > Back to HD, OK twice. Or switch the box off and on. To leave the test image
@@ -52,17 +41,20 @@ air: it should not sit in the sun or in a closed bag while it runs.
 HOW TO USE THE MENU
 In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN for the rows, OK to change, OK to keep.
 "SIGNAL > Audio" means: tab SIGNAL, row Audio.
+The menu shows the everyday rows only. For a row this sheet names that you cannot find (Level colour fix, Antennas,
+Narrow filter, Fade hold, Refresh Sync, Diagnostic capture ...), set SYSTEM > Advanced settings to ON.
 
 THE SETTINGS, AS THEY COME
 Leave them as they are unless a session below says otherwise: Sample path DMA, Narrow filter AUTO, Fade hold 1 s,
-Audio OFF, USB video OFF, and in SIGNAL > OUTPUT Resolution AUTO, Refresh rate AUTO, Refresh Sync AUTO, Display
-TEAR-FREE (the receiver then goes by the screen, see above).
+Level colour fix ON, Antennas SELECT, Audio OFF, USB video OFF, and in SIGNAL > OUTPUT Resolution AUTO, Refresh rate
+AUTO, Refresh Sync AUTO, Display TEAR-FREE (the receiver then goes by the screen, as in beta9).
 
 
 WHAT MATTERS MOST TO US
-1. A normal flight with the defaults: is anything worse than beta8 (F1)?
-2. The edge of range: torn bands, sparkles, jagged lines, stutter (W1)?
-3. The delay and the picture on your screen (L1), and the safe HDMI output once (S1).
+1. The colour on your camera compared with beta9, PAL or NTSC (P1).
+2. The picture at a weak signal and at the edge of range (W1, W2).
+3. A normal flight with the defaults: is anything worse than beta9 (F1)?
+4. If you like: FUSION compared with SELECT (X1).
 
 WHAT TO SEND BACK
 - For a flight: the recording (.mp4) and the log with the same name ending in .csv.
@@ -76,58 +68,60 @@ WHAT TO SEND BACK
 TEST SESSIONS
 -------------
 
+P1  Colour (on the bench or in the air)
+    Point the camera at something colourful and bright (a yellow or red object, a pale wall, skin, sky) and record
+    10 seconds with Level colour fix ON (the default), then 10 seconds with it OFF (SYSTEM > Advanced settings ON,
+    PICTURE > Level colour fix), same scene. Set it back ON afterwards.
+    Note: your camera and whether it is PAL or NTSC; which looks closer to the real colours; too strong, too weak or
+    a wrong hue anywhere (yellow especially); compared with beta9.
+
 F1  A normal flight (one battery, 3 to 5 minutes)
     Your usual quad, VTX, channel and route, with the defaults. Start recording (REC) before take-off.
-    Note: anything that looks worse or better than beta8 (picture, colour, delay, drop-outs); the time in the
+    Note: anything that looks worse or better than beta9 (picture, colour, delay, drop-outs); the time in the
     recording.
 
 W1  The edge of range
     Fly or walk the quad to where the picture gets noisy, and back.
-    Note: does the picture get noisy gradually (it should, never a grey flash)? Bands of torn rows? White sparkles?
-    Jagged lines? Does the picture stutter or freeze? How quickly is the clean picture back?
+    Note: does the picture get noisy gradually (it should, never a grey flash)? Does it jump up or down, stutter or
+    freeze? Bands of torn rows, sparkles, jagged lines? How quickly is the clean picture back? Does the colour
+    look noisier than beta9 at the edge?
 
 W2  Pit mode (on the bench)
     Put the VTX into pit mode and back a few times.
-    Note: is the picture back at once each time, whole (not split in the middle, not rolling)?
+    Note: is the picture back at once each time, whole (not split in the middle, not rolling, not shifted)?
 
-C1  Channels
-    Change through the channels you use, also to one without a signal and back.
-    Note: how long each change takes; whether the picture ever sticks, or comes back split or rolling.
-
-L1  Delay and your screen
-    With the defaults, fly or move the camera quickly.
-    Note: does the delay feel lower than beta8? Any torn frames, flicker or a dark screen? What SYSTEM > Screen says.
-    If anything looks wrong, try SIGNAL > OUTPUT > Display TEAR-FREE and say whether it is better.
-
-S1  Safe HDMI output (once, on the bench)
-    In live view hold ESC for a full 10 seconds.
-    Note: does the screen come back with a picture at 1280x720 (SYSTEM > Screen)? Does the receiver keep it after
-    you switch the box off and on? Afterwards set Resolution / Refresh rate / Refresh Sync / Display back as you like.
+X1  FUSION (optional, on the bench first)
+    SYSTEM > Advanced settings ON, SIGNAL > RECEPTION > Antennas FUSION, OK. The receiver restarts (about 16 s).
+    Compare with SELECT: the picture with both antennas, with one antenna covered by your hand, at the edge of range.
+    Note: better, worse or the same as SELECT; any break-ups, freezes or a restart; SYSTEM > Temperature after
+    a few minutes. Set Antennas back to SELECT for normal flying.
 
 
 KNOWN ISSUES
-- The stutter fix has been tested on our bench box (pit mode switched on and off) and on recordings, not yet in
-  flight. Recordings of any stutter or frozen picture you still see help us a lot.
+- Level colour fix: yellow can come out a little too strong (about 1.2 times on our 75 % colour bars), while some
+  mid-bright colours are still a little weak. NTSC colour has been checked with test patterns only, not yet with a
+  real NTSC camera.
+- The Level colour fix row now shows with a PAL picture too. On Sample path STANDARD (the classic decoder) the row
+  does nothing.
+- FUSION is experimental: not flown, about 3 times the CPU, and not yet shown to be better than SELECT. While it
+  runs, its radio image runs the radio chip's bus clock faster (300 MHz instead of 200).
+- In pit mode the Fade hold repairs more rows than in beta9; we have not traced why (the picture figures we measure
+  are better, not worse).
 - At a weak signal the fast decoder still shows more small specks than the classic one.
 - Display by the screen (LOW DELAY) has not been tried with an NTSC camera, a real TV or real 120 Hz glasses.
-- The safe HDMI output was tested on our bench box with the key hold simulated, not with a screen that really went
-  dark.
 - With an NTSC camera whose colour crystal is off frequency, the hue can drift slightly towards the right edge.
-- Analog audio (SIGNAL > Audio) is experimental and OFF by default. It has not been heard from a real VTX's sound
-  yet.
-- USB video (SYSTEM > USB video) is experimental and OFF by default. Leave it OFF for flying.
+- Analog audio (SIGNAL > Audio) and USB video (SYSTEM > USB video) are experimental and OFF by default.
 - Heat: from 70 degrees C a "HOT" mark shows top left. If "CPU 1104 MHz" shows too, frames are dropped until the
   box cools down. Give the box air.
 
 
 REPLY TEMPLATE (copy, fill in, send with the files)
 ---------------------------------------------------
-Build: 0.1.0-beta9 (SYSTEM > About)   Test image or add-on:
+Build: 0.1.0-beta10 (SYSTEM > About)   Test image or add-on:
 Camera (NTSC or PAL), VTX, antennas, screen or goggles:
-F1: worse or better than beta8, and when:
-W1: torn bands: | sparkles: | jagged lines: | stutter or freezes: | back to clean (seconds):
+P1: closer to real colours, ON or OFF: | too strong / too weak / wrong hue (which colour): | compared with beta9:
+F1: worse or better than beta9, and when:
+W1: jumps: | stutter or freezes: | torn bands, sparkles, jagged lines: | back to clean (seconds): | colour noise:
 W2: back from pit mode each time: | whole picture:
-C1: slowest channel change (seconds): | stuck, split or rolling:
-L1: delay compared with beta8: | torn frames, flicker or dark: | SYSTEM > Screen says:
-S1 (if tried): picture back after 10 s of ESC: | kept after a power cycle:
+X1 (if tried): FUSION against SELECT: | break-ups, freezes, restarts: | temperature:
 Files attached (recording + .csv, Diagnostic capture .zip):

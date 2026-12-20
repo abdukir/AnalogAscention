@@ -1199,6 +1199,38 @@ lost once": 30 losses in 0.5 s before, 0 after. All 23 cases pass (x86 C referen
 recordings decode byte for byte as before. One comparison a line, no buffering: no latency change (not measured on
 the box).
 
+## Sound on the pair stream (2026-12-15)
+
+The pair stream (two antennas, `AA_FUSION_STREAM=1`) feeds the same slot rows to the same sound code as mode 59
+(`au_group`), so Audio on (menu SIGNAL > Audio, off by default) gives sound there too, through the same reader and
+player. What changed: a burst's rows' weights. Mode 59 leaves out the two slots of its read gap and tapers the
+edges; the pair stream's grid is uniform (20 MS/s, A and B in turn), so all nine rows count alike
+(`au_weights` in `engine/aaf.c`, picked when pair frames start and back when mode 59 frames come; mode 59's sound
+and fields unchanged, `cmp2L`: 24 of 24 cases the same as `develop`).
+
+Synthetic streams (`engine/tests/aaf_test.c`, a 1 kHz tone at +-25 kHz on a subcarrier that deviates the carrier
+by 400 kHz, colour bars, tone against everything else below 15 kHz):
+
+| stream | combined | one chain alone | mode 59 on the same bars |
+|---|---|---|---|
+| PAL, 6.5 MHz, C/N 30 | 21.4 dB (with mode 59's weights 9.1) | 0.5 dB | 12.8 dB |
+| PAL, 6.5 MHz, C/N 14 | 13.0 dB | -2.4 dB | 7.6 dB |
+| NTSC, 4.5 MHz, C/N 14 | 19.5 dB | 13.6 dB | |
+| PAL, 6.0 MHz, Rayleigh 20 m/s, C/N 20 | -6.6 dB | -11.8 dB | |
+| NTSC, 6.5 MHz, C/N 14, `r_sig14s` (box bench recording) | 9.6 dB | | |
+
+- One chain alone is 10 MS/s: under the 6.0 / 6.5 MHz subcarriers' Nyquist rate. Only the combined stream carries
+  them; the "stronger chain" is not an option for sound at 6 MHz and up (4.5 MHz: yes, 6 dB under the combined).
+- Fast fading: where the combiner leaves a chain out (a block more than 3 dB under the other), that block is
+  10 MS/s and the subcarrier is gone from it, so the sound clicks in every fade. At C/N 20 never leaving a chain
+  out (`AAF_PFDROP=0`) gave 9.8 dB instead of -6.6; at C/N 14 dropping only 10 dB under (`AAF_PFD=10`) gave 1.2 dB
+  instead of -7.9, the picture's white bar 2.7 dB noisier. Not changed: the picture first.
+- Cost on the A55: box bench `run.sh`, `r_sig14s` with `PF_AUDIO=6500` / `FD_AUDIO=6500` (Audio off / on). Mode 59
+  measured 25 us a frame for the decoder's part; the sound reader is ~15 us on its own thread.
+- NEON = the reference: the sound blocks are in the checksum of the pair sound case that `make fasttest-a64` runs.
+
+Not checked: a real sound subcarrier (the bench VTX has none), the box's figures (to be measured).
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
@@ -1450,3 +1482,57 @@ On an installed receiver the switch is a line in `analogascention.env` on the re
 `/etc/analogascention.env`): `AAF_FLUID=7` the default, `AAF_FLUID=3` the hold look of before with the fields on
 time, `AAF_FLUID=0` as before. `analogascention-ctl` takes `AAF_` names from these files since this fix (before, only
 `AA_` and `ARDSP_` names: an `AAF_` line was left out); `desktest.sh` case 29.
+
+## Two antennas decoded together: SIGNAL > Antennas FUSION (2026-12-20, experimental)
+
+**What it is.** A menu row, SIGNAL > RECEPTION > Antennas: SELECT (the default, today's path: the radio picks the better
+antenna before every line, mode 59) or FUSION. FUSION loads a second radio image, `analogascention-dmafuse.img`
+(`firmware/open8030-analog-dmafuse.patch`, sha256 `fb31be88...`; a release asset since 0.1.0-beta10, installed by
+the package and the add-on), which streams both
+antennas' samples to the box (stream mode 61, the "pair stream"); the fast decoder's pair branch combines them
+(`engine/aaf_pairs.inc`), and the host chooses per 225 us unit what the radio reads (`engine/aa_fusion.c`). The row
+shows only on the DMA path with that image installed; a change restarts the receiver (on the unit: the picture back
+16.0-16.4 s after the confirming OK, 15 switches, none stuck; no reboot, no HD in between). Where the pair stream does
+not start, or fails twice, the mode switch goes on with today's image (SELECT) until the next stop or restart; the
+menu still says FUSION.
+
+**What it does (measured on the unit, 2026-12-20, capture card at 60/s, the fade emulator, pit mode, both antennas
+about 12.5 dB C/N).** With both antennas up it has less frame-to-frame noise than SELECT: 1.9 against 3.0 levels on a
+static picture (0.65x), err 2.3 against 3.2. With one antenna held down for 9 s it goes to the other antenna (after
+20 ms) and is as clean as SELECT. Short single-antenna dips of 20-120 ms (script wrand): break-ups 5.2 % of the frames
+in the dips (4.4-6.0, 4 rounds, pastel picture) and 3.8 % (75 % bars, one round), against SELECT's 2.0 % (1.6-2.4) and
+1.8 %. Antennas down by turns for 0.5-2 s (walt): 1.3 % (0.7-2.2) and 0.2 %, against SELECT's 0.1 % and 0 %.
+
+**What it does not do.** It does not beat SELECT on break-ups in any fade test of that night: SELECT's per-line choice
+is quicker than the host's. It does not make a steady signal better than the better antenna alone (the radio reads
+the two antennas in turn, each at half rate, about 1.2 dB). It does not help when both antennas fade at once. It
+costs CPU and delay: on the unit about 2.4-2.8 cores against 0.7 for SELECT, decode delay 170-196 us mean against
+145-156 us (+0.02-0.04 ms). **Known fault: the dual itself (both antennas combined) breaks the picture while antenna A
+is faded on a bright picture** (a pastel ladder: 86-89 % of those frames, the picture bent; antenna B faded: 1-3 %;
+75 % bars: 0 %). Rule 0 escapes it by leaving for B within 20 ms; anything that stays on both antennas through such a
+fade (forced dual, rule 1) does not. Cause not found (not the weak-signal stage: capping it changed nothing). The
+fades are the emulator's (one depth, one antenna at a time, a 10 ms grid); real fading has not been flown with it.
+
+**The choice of what to read.** Rule 0 (`AA_FUSION_AUTO_RULE=0`; the default until 2026-12-20): one antenna alone 20 ms
+after the other is under 3 dB and 3 dB below it, back to both at 4.5 dB / within 1.5 dB, with probes; the
+decoder-health rule (a dual the decoder cannot hold under echoes: the decoder's per-block selection, then one
+antenna). Rule 1 (the default since the owner's decision of 2026-12-20; fuseprod): both
+antennas through a dip, one antenna only for an antenna under 3 dB for 2 s (`AA_FUSION_AUTO_DIP_MS`) or for 0.3 s while
+the dual fails (two lock losses or re-levels), then probes every 100 ms for 2 s. Offline (the bench1219 fade scripts
+replayed through the real choice code, and the closed-loop simulator) rule 1 matched forced dual and beat rule 0
+(e.g. a 12 dB weaker antenna with fading: 1.5-1.9 % against 8.6-9.5 %); on the unit it lost to rule 0 (walt, pastel:
+45.9 % against 1.3 %) because of the fault above. After the weak-stage fixes below (explore/weakstage, 3 rounds x 2
+pictures x 2 scripts on the unit) rule 1 beat rule 0 in every script on both pictures (break-ups pastel wrand 2.3 against
+5.3 %, walt 0.0 against 1.6 %; bars 1.6 against 4.5 %, 0.0 against 0.9 %) and matched SELECT except on the pastel
+picture's random fades (2.3 against SELECT's 1.3 %): rule 1 is the default since then, FUSION itself stays OFF.
+
+**The weak stages without a step, and the pair stream's figures (fusion-weakstage, 2026-12-20).** (1) Stage 2's
+vertical median took this row and the two above it: every edge moved two frame rows down whenever the C/N crossed
+stage 2's 9.8 / 10.8 dB (after a deep dip). Now (`AAF_WKC`, default 1 since the owner's decision of 2026-12-20; 0 =
+the old median) its third row is the field before's row just below this one, a centred median: on the unit the frames
+after a dip at the 2-row offset went from 7.2 % to 0.0 %; weak_now gets a hysteresis (on under 12 dB, off over 13).
+It changes the fields of every synthetic weak-signal case that runs stage 2 (aaf_test checksums; thin OSD strokes in
+stage-2 frames a little rougher in the simulator, 0.241 -> 0.303 share off). (2) The weak level rule follows a carrier
+that moves with the picture's brightness (`AAF_WKLF` 12 sigma, default; 0 = the old rule). (3) The pair stream rates
+its stages by each chain's own envelope figure, the better chain's (`AAF_PFENV` 2), and its gain control follows the
+larger chain (chain B off the rail at 25 mW).

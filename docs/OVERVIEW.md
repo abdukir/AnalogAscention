@@ -29,6 +29,7 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | beta (0.1.0-beta5), **the default** |
 | | **Fast decoder** for the DMA path: the frames decoded as they are read, on one thread, at about a fifth of the receiver's CPU time and with less delay ([docs/FAST.md](FAST.md)) | beta (0.1.0-beta8), **the default**; the classic decoder stays for the other stream modes and behind `AA_DECODER=classic` |
 | | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | beta (0.1.0-beta5), the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
+| | **Two antennas decoded together** (SIGNAL > Antennas FUSION): both antennas streamed and combined; less noise with both up, but not yet fewer break-ups than SELECT in fades, and a known fault with antenna A faded on bright pictures; about 3.5x the CPU ([docs/FAST.md](FAST.md)) | experimental, off by default; needs the pair-stream radio image `analogascention-dmafuse.img` |
 | | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; from 0.1.0-beta5 the automatic fallback and a menu choice |
 | | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | beta (0.1.0-beta5) |
 | | USB video: the picture as a USB webcam on the box's USB-C port (SYSTEM > USB video) | experimental (since 0.1.0-beta6), off by default |
@@ -186,9 +187,12 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta9**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+- **Known issues in 0.1.0-beta10**: some small specks remain at a medium to weak signal on the DMA path (from the FM
   signal's own noise; the fast decoder, the default since 0.1.0-beta8, shows about twice as many there as the classic
-  one); the stutter fix (0.1.0-beta9, re-issued) has not been flown yet; Display by the screen (0.1.0-beta9)
+  one); the stutter fix (0.1.0-beta9) and the Level colour fix ON by default (0.1.0-beta10) have not been flown yet;
+  with the Level colour fix yellow is about 1.2 times too strong on 75 % colour bars, and NTSC colour has not been
+  checked with a real NTSC camera; Antennas FUSION (0.1.0-beta10, experimental) is not yet better than SELECT;
+  Display by the screen (0.1.0-beta9)
   has not been tried with an NTSC camera, a real TV or real 120 Hz glasses; the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
   crystal is off frequency the hue drifts slightly along the line;
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the

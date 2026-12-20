@@ -571,7 +571,7 @@ static void test_behaviour(const char *dir)
     CHECK(count('T') == 1 && last_tune() == 5740000, "ui_new tune calls %d (%d)", count('T'), last_tune());
     CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_CONTRAST) == 100 && ui_get(ui, UI_SET_SATURATION) == 100 &&
           ui_get(ui, UI_SET_GAMMA) == 100 && ui_get(ui, UI_SET_HIGHLIGHTS) == 1 && ui_get(ui, UI_SET_PIC_SLOT) == 1 && ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO &&
-          ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_COLOUR_TEMP) == 0 && ui_get(ui, UI_SET_TINT) == 0 && ui_get(ui, UI_SET_LEVEL_FIX) == 0 &&
+          ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_COLOUR_TEMP) == 0 && ui_get(ui, UI_SET_TINT) == 0 && ui_get(ui, UI_SET_LEVEL_FIX) == 1 &&
           ui_get(ui, UI_SET_FINE_TUNE) == UI_AUTO && ui_get(ui, UI_SET_DVR_QUALITY) == 6, "defaults");
 
     /* start screen for 2 s */
@@ -771,7 +771,7 @@ static void test_behaviour(const char *dir)
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); for (int i = 0; i < 8; i++) key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_OK);
     CHECK(ui->sel[1] == 9 && ui_get(ui, UI_SET_TINT) == 50, "tint stops at +50");
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
-    CHECK(ui->sel[1] == 10 && ui_get(ui, UI_SET_LEVEL_FIX) == 1 && last_set(UI_SET_LEVEL_FIX) == 1, "level colour fix ON");
+    CHECK(ui->sel[1] == 10 && ui_get(ui, UI_SET_LEVEL_FIX) == 0 && last_set(UI_SET_LEVEL_FIX) == 0, "level colour fix OFF (from its default ON)");
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);
     {
         char b[32]; set_label(UI_SET_SHARPNESS, ui_get(ui, UI_SET_SHARPNESS), b, sizeof b);
@@ -851,7 +851,7 @@ static void test_behaviour(const char *dir)
     key(ui, UI_KEY_DOWN);
     CHECK(ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION && ui_tabs[1].rows[ui->sel[1]].id == ACT_RESET, "on Reset picture");
     key(ui, UI_KEY_OK);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) && ui_get(ui, UI_SET_LEVEL_FIX) == 0 &&
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) && ui_get(ui, UI_SET_LEVEL_FIX) == 1 &&
           ui_get(ui, UI_SET_SATURATION) == 100 && ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_GAMMA) == 100 &&
           ui_get(ui, UI_SET_FIELD_DISPLAY) == 2 && last_set(UI_SET_FIELD_DISPLAY) == 2 &&
           last_set(UI_SET_SATURATION) == 100 && last_set(UI_SET_ASPECT) == 0 && ui->slots.used[1] && ui_get(ui, UI_SET_PIC_SLOT) == 3, "reset picture, slots kept");
@@ -920,7 +920,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 9\n") && strstr(buf, "sample_path: 0\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 10\n") && strstr(buf, "sample_path: 0\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -992,7 +992,7 @@ static void test_behaviour(const char *dir)
         for (int i = 0; i < ui_tabs[1].nrows; i++) if (ui_tabs[1].rows[i].kind == ROW_SET && ui_tabs[1].rows[i].id == UI_SET_LEVEL_FIX) lr = &ui_tabs[1].rows[i];
         CHECK(hr && ui_row_visible(ui, hr) && lr && ui_row_visible(ui, lr), "Hue and Level colour fix rows shown with NTSC");
         st.pal = 1; adv(ui, 200);
-        CHECK(hr && !ui_row_visible(ui, hr) && !ui_row_visible(ui, lr), "Hue and Level colour fix rows hidden with a PAL picture");
+        CHECK(hr && !ui_row_visible(ui, hr) && ui_row_visible(ui, lr), "Hue row hidden with a PAL picture, Level colour fix shown (PAL's too)");
         st.pal = 0; adv(ui, 200);
         ui_free(ui);
     }
@@ -1717,7 +1717,7 @@ static void test_followups(void)
         }
         CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
               !strcmp(ui_setting_key(UI_SET_FADE_HOLD), "fade_hold_ms") && !strcmp(ui_setting_key(UI_SET_RXLOG), "reception_log"), "reception test keys");
-        const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL };
+        const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL, LV_BASIC };
         st.can_diversity = 0; tick(ui);
         CHECK(!ui_row_visible(ui, &dv), "Diversity hidden without a radio image that can");
         st.can_diversity = 1; tick(ui);

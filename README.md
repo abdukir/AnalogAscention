@@ -23,7 +23,9 @@ and you switch between HD and analog from the menu.
 receivers, with about **20 ms median glass-to-glass latency**, and both are still improving.
 
 **It is part of [fpvOS](https://github.com/gehee/fpvOS).** AnalogAscention is developed in this repository and goes
-into fpvOS as a package. Until an fpvOS release includes it, you install it with the SD card image from this page.
+into fpvOS as a package. In fpvOS's `next` branch the receiver is built into fpvOS's own program (RADIO > Receiver,
+with fpvOS's menu and this project's engine). Until an fpvOS release includes it, you install it with the SD card
+image from this page, which has this project's own receiver and menu.
 
 ## What it does
 

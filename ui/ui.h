@@ -101,6 +101,9 @@ enum ui_setting_id {
     UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
                                sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
     UI_SET_USB_VIDEO,       /* the picture as a USB webcam on the USB-C port, next to its USB network (app/usbvideo.h): 0 off, 1 on  0 */
+    UI_SET_FUSION,          /* SIGNAL > Antennas: 0 SELECT (the standard decoder's antenna choice), 1 FUSION (both antennas decoded together: the pair stream and its radio image)  0 */
+    UI_SET_ADVANCED,        /* SYSTEM > Advanced settings: 0 off (the menu shows the everyday rows only), 1 on (every row). Only
+                               with ui_set_advanced_toggle(ui, 1); hidden rows keep their values and their effect   0 */
     UI_SET_COUNT
 };
 
@@ -181,6 +184,7 @@ typedef struct {                       /* live state from the receiver, passed t
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
     int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
     int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */
+    int can_fusion;                    /* 1 shows SIGNAL > Antennas (the DMA path, a build with the pair stream, its radio image installed) */
     int diag;                          /* its progress: 0 not asked, 1 capturing, 2 writing to the card, 3 saved, -1 failed */
     const char *diag_msg;              /* with 3: the file's name; with -1: why, a few words; NULL = none */
     const char *screen_name;           /* SYSTEM > Screen: the screen's name from its EDID ("no EDID", "none"); NULL hides the row */
@@ -256,6 +260,14 @@ void  ui_safe_output(ui_t *ui, unsigned now_ms);  /* the HDMI output back to wha
                                                     edit, mode question or HDMI test ends, the menu closes, the settings
                                                     are written at once and the banner shows */
 int   ui_save_now(ui_t *ui);                    /* write the settings file now if anything changed; 0 = ok */
+void  ui_set_advanced_toggle(ui_t *ui, int on); /* 1: SYSTEM shows the Advanced settings row (UI_SET_ADVANCED) and, while it is
+                                                   OFF, the menu hides the rows marked advanced (radio, decoder and picture
+                                                   fine-tuning, test tools), a section header with nothing left under it,
+                                                   and a tab with no row left. Hidden rows keep their stored values, which
+                                                   still act; Reset picture still resets the whole tab. 0, the default after
+                                                   ui_new: every row shows and the Advanced settings row is hidden (the menu
+                                                   as before; the library's own tests draw it so). The receiver calls it
+                                                   once after ui_new */
 void  ui_invalidate(ui_t *ui);                  /* the next ui_tick returns 1 (e.g. after the application changed the
                                                    size of the surface it passes to ui_draw; the layout follows the
                                                    surface size on every ui_draw, no other call is needed) */

@@ -31,6 +31,14 @@ echo "== safe_test (ui_safe_output: ESC held for 10 s)"
 gcc $CFLAGS -D_POSIX_C_SOURCE=200809L -o build/safe_test safe_test.c $SRCS -lm
 ./build/safe_test
 
+echo "== fusion_row_test (SIGNAL > Antennas: the row, its key and values, the settings file)"
+gcc $CFLAGS -D_POSIX_C_SOURCE=200809L -o build/fusion_row_test fusion_row_test.c $SRCS -lm
+./build/fusion_row_test
+
+echo "== ui_adv_test (SYSTEM > Advanced settings: the basic menu and the advanced one)"
+gcc $CFLAGS -o build/ui_adv_test ui_adv_test.c $SRCS -lm
+./build/ui_adv_test "$OUT" test_adv_hashes.txt
+
 if command -v qemu-aarch64-static >/dev/null; then
     echo "== run the aarch64 ui_test under qemu-aarch64-static (behaviour only; timings are emulated)"
     qemu-aarch64-static -L /usr/aarch64-linux-gnu ./build/arm/ui_test build/out_arm test_ref_hashes.txt | grep -E "FAIL|checks"

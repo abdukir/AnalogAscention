@@ -1,14 +1,38 @@
 # AnalogAscention on fpvOS
 
+**Where fpvOS is now (2026-12-18).** Much of this page describes how this project's own receiver was put into fpvOS,
+and how this project's SD card image is still built (on fpvOS `fe52988`). fpvOS's `next` branch has since taken a
+different shape:
+
+- The receiver in `next` is **kestrel-gnd's own**: gehee/kestrel-gnd#21 vendors this project's engine
+  (`engine/` into kestrel-gnd's `third_party/analogascention`) and gives it kestrel-gnd's menu: RADIO > Receiver
+  switches between HD and ANALOG in place. kestrel-gnd does what `analogascention-ctl` does (the radio reload, the
+  governors, the interrupts, the firmware path) itself, in `analog/analog_system.cpp`, and offers ANALOG when
+  `/lib/firmware/analogascention.img` (or `-dmadiv.img`), `/lib/firmware/bb_config_gnd_open8030.json` and
+  `/ar8030soc/bb_only.sh` are there.
+- The **launcher row** of section 3 (RADIO > Analog Receiver, gehee/kestrel-gnd#16) is gone from `next`: #21 removed
+  it. `kestrel-gnd-analog-receiver-row.patch` and `PR-kestrel.md` are kept for this project's own image only.
+- fpvOS's **package** is fpvOS's own now (`br-external/package/analogascention` and `analogascention-radio`): it
+  takes the release's source tarball, builds the three radio images from Open8030 at the commit `firmware/build.sh`
+  pins plus this project's patches, and checks each against its `firmware/*.img.sha256`. It no longer matches
+  `../buildroot/analogascention/` (which downloads the prebuilt images) or what `fpvos-pr.sh` makes. A new release
+  there is the version line and the tarball's hash.
+- What that build relies on, so keep it stable: the image names (`analogascention.img`, `analogascention-dmadiv.img`,
+  `analogascention-dmawide.img`), the patch names (`firmware/open8030-analog*.patch`), the line
+  `commit=<Open8030 commit>` in `firmware/build.sh`, the `firmware/*.img.sha256` names, and the engine's API
+  (`engine/aa_engine.h`: additions only).
+- `install-addon.sh` is not for a card built from `next` since 2026-12-18: it would put a second receiver next to
+  kestrel-gnd's (`docs/INSTALL.md`).
+
 | File | What |
 |---|---|
 | `analogascention-ctl` | the mode switch: `start` (HD to analog), `stop` (back to HD), `status` |
 | `S75analogascention` | init script for the start-up mode (the receiver's SYSTEM > Start-up: REMEMBER) |
 | `install-addon.sh` | puts everything onto an fpvOS card that is already running |
-| `kestrel-gnd-analog-receiver-row.patch` | a launcher row, RADIO > Analog Receiver, for fpvOS's own program kestrel-gnd (a `git format-patch` commit) |
+| `kestrel-gnd-analog-receiver-row.patch` | a launcher row, RADIO > Analog Receiver, for fpvOS's own program kestrel-gnd (a `git format-patch` commit); merged as gehee/kestrel-gnd#16, removed again in `next` by #21: this project's own image only |
 | `desktest.sh` | a test of the three scripts on a PC, against a fake fpvOS |
-| `fpvos-pr.sh` | makes the fpvOS pull request's branch in a clone of fpvOS (the package, the defconfig line) |
-| `PR-fpvos.md`, `PR-kestrel.md` | the texts of the two pull requests |
+| `fpvos-pr.sh` | makes the fpvOS pull request's branch in a clone of fpvOS (the package, the defconfig line); used for the first pull request, gehee/fpvOS#19 (fpvOS's package has diverged since: see above) |
+| `PR-fpvos.md`, `PR-kestrel.md` | the texts of the two first pull requests (gehee/fpvOS#19, gehee/kestrel-gnd#16) |
 | `BOX-TESTS.md`, `boxtest.sh` | the tests that need the box, for one sitting, and the script for the scriptable part |
 
 The Buildroot package is in `../buildroot/analogascention/`. Everything here is written for fpvOS on the Caddx
@@ -137,6 +161,10 @@ It refuses while the analog receiver runs, and writes each file under a temporar
 pulled cable leaves the old file rather than half a new one.
 
 ## 3. The launcher row in kestrel-gnd
+
+Merged as gehee/kestrel-gnd#16 and removed from fpvOS's `next` by gehee/kestrel-gnd#21, which builds the receiver
+into kestrel-gnd instead (see the top of this page). What follows describes the row as this project's own image
+still has it.
 
 `kestrel-gnd-analog-receiver-row.patch` (one commit, against kestrel-gnd `73df162`, the commit fpvOS pins on
 2026-11-28; 39 added lines in four files; rebased from `3bd50d1`, where it had item id 17, which Link Profile has

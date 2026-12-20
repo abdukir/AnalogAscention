@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.1.0-beta10 (2026-12-20)
+
+A test release (a GitHub pre-release) with a simpler menu, stronger bright colours in the fast decoder (PAL and
+NTSC), no picture jump at a weak signal, and the two-antenna FUSION mode as an experimental option. Tested on the PC
+(the full test suite) and on the bench unit (VRX Pro, PAL test patterns, HDMI capture card) with this release's own
+receiver; not yet flown.
+
+Upgrading: a card keeps its settings (settings version 10). One value changes by itself, once: Level colour fix
+was OFF in every settings file of beta9 and older (the default then), and becomes ON. To turn it off: SYSTEM >
+Advanced settings ON, then PICTURE > Level colour fix OFF; it stays OFF after that. Advanced settings starts OFF,
+so the menu shows the everyday rows only; every other row is still there when you switch it ON, and a hidden row
+keeps its value and keeps working.
+
+- **Level colour fix ON by default** (PICTURE > Level colour fix, an advanced row): bright colours come out the
+  camera's (pale walls, pink skin, yellow no longer orange) in the fast decoder, NTSC and PAL. ON is now a model
+  refitted on a known test source (a Raspberry Pi's PAL and NTSC test patterns through the bench's VTX): on those
+  patterns PAL saturation within 10 % from black to the brightest parts but one narrow band, NTSC hue errors cut from
+  21 - 38 to 0 - 13 degrees; the first model's over-saturated bright parts (1.4 - 1.7 times) are gone. On a weak
+  signal it fades out by itself sooner than before: at pit-mode level the colour noise with it ON is within 7 % of
+  OFF. It costs the decoder 15-20 us a frame at a strong signal (about +12 % of a core; no display delay), none at
+  pit-mode level. The classic decoder no longer takes the row (its own NTSC table stays OFF as before). Built on
+  CapnBry's level colour fix for the fast decoder (PR #16).
+- **A shorter menu: SYSTEM > Advanced settings** (OFF by default, key `advanced_settings`). The menu shows the everyday
+  rows only: channel, search and standard; Brightness, Contrast, Saturation, Sharpness, Aspect, Mirror, Flip, Goggle
+  look, Reset picture; Banner, Signal readout, Without signal, Display, Resolution, Refresh rate, Signal details; the
+  DVR rows but Format and Reception log; Back to HD, Start-up, Menu side, About, Temperature. ON shows every row again,
+  where it was: the radio, decoder and picture fine-tuning (Sample path, Diversity, Antennas, Narrow filter, Fade hold,
+  Gamma, levels, white balance, Level colour fix ...) and the test tools (HDMI test, Diagnostic capture ...). A hidden
+  setting keeps its value and keeps acting; Reset picture still resets every picture row. A card from beta9 or older
+  starts with Advanced settings OFF. The list is in [docs/FEATURES.md](docs/FEATURES.md#basic-and-advanced-menu).
+- **No picture jump after a deep dip** (fast decoder): the weak-signal stage that comes in below about 10 dB moved the
+  whole picture two rows down while it was on; now it does not (on the unit: frames after a dip two rows off 7.2 % ->
+  0.0 %). The weak-signal level rule also follows a transmitter whose carrier moves with the picture's brightness
+  (bright pictures at a weak signal no longer banded).
+- **SIGNAL > RECEPTION > Antennas: FUSION (experimental, off by default; advanced)**: both antennas read and decoded
+  together (the two-antenna pair stream). Shown on Sample path DMA when the pair-stream radio image
+  `analogascention-dmafuse.img` is in `/lib/firmware` (built from `firmware/open8030-analog-dmafuse.patch`; from
+  this release on a release asset, in the add-on bundle and installed by the package). A change restarts the
+  receiver (about 16 s to the picture); where the pair stream does not start, the receiver goes on as SELECT.
+  Its automatic choice stays on both antennas through a dip of one (rule 1;
+  `AA_FUSION_AUTO_RULE=0` gives the old rule that leaves for one antenna after 20 ms). Each antenna's figures are its
+  own, the gain control follows the stronger chain (no chain at a rail at 25 mW). To try it: SYSTEM > Advanced
+  settings ON, then SIGNAL > RECEPTION > Antennas FUSION. On the unit with emulated fades: about 0.65 times
+  SELECT's frame-to-frame noise with both antennas up; as few break-ups as SELECT on alternating fades and on bars;
+  on a pastel picture's random fades more break-ups than SELECT in three earlier rounds (2.3 against 1.3 % of the
+  frames) and fewer in one round with this release (1.6 against 4.9 %): not yet shown to be better than SELECT.
+  About 3 to 3.5 times the CPU, +0.02-0.04 ms decode delay. Not flown. docs/FAST.md has what it does and does not do.
+- Carrier placement that follows the picture's brightness (`AA_PLACE=1`, opt-in, off by default): the field's mean
+  sync tip held at +0.65 MHz from the LO with whole-way moves, the fast decoder told of each move. Not yet a default:
+  waiting for a check with a camera wired straight to a VTX.
+- Measured on the bench unit (PAL test patterns at 25 mW, the receiver's own stream decoded with the Level colour
+  fix OFF and ON): colour strength in the mid-bright parts 0.32 -> 0.61 of the test pattern's; on 75 % colour bars
+  yellow 0.70 -> 1.21, cyan 0.57 -> 1.10 and green 0.97 -> 1.13, magenta, red and blue within 6 % of the pattern;
+  PAL hue unchanged. In pit mode (about 11 dB) the fix is faded out completely: the same picture as OFF. 10-minute
+  steady runs against beta9: no lock lost; the decoder takes 26 us a frame more at 25 mW (148 -> 174 us; 15-20 us
+  of it the colour fix) and 8 us more in pit mode; the delay to the screen is unchanged (the same display margin, no
+  late rows). Pit-mode dips: frames two rows off after a dip 0.0 - 0.6 % (7.6 % with the old weak stage).
+- Known limits: with the Level colour fix, yellow comes out about 1.2 times too strong on 75 % colour bars, while
+  the mid-bright parts are still under the pattern's colour. NTSC colour was measured with test patterns, not yet
+  with a real NTSC camera. On 14 real recordings decoded offline, 29 figures are better than beta9's decoder and 1
+  is worse (a pit-mode recording on one antenna: more broken-up frames, 63.4 -> 70.1). In a 10-minute pit-mode run
+  the Fade hold repaired about 51 % more rows than beta9's; not traced (the offline weak-signal figures all
+  improve). The Level colour fix row now shows with a PAL picture too (it was hidden there), and the classic decoder
+  no longer takes the row (its own NTSC table stays OFF as before). Carrier placement (`AA_PLACE=1`) stays opt-in.
+  FUSION is experimental: not flown, not yet better than SELECT, about 3 times the CPU, and its radio image runs the
+  radio chip's bus clock at 300 MHz instead of 200 while it streams (lowered again for any other mode and by a
+  timer if the receiver stops renewing it). Every fade so far is the bench's fade emulator, not real flight. Not run
+  on the regular Ascent VRX or the goggles.
+- Credits: the level colour fix for the fast decoder started from CapnBry's pull request #16; his commit is in this
+  release under his name. Its table was replaced by one derived from a measured radio response and checked against
+  a colour-bar generator: on NTSC the first table made colour 1.3 - 1.8 times too strong at every level and turned
+  bright hues by +10 to +20 degrees, and it had no PAL part.
+
+The beta10 test guide (docs/TESTERS.txt): fly as usual and say what is worse or better than beta9. We ask especially
+for: the colour on your camera compared with beta9, PAL and NTSC (a recording of the same scene with Level colour fix
+ON and OFF helps most); the picture at a weak signal and at the edge of range; and, if you try SIGNAL > RECEPTION >
+Antennas FUSION, what you see compared with SELECT.
+
 ## 0.1.0-beta9 (2026-12-18)
 
 **Re-issued on 2026-12-18 with the fix for the stutter at a weak signal** (below). The first beta9 of the same day

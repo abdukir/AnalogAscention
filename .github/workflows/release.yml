@@ -12,6 +12,7 @@
 #   analogascention-dmadiv.img               its DMA-stream variant with antenna diversity (STREAM mode 59): the default
 #                                            sample path's image; checked alike
 #   analogascention-dmawide.img              its 16 MHz DMA-stream variant of antenna A (mode 43), checked alike
+#   analogascention-dmafuse.img              the two-antenna pair stream (mode 61, the menu's Antennas FUSION), checked alike
 #   analogascention-X.Y.Z-aarch64-dvr        the receiver with recording and playback (needs librockchip_mpp.so.1,
 #                                            which fpvOS has; glibc 2.38 or newer)
 #   analogascention-X.Y.Z-aarch64-static     the receiver without recording and playback, runs anywhere on aarch64
@@ -67,6 +68,17 @@ jobs:
               AA_TOOLCHAIN="$(ls -d "$RUNNER_TEMP"/open8030/.local/tools/*/riscv64-zephyr-elf)" \
               bash "$d/build.sh" "$RUNNER_TEMP/open8030-dmd"
           cp "$d/analogascention.img" analogascention-dmadiv.img
+      - name: Radio image, the two-antenna pair stream (Antennas FUSION; must give its committed sha256)
+        run: |
+          d="$RUNNER_TEMP/dmf"
+          mkdir -p "$d"
+          cp firmware/build.sh "$d/"
+          cp firmware/open8030-analog-dmafuse.patch "$d/open8030-analog.patch"
+          cp firmware/analogascention-dmafuse.img.sha256 "$d/analogascention.img.sha256"
+          AA_ZEPHYR="$RUNNER_TEMP/open8030/.local/zephyr" AA_PYTHON="$RUNNER_TEMP/open8030/.local/zephyr-venv/bin/python" \
+              AA_TOOLCHAIN="$(ls -d "$RUNNER_TEMP"/open8030/.local/tools/*/riscv64-zephyr-elf)" \
+              bash "$d/build.sh" "$RUNNER_TEMP/open8030-dmf"
+          cp "$d/analogascention.img" analogascention-dmafuse.img
       - name: Receiver, static
         run: |
           make
@@ -99,10 +111,10 @@ jobs:
           mkdir "$d"
           cp "analogascention-$V-aarch64-dvr" "$d/analogascention"
           cp packaging/fpvos/analogascention-ctl packaging/fpvos/S75analogascention packaging/fpvos/install-addon.sh \
-              firmware/analogascention.img analogascention-dmawide.img analogascention-dmadiv.img "$d/"
+              firmware/analogascention.img analogascention-dmawide.img analogascention-dmadiv.img analogascention-dmafuse.img "$d/"
           chmod 0755 "$d/analogascention" "$d/analogascention-ctl" "$d/S75analogascention" "$d/install-addon.sh"
           tar --owner=0 --group=0 --sort=name -czf "$d.tar.gz" "$d"
-          sha256sum "analogascention-$V.tar.gz" analogascention.img analogascention-dmawide.img analogascention-dmadiv.img \
+          sha256sum "analogascention-$V.tar.gz" analogascention.img analogascention-dmawide.img analogascention-dmadiv.img analogascention-dmafuse.img \
               "analogascention-$V-aarch64-dvr" "analogascention-$V-aarch64-static" "$d.tar.gz" > SHA256SUMS
           cat SHA256SUMS
       - name: Draft release
@@ -112,6 +124,6 @@ jobs:
           awk -v v="$V" '/^## / { p = index($0, "## " v) == 1; next } p' CHANGELOG.md > notes.md
           pre=; case $V in *-*) pre=--prerelease ;; esac    # a version with a label (0.1.0-beta1): a pre-release
           gh release create "$GITHUB_REF_NAME" --draft $pre --title "AnalogAscention $V" --notes-file notes.md \
-              "analogascention-$V.tar.gz" analogascention.img analogascention-dmawide.img analogascention-dmadiv.img \
+              "analogascention-$V.tar.gz" analogascention.img analogascention-dmawide.img analogascention-dmadiv.img analogascention-dmafuse.img \
               "analogascention-$V-aarch64-dvr" "analogascention-$V-aarch64-static" \
               "analogascention-$V-fpvos-addon.tar.gz" SHA256SUMS

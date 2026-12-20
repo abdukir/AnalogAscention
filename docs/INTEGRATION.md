@@ -17,8 +17,9 @@ The host system keeps its own program and menu and only gains one action: "start
   CPU governor, moves the radio's USB interrupts and the card, 2D engine and codec interrupts off core 0, and
   supervises the receiver. `analogascention-ctl stop` undoes all of it and starts the host's program again; the
   receiver's menu calls it for "Back to HD". For fpvOS's own menu there is a commit for kestrel-gnd that adds the
-  row (`packaging/fpvos/kestrel-gnd-analog-receiver-row.patch`, compile-checked, not yet run), proposed upstream
-  together with the package (`packaging/fpvos/PR-fpvos.md`, `PR-kestrel.md`).
+  row (`packaging/fpvos/kestrel-gnd-analog-receiver-row.patch`). It was merged upstream (gehee/kestrel-gnd#16) and
+  later replaced there by the embedded way below: fpvOS's `next` now runs the engine inside kestrel-gnd
+  (gehee/kestrel-gnd#21), and this project's own SD card image is the place where the launcher is still used.
 - Start-up mode: `S75analogascention` brings the box back into analog mode at boot when the receiver's Start-up
   setting is REMEMBER and analog was the mode in use when it went off.
 - The scripts in `packaging/fpvos/` are written for fpvOS (its init scripts `S12splash`, `S60ar8030`, `S70kestrel`
