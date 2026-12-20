@@ -187,9 +187,12 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta9**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+- **Known issues in 0.1.0-beta10**: some small specks remain at a medium to weak signal on the DMA path (from the FM
   signal's own noise; the fast decoder, the default since 0.1.0-beta8, shows about twice as many there as the classic
-  one); the stutter fix (0.1.0-beta9, re-issued) has not been flown yet; Display by the screen (0.1.0-beta9)
+  one); the stutter fix (0.1.0-beta9) and the Level colour fix ON by default (0.1.0-beta10) have not been flown yet;
+  with the Level colour fix yellow is about 1.2 times too strong on 75 % colour bars, and NTSC colour has not been
+  checked with a real NTSC camera; Antennas FUSION (0.1.0-beta10, experimental) is not yet better than SELECT;
+  Display by the screen (0.1.0-beta9)
   has not been tried with an NTSC camera, a real TV or real 120 Hz glasses; the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
   crystal is off frequency the hue drifts slightly along the line;
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
