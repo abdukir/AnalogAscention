@@ -1250,8 +1250,9 @@ Not checked: a real sound subcarrier (the bench VTX has none), the box's figures
   (2026-12-12, no fault reported); the bench test above only lowers the gain.
 - The classic decoder's removal: it still decodes the other stream modes and carries the sound reader (the intro).
 
-- The regular Ascent VRX and the goggles (2 x Cortex-A53, radio over SDIO): not run there. Whether SDIO carries
-  the 33 MB/s stream is not known.
+- The regular Ascent VRX (2 x Cortex-A53, radio over SDIO): not run there. On the BetaFPV P1 HD VRX Nano and VR04 HD,
+  with the same cores and bus, the decoder runs since 2026-12-30 on both cores (`engine/aaf_split.inc`): SDIO carries
+  the stream at 100 MHz (41 MB/s measured), not at the usual 50 (21 MB/s).
 - The 780 -> 720 column step costs 15 us a frame live. The Cortex-A55 runs 128-bit NEON on a 64-bit datapath, so
   a rewrite gains little; decoding at 720 columns from the start would remove it.
 
