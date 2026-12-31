@@ -3,7 +3,9 @@
 // ardsp.c - streaming analog-video receiver core, v3 (see ardsp.h for the design).
 #include "ardsp.h"
 #include "aa_latdbg.h"
+#include "aa_work.h"
 #include <limits.h>
+int ardsp_run_debug, ardsp_run_sweep, ardsp_run_dmaw;   // see ardsp.h
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -577,7 +579,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->wavdbg = getenv("ARDSP_WAVDBG") ? atoi(getenv("ARDSP_WAVDBG")) : 0;
     d->r_lo = getenv("ARDSP_RLO") ? atof(getenv("ARDSP_RLO")) : 4.7; d->r_hi = getenv("ARDSP_RHI") ? atof(getenv("ARDSP_RHI")) : 1.1;
     if (getenv("ARDSP_HLOG")) d->hlog = fopen(getenv("ARDSP_HLOG"), "w");
-    d->dbg = getenv("ARDSP_DEBUG") != NULL;
+    d->dbg = ardsp_run_debug || getenv("ARDSP_DEBUG") != NULL;
     d->fullline = getenv("ARDSP_FULLLINE") != NULL;
     if (getenv("ARDSP_LINES")) d->lf = fopen(getenv("ARDSP_LINES"), "w");
     d->hofs = getenv("ARDSP_HOFS") ? atof(getenv("ARDSP_HOFS")) : 0;       // 0 = standard (9.4 / 10.5 us)
@@ -602,7 +604,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->iqbal = getenv("ARDSP_IQBAL") ? atoi(getenv("ARDSP_IQBAL")) : 2;
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
     { const double g = sqrt(d->iq_r), cc = sqrt(1.0 - d->iq_x * d->iq_x); d->iq_a = (float)(g / cc - 1.0); d->iq_b = (float)(-d->iq_x / cc); }
-    d->sweep = getenv("ARDSP_SWEEP") != NULL && atoi(getenv("ARDSP_SWEEP")) != 0;   // the radio runs the measurement-step program
+    d->sweep = getenv("ARDSP_SWEEP") != NULL ? atoi(getenv("ARDSP_SWEEP")) != 0 : ardsp_run_sweep;   // the radio runs the measurement-step program
     // LEGACY colour trim (against the reference receiver; see docs/COLOUR.md for what it made up for)
     d->sat_legacy = getenv("ARDSP_SAT") ? (float)atof(getenv("ARDSP_SAT")) : d->sweep ? 0.64f : 0.80f;
     d->vsign = getenv("ARDSP_VSIGN") ? atoi(getenv("ARDSP_VSIGN")) : 1;
@@ -5208,3 +5210,4 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->dma_restarts = d->s_dmawd;
     if (d->fade) st->locked = st->solid = 0;                                // (coasting through a fade: no lock to report)
 }
+int ardsp_reserve(int threads) { return dmaw_tmp_reserve(threads) || dtl4_reserve(threads) ? -1 : 0; }

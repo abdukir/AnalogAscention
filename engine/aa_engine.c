@@ -2870,7 +2870,7 @@ static bb_host_t *g_host;
 static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan, th_fusion;
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan, have_fusion;
-static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
+static int connected, streaming;
 // The lock watchdog (flight safety; tracker, once a second). No picture for AA_LOCKWD (3) s while the tracker measures
 // a strong signal (C/N >= AA_LOCKWD_CN, 15 dB) and no search runs: the levels, the line lock and the vertical lock start
 // afresh (ardsp_retune), as at a channel change; while it stays lost, again after twice the wait each time (at most
@@ -3057,7 +3057,8 @@ void aa_config_default(aa_config_t *c) {
 // radio let go, the demodulator freed) and may be called any number of times, also after a start that failed.
 static void start_fresh(void) {
     lw_t0 = -1; lw_wait = -1; n_lockwd = 0;                                           // (the lock watchdog)
-    memset(q, 0, sizeof q);                        // no block of the last run is planned, demodulated or consumed again
+    for (int i = 0; i < QN; i++) if (q[i].state || q[i].n || q[i].seq || q[i].start || q[i].dma) memset(&q[i], 0, sizeof q[i]);   // (3.5 MB: only what was used is written, so the rest takes no memory)
+    // no block of the last run is planned, demodulated or consumed again
     head_seq = job_seq = tail_seq = 0;             // (the new demodulator's ring starts at 0 too)
     job_waiters = 0; trk_waiting = 0;              // (AA_WAKE; futex words may keep their values)
     r_drop_pq = r_warm = 0; r_frames = r_lost = r_dropped = r_bytes = r_filled = r_gaps = r_gap_us = r_antb = 0; r_lines = r_linesb = 0;
@@ -3146,7 +3147,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     running = 1;
     // The demodulator's debug messages: lock events, line-length and edge statistics. Without a signal they are about
     // 40 lines (2.4 kB) a second (measured), locked about 8 (0.75 kB, from the code): only when asked for.
-    if (cfg.verbose && !getenv("ARDSP_DEBUG")) { setenv("ARDSP_DEBUG", "1", 0); set_env_debug = 1; }
+    ardsp_run_debug = cfg.verbose != 0;   // a variable, not setenv (other threads of the process call getenv)
     debug_hooks = getenv("AA_DEBUG_HOOKS") && atoi(getenv("AA_DEBUG_HOOKS")) > 0;
     // (sample path DMA: on by default. Offline on the box (the engine's threads on a 35 dB recording at the radio's pace,
     // tools harness dreplay): capture -> consumed 1.88 -> 1.60 ms median, 2.33 -> 1.95 p90, CPU the same; overloaded
@@ -3186,7 +3187,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         sweep_ok = !r;
         fprintf(stderr, "aa: sweep-step frame program (0x%x ticks) -> %d%s\n", sweep_dur, r, r ? " (old firmware? using the broadcast receive)" : "");
     }
-    if (sweep_ok && !getenv("ARDSP_SWEEP")) { setenv("ARDSP_SWEEP", "1", 0); set_env_sweep = 1; }   // colour table of that receive path
+    ardsp_run_sweep = sweep_ok != 0;   // colour table of that receive path
     rx_narrow = 0; told_narrow = 0; narrow_cn = 99; narrow_switches = afc_moves = afc_jumps = g1_kicks = 0; afc_khz = 0; afc_reside(); afc_flips = 0;
     hole_seen_n = 0; hole_seen_t = 0; g1_hint = -1; g1_ticks = 0; g1_last = g1_quiet = 0;
     wide_code = cfg.bwcode >= 0 && cfg.bwcode <= 5 ? cfg.bwcode : 4;
@@ -3261,9 +3262,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // the process (dmaw_on), and ardsp_new already asks it (the comb's ring); set later, the menu's DMA start (no test
     // variables) ran without the wide stage. On mode 29, where the fallback below may land, it changes nothing: that
     // stream is decoded narrow only)
-    if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
-        setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
-    }
+    if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29) ardsp_run_dmaw = 1;
+    else ardsp_run_dmaw = 0;   // each run its own (a CPU path run after a DMA one)
     dma_rate_on = 0;
     {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
         const char *e = sample_dma && !fusion_on ? getenv("AA_DMA_RATE") : NULL;   // (the pair stream sets its own)
@@ -3387,6 +3387,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // (the pair stream with the fast decoder: the reader on core 0, where the USB interrupt wakes it anyway and it is
     // light; core 3 is the pipeline's second stage's alone - on core 0 the interrupts stalled it for 2.5 ms, 399b11c)
     reader_core = getenv("AA_READER_CORE") ? atoi(getenv("AA_READER_CORE")) : fusion_on && fast_dec ? 0 : 3;
+    if (!fast_dec && ardsp_reserve(n_workers + 1)) { fprintf(stderr, "aa: decoder: no memory for the threads' work arrays\n"); return start_failed(); }
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
     for (int i = 0; i < n_workers; i++) if (start_thread(&th_worker[i], &have_worker[i], worker, (void *)(intptr_t)i)) return start_failed();
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
@@ -3425,10 +3426,8 @@ void aa_stop(void) {
     if (fast_dec) { fast_dec = 0; aa_fast_stop(); }
     if (dsp) { ardsp_free(dsp); dsp = NULL; }                   // (made again by the next aa_start)
     if (pmqos_fd >= 0) { close(pmqos_fd); pmqos_fd = -1; }      // (the request ends with the descriptor)
-    // the variables this run set for the demodulator (ardsp_new reads them), so that the next run decides afresh
-    if (set_env_sweep) { unsetenv("ARDSP_SWEEP"); set_env_sweep = 0; }
-    if (set_env_debug) { unsetenv("ARDSP_DEBUG"); set_env_debug = 0; }
-    if (set_env_dmaw) { unsetenv("ARDSP_DMAW"); set_env_dmaw = 0; }
+    // what this run told the demodulator (ardsp.h), so that the next run decides afresh
+    ardsp_run_sweep = ardsp_run_debug = ardsp_run_dmaw = 0;
 }
 int  aa_running(void) { return running; }
 void aa_set_cpu_capped(int pct) { __atomic_store_n(&cpu_cap_pct, pct < 0 ? 0 : pct, __ATOMIC_RELAXED); }
@@ -3446,16 +3445,17 @@ void aa_set_lo_offset(int khz) {
     if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); }
 }
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
-void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
-void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
+// "if (dsp)" on the sharpness, detail and chroma gate setters too, as the ones below have it
+void aa_set_sharpness(int level) { if (dsp) ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
+void aa_set_dma_detail(int mode) { if (dsp) ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
 // Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
 void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); audio_route(); }
 int  aa_audio_khz(void) { return ardsp_audio_khz(); }
 int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
 void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }
 void aa_audio_info(aa_audio_info_t *ai) { ardsp_audio_stat_t as; ardsp_audio_stat(&as); ai->khz = as.khz; ai->playing = as.open; ai->spread = as.cv; ai->dev_khz = as.dev_khz; ai->off_khz = as.off_khz; ai->samples = as.samples; }
-void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); aa_fast_set_chroma_gate(lo, hi); }
-void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { ardsp_set_dma_chroma_gates(dsp, lo, hi, slo, shi); aa_fast_set_chroma_gates(lo, hi, slo, shi); }
+void aa_set_dma_chroma_gate(int lo, int hi) { if (dsp) ardsp_set_dma_chroma_gate(dsp, lo, hi); aa_fast_set_chroma_gate(lo, hi); }
+void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { if (dsp) ardsp_set_dma_chroma_gates(dsp, lo, hi, slo, shi); aa_fast_set_chroma_gates(lo, hi, slo, shi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }

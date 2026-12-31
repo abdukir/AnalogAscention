@@ -16,6 +16,12 @@
 #include <stdint.h>
 #include "dma_tl.h"                    // (dtl_seg_t: format level 7's counter segments)
 
+// what the engine tells the demodulator for one run (set before ardsp_new, 0 again after it): the debug
+// messages, the measurement-step receive path, the DMA stream's wide stage. They were the environment variables
+// ARDSP_DEBUG, ARDSP_SWEEP and ARDSP_DMAW, set and unset by the engine: setenv in a process whose other threads call
+// getenv is undefined. The variables still work for tests, given from outside.
+extern int ardsp_run_debug, ardsp_run_sweep, ardsp_run_dmaw;
+
 #define ARDSP_COLS 720
 #define ARDSP_MAX_FIELD_LINES 320
 
@@ -336,4 +342,6 @@ void ardsp_set_picture(ardsp_t *d, const ardsp_picture_t *p);
 // line start), the black level in use (IRE above blanking).
 typedef struct { double sc_hz, chroma_gain, win0_us, win1_us, setup_ire; int locked, mode; } ardsp_colour_t;
 void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci);
+// The scratch of that many decoding threads about to be started is put by (aa_work.h); -1: no memory for it.
+int ardsp_reserve(int threads);
 #endif

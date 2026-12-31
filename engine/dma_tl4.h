@@ -88,6 +88,7 @@ typedef struct {
     // DTL4_PAD after (read, never counted)
     int8_t dc[DTL4_HB + 4096 + DTL4_PAD] __attribute__((aligned(16))), dc3[DTL4_HB + 4096 + DTL4_PAD] __attribute__((aligned(16)));
 } dtl4_evf_t;
+int dtl4_reserve(int threads);                              // scratch put by for that many threads about to be started; -1: no memory
 dtl4_ev_t *dtl4_ev_new(void);
 void dtl4_ev_free(dtl4_ev_t *e);
 void dtl4_ev_reset(dtl4_ev_t *e);
