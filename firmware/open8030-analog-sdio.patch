@@ -1,0 +1,620 @@
+diff --git a/include/ar_sdio_device.h b/include/ar_sdio_device.h
+index f164b8a..a409628 100644
+--- a/include/ar_sdio_device.h
++++ b/include/ar_sdio_device.h
+@@ -23,6 +23,14 @@ void ar_sdio_init(void);
+  * Sending replies during that interval does not release the buffer to DMA. */
+ size_t ar_sdio_receive(const uint8_t **data);
+ int ar_sdio_send(const uint8_t *data, size_t length);
++/* Zero copy: length bytes at data (32-byte aligned; its cache lines written back by the caller, up to the next
++ * multiple of AR_SDIO_BLOCK, which goes out too) queued as they are, at most AR_SDIO_ZC_MAX. The memory stays the
++ * controller's until ar_sdio_zc_busy(data) is 0. */
++#define AR_SDIO_ZC_MAX (255u * AR_SDIO_BLOCK)
++int ar_sdio_send_zc(const uint8_t *data, size_t length);
++int ar_sdio_zc_busy(const uint8_t *data);
++/* The transmit side alone of ar_sdio_receive(): a finished packet retired, the next one handed over. */
++void ar_sdio_tx_poll(void);
+ unsigned ar_sdio_tx_room(void);
+ const struct ar_sdio_stats *ar_sdio_statistics(void);
+ uint32_t ar_sdio_active_ticks(void);
+diff --git a/profiles/betafpv-p1-nano-vrx.c b/profiles/betafpv-p1-nano-vrx.c
+new file mode 100644
+index 0000000..fa8fe37
+--- /dev/null
++++ b/profiles/betafpv-p1-nano-vrx.c
+@@ -0,0 +1,84 @@
++/* BETAFPV P1 Nano VRX, SDIO receiver (DEV).
++ * Host: AR9311 (artosyn_sdio.ko).
++ * From the receiver's own stock firmware, bb_demo_gnd.img (c401 generation,
++ * built Mar 10 2026 11:45:46), SHA-256
++ * 372529a68b4d2847cec4f3de86316dd21cc641a2a8994226417d09860ab36e8c.
++ * Host config: board "c401", tx_mode "1TX". Its board init (0x234dd6) maps
++ * that to board type 4 ("c401_1t2r"): pin list at 0x204ea2, then the RF
++ * front-end tail at 0x234fe6 (bank 3 pins 4-9 = functions 0x7f-0x84), mux
++ * values through the function table at 0x245578.
++ *
++ * Verified offline against the image: board type, the 20 pin records, the
++ * I/O domain calls (bank 2's bit set, bank 3's cleared -> 2), the FCH keys,
++ * and that the default-register initializer (0x20c320) is the SteadyDigital
++ * image's, instruction for instruction (same 704 initial writes), and does
++ * not read the board type or tx_mode. No SPI flash pins are muxed (bank A
++ * stays GPIO, as on the SteadyDigital): build with -DAR_FACTORY_OPTIONAL.
++ *
++ * The only pin difference from the SteadyDigital (type 5): C4 is a GPIO
++ * (function 0x26, mux 0) instead of function 0x49 (mux 9). Stock also makes
++ * C4 an OUTPUT and drives it LOW; a pin record cannot say that, so the host
++ * must (PRJ_CMD_SET_GPIO word 0x4ca2: bank 2, pin 4, output, function 0x26,
++ * level 0) - NOT done by this profile, untested.
++ *
++ * Assumed, not verified: the host driver replaces the image's built-in
++ * config (c401 + 2TX_STBC, which alone would give type 5) with the host
++ * file; C4's pad byte 0x20 is stock's pad argument without the low nibble it
++ * takes from the live pad register (UNKNOWN offline; the P1 goggle profile
++ * uses 0 there); bb_defaults.inc is shared as in the SteadyDigital profile
++ * (both stock images' own initial writes differ from it in the same 29
++ * records). Nothing here has run on the hardware.
++ * Reverse engineered data, not vendor executable code.
++ */
++#include "ar_boot.h"
++
++#include "bb_defaults.inc"
++
++static const uint8_t pins[80] = {
++    /* bank, pin, mux, pad - board type 4's pin list, then its RF front-end tail */
++    0, 0, 0, 0,
++    0, 1, 0, 0,
++    0, 2, 0, 0,
++    0, 3, 0, 0,
++    0, 4, 0, 0,
++    1, 0, 0, 0,
++    1, 3, 1, 0,
++    1, 4, 1, 0,
++    2, 4, 0, 0x20,  /* GPIO; stock: output, low (see above) */
++    2, 2, 6, 0,
++    2, 5, 4, 0,
++    3, 10, 0, 0,
++    3, 11, 0, 0,
++    3, 12, 0, 0,
++    3, 4, 1, 0,
++    3, 5, 1, 0,
++    3, 6, 1, 0,
++    3, 7, 1, 0,
++    3, 8, 1, 0,
++    3, 9, 1, 0,
++};
++
++/* FCH encoding keys: the MCS -> frame-control-header key table from this
++ * receiver's stock firmware, runtime address 0x23a880; byte-identical to the
++ * SteadyDigital and P1 goggle profiles' table. */
++static const uint8_t fch_keys[100] = {
++    0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
++    0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x02, 0x00,
++    0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
++    0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x01, 0x00, 0x02, 0x01, 0x01, 0x00, 0x00, 0x02, 0x01,
++    0x00, 0x01, 0x02, 0x01, 0x00, 0x02, 0x02, 0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x02, 0x03, 0x01,
++};
++
++const struct ar_boot_profile ar_boot_embedded_profile = {
++    .defaults = defaults,
++    .defaults_length = sizeof defaults,
++    .pins = pins,
++    .pins_length = sizeof pins,
++    .plan = NULL,
++    .plan_length = 0,
++    .fch_keys = fch_keys,
++    .keys_length = sizeof fch_keys,
++    .flash_parts = NULL,  /* no table: identify by SFDP */
++    .flash_part_count = 0,
++    .io_domains = 2,     /* stock: bank 2's domain */
++};
+diff --git a/src/main.c b/src/main.c
+index 5f2c6f2..6c8a887 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -961,6 +961,7 @@ static void receive(const struct ar_frame *frame, void *context)
+ 		   drops the tap's repeats), 35 (USB test: frames without samples). The same DMA mode again with another addr
+ 		   switches the chain without a stop. Any other mode, or 0, switches the DMA off first. */
+ 		const unsigned dma = v[0] == 29 || v[0] == 31 || v[0] == 35 || v[0] == 37 || v[0] == 39 || v[0] == 41 || v[0] == 43 || v[0] == 45 || v[0] == 47 || v[0] == 49 || v[0] == 51 || v[0] == 53 || v[0] == 55 || v[0] == 57 || v[0] == 59;
++		{ extern unsigned ar_aa_sdio; if (ar_aa_sdio && v[0] && v[0] != 59) { status = AR_STATUS_INVALID; } }   /* (SDIO: this stream only) */
+ 		if (!status) {
+ 			extern int ar_aa_dms(uint32_t op, uint32_t a, uint32_t b, uint32_t c);
+ 			if (!dma || aa_stream_on != v[0]) { (void)ar_aa_dms(0, 0, 0, 0); }
+@@ -1510,6 +1511,7 @@ int main(void)
+ 	 * function enable or DMA completion asserts the controller's CPU IRQ. */
+ 	(void)arch_irq_lock();
+ 	bus = ar_transport_detect();
++	{ extern unsigned ar_aa_sdio; ar_aa_sdio = bus->init == ar_sdio_init; }
+ #ifdef AR_USB_PULSE_DIAG
+ 	/* Read-out diagnostic: no loop, the core state is clocked out over the
+ 	 * connect/disconnect line (see ar_usb_pulse_diag). */
+diff --git a/src/rf_device.c b/src/rf_device.c
+index dfee990..194bcc1 100644
+--- a/src/rf_device.c
++++ b/src/rf_device.c
+@@ -6199,6 +6199,7 @@ static uint32_t aa_cmd[AA_BUF_WORDS / 64] __attribute__((used));
+ /* an address the linker does not relax (so the code's size does not depend on the layout) */
+ #define AA_NRA(sym) ({ void *a_; __asm__(".option push\n\t.option norelax\n\tlui %0, %%hi(" #sym ")\n\taddi %0, %0, %%lo(" #sym ")\n\t.option pop" : "=r"(a_)); a_; })
+ #define AA_CALL(sym) ((__typeof__(&sym))AA_NRA(sym))
++extern unsigned ar_aa_sdio;                                /* the host is on SDIO (main.c): of the DMA streams mode 59 only */
+ struct aa_lli { uint32_t sar, dar, llp, ctl, cth, pad[3]; };   /* one per 32-byte cache line */
+ struct aa_dms {
+ 	uint32_t on, mode, tap, n, err;              /* running; stream mode; source; samples per frame; last error */
+@@ -6450,6 +6451,7 @@ AA_DOPT int ar_aa_dms(uint32_t op, uint32_t a, uint32_t b, uint32_t c)
+ 			if ((tap != AA_TAPA && tap != UINT32_C(0x0a110e90)) || (n & UINT32_C(0xfe0)) < 64u || (n & UINT32_C(0xfe0)) > 4032u || (n >> 29)) { return -22; }
+ 			return AA_CALL(ar_aa_zs_start)(a, tap, n);
+ 		}
++		if (ar_aa_sdio) { return -22; }
+ 		if (a == 37u || a == 39u || a == 41u || a == 43u || a == 45u || a == 47u || a == 49u) {
+ 			if ((tap != AA_TAPA && tap != UINT32_C(0x0a110e90)) || n < 64u || n > 4032u || (n & 31u)) { return -22; }
+ 			return AA_CALL(ar_aa_zs_start)(a, tap, n);
+@@ -6903,6 +6905,7 @@ static uint8_t zs_dn[24];
+ static uint16_t zs_dr[24][ZS_DSU];
+ static uint32_t zs_dt[24][ZS_DSU];
+ static struct aa_lli *zs_Lt;
++static uint32_t zs_1f;                      /* one LLI a frame, both its units: none is fetched at the change inside the frame, half the pauses gone (1 % of the changes) */
+ #define ZS_CC 240u                          /* (v8) cycles a counter LLI adds (two block changes and its read; lab) */
+ static uint32_t zs_tnext, zs_tvalid;
+ static uint32_t zs_pnext, zs_R, zs_lapc, zs_fR, zs_fsb;
+@@ -6948,6 +6951,10 @@ static uint16_t zs_fo[12];
+ #define ZS_GBK 168u                         /* (v12f) reads a channel an LLI block: A units 6 blocks, B 3 */
+ #define ZS_H(s) ((s)->mode >= 53u ? 2u : 1u)                     /* units (LLIs) a slot */
+ #define ZS_NL(s) (zs_cm ? zs_P * ZS_H(s) * (s)->nblk : zs_grid ? 24u * (s)->nblk : (ZSTAMP ? 2u : 1u) * ZS_H(s) * (s)->nblk)
++/* The grid's LLIs are fetched by the DMA's second AHB master (LLP bit 0): with the first one, a fetch while the SDIO
++   controller sent a packet waited for it, and the tap was not read for 30 - 90 steps of 5 ns at 5 - 7 % of the unit
++   changes; so 3 - 4 %. */
++#define ZS_LMS 1u
+ #define ZS_LLI(s) (zs_cm || zs_grid ? zs_Lt : AA_DLLI(s))      /* (v8: the LLI table in aa_buf's tail) */
+ /* unit u: chain B? (47 / 49 as before; 51 / 53 the chain bits) */
+ #define ZS_ISU(s, u) (ZS_V5(s) ? (zs_chb >> (u)) & 1u : ZS_ISB(s, u))
+@@ -6986,6 +6993,35 @@ static inline __attribute__((always_inline)) uint32_t zs_unit(const struct aa_dm
+ 	return 1;
+ }
+ 
++/* Mode 59 on SDIO (the AR9311 receivers): the bus carries the stream's 33 MB/s only in long packets, so the frames are
++   copied out of their slots, FULL_N to a packet, into two buffers of their own. The copy is cut into runs of 1 KB with
++   the guard's window looked at between them, as ar_aa_zs_compact does. */
++#ifndef FULL_N
++#define FULL_N 8u                           /* mode 59 frames a packet, each on its own 16 blocks */
++#endif
++#define FULL_B 2u                           /* the buffers */
++static uint8_t zs_pk[FULL_B][FULL_N * 8192u] __attribute__((aligned(32)));
++static uint32_t zs_59s, zs_pkb, zs_pkn, zs_cpcy;   /* on; the buffer being filled, frames in it; the cycles the last frame's copy took */
++unsigned ar_aa_sdio;                                       /* the host is on SDIO (main.c): mode 59 only */
++extern void ar_usb_tx_poll(void);
++extern unsigned ar_usb_tx_room(void);
++extern int ar_usb_zc_busy(const uint8_t *data);
++extern int ar_sdio_send_zc(const uint8_t *data, size_t length);
++extern int ar_sdio_zc_busy(const uint8_t *data);
++extern void ar_sdio_tx_poll(void);
++AA_DOPT int ar_aa_zs_guard(void);
++static inline __attribute__((always_inline)) void zs_tx_poll(void) { if (ar_aa_sdio) { AA_CALL(ar_sdio_tx_poll)(); } else { AA_CALL(ar_usb_tx_poll)(); } }
++/* (SDIO: 4 with both buffers free, 2 with the one to fill free, else 0 - the callers ask for 2, a new stream for 4) */
++static inline __attribute__((always_inline)) uint32_t zs_tx_room(void)
++{
++	if (!ar_aa_sdio) { return AA_CALL(ar_usb_tx_room)(); }
++	if (AA_CALL(ar_sdio_zc_busy)(zs_pk[zs_pkb])) { return 0; }
++	for (uint32_t b = 0; b < FULL_B; b++) { if (AA_CALL(ar_sdio_zc_busy)(zs_pk[b])) { return 2u; } }
++	return 4u;
++}
++/* (the slots are copied from, never queued themselves) */
++static inline __attribute__((always_inline)) int zs_tx_busy(const uint8_t *f) { return ar_aa_sdio ? 0 : AA_CALL(ar_usb_zc_busy)(f); }
++
+ AA_DOPT int ar_aa_zs_ok(void)
+ {
+ 	struct aa_dms *const s = AA_DMS;
+@@ -7001,13 +7037,14 @@ AA_DOPT int ar_aa_zs_ok(void)
+ 		if (ZSTAMP || zs_cm || s->mode < 55u || s->n != 4032u) { return 0; }
+ 		const uint32_t nu = 2u * s->nblk, hb = s->n / 2u;
+ 		for (uint32_t u = 0; u < nu; u++) {
+-			const uint32_t ub = s->ring + ZS_SLOT * (u / 2u) + ZS_SOFF + (u % 2u) * s->n, isb = ZS_ISU(s, u), un = u + 1u < nu ? u + 1u : 0u;
+-			const uint32_t m = zs_g1 ? 1u : isb ? 3u : 6u, bs = isb ? 4u * ZS_GBK : 2u * ZS_GBK, nc = zs_g1 ? 1u : 2u, ct = zs_g1 ? (isb ? s->n / 4u : s->n / 2u) : ZS_GBK;
++			const uint32_t ub = s->ring + ZS_SLOT * (u / 2u) + ZS_SOFF + (u % 2u) * s->n, isb = ZS_ISU(s, u), un = zs_1f ? (u + 2u < nu ? u + 2u : 0u) : u + 1u < nu ? u + 1u : 0u;
++			if (zs_1f && (u & 1u)) { continue; }
++			const uint32_t m = zs_g1 ? 1u : isb ? 3u : 6u, bs = isb ? 4u * ZS_GBK : 2u * ZS_GBK, nc = zs_g1 ? 1u : 2u, ct = zs_g1 ? (isb ? s->n / 4u : s->n / 2u) << zs_1f : ZS_GBK;
+ 			for (uint32_t c = 0; c < nc; c++) {
+ 				for (uint32_t k = 0; k < m; k++) {
+ 					const struct aa_lli *const l = &L[(2u * u + c) * 6u + k];
+ 					if (l->sar != (isb ? ZS_BTAP(s) : s->tap) || l->dar != ub + c * hb + k * bs || (l->cth & 0xfffu) != ct ||
+-					    l->ctl != (isb ? ZS_GCB : ZS_GCA) || l->llp != (uint32_t)(uintptr_t)(k + 1u < m ? &l[1] : &L[(2u * un + c) * 6u])) { return 0; }
++					    l->ctl != (isb ? ZS_GCB : ZS_GCA) || l->llp != ((uint32_t)(uintptr_t)(k + 1u < m ? &l[1] : &L[(2u * un + c) * 6u]) | ZS_LMS)) { return 0; }
+ 				}
+ 			}
+ 		}
+@@ -7064,22 +7101,23 @@ AA_DOPT int ar_aa_zs_ok(void)
+ 
+ AA_DOPT int ar_aa_zs_start(uint32_t mode, uint32_t tap, uint32_t n)
+ {
++	const uint32_t sd = ar_aa_sdio != 0u;
++	if (sd && mode != 59u) { return -22; }
+ 	struct aa_dms *const s = AA_DMS;
+ 	struct aa_lli *L = AA_DLLI(s);
+ 	if (s->on) { (void)AA_CALL(ar_aa_dms_stop)(0); }
+ 	if (aa_dr(0x3a0) & 0xffu) { return -16; }
+ 	{   /* (v7) USB first sends what is queued (zero-copy frames of the stream before, in the ring), at most ZS_DRAIN cycles */
+-		extern void ar_usb_tx_poll(void);
+-		extern unsigned ar_usb_tx_room(void);
+ 		const uint32_t t0 = aa_dcyc();
+-		if (AA_CALL(ar_usb_tx_room)() < ZS_TXD) { zs_drn++; }
+-		while (AA_CALL(ar_usb_tx_room)() < ZS_TXD) {
+-			AA_CALL(ar_usb_tx_poll)();
++		if (zs_tx_room() < ZS_TXD) { zs_drn++; }
++		while (zs_tx_room() < ZS_TXD) {
++			zs_tx_poll();
+ 			if (aa_dcyc() - t0 > ZS_DRAIN) { zs_drt++; break; }
+ 		}
+ 		zs_drc = aa_dcyc() - t0;
+ 	}
+ 	for (volatile uint32_t *w = (volatile uint32_t *)s; w < (volatile uint32_t *)(s + 1); w++) { *w = 0; }
++	zs_59s = sd; zs_pkn = 0;
+ 	zs_qn = 0; zs_ovw = 0; zs_gpend = zs_gblk = ~UINT32_C(0); zs_ng = 0; zs_tvalid = 0;
+ 	zs_chb = 0; zs_nsw = 0; zs_ndec = 0; zs_lfsr = UINT32_C(0xace1); zs_la = zs_lb = 0; zs_chv = 0;
+ 	zs_pat = n & 7u; zs_opt = n & 16u; zs_apref = (n >> 3) & 1u; zs_bv = (n >> 12) & 7u;
+@@ -7088,6 +7126,7 @@ AA_DOPT int ar_aa_zs_start(uint32_t mode, uint32_t tap, uint32_t n)
+ 	zs_lok = 0; zs_pw = 0; zs_lnt = 0; zs_lnl = 0; zs_lpe = 0;   /* (radiodiv v18) */
+ 	zs_lpl = 0; zs_ldn = 0; zs_hy = ZS_HYS;   /* (divfinal v19) */
+ 	zs_sw = zs_g1 ? (n >> 28) & 1u : 0u; if (zs_sw && !zs_gst) { zs_gst = 1u; }   /* (v17: the probe is the stamp's read there) */
++	zs_1f = zs_sw && mode == 59u;   /* (only here the LLIs stay as they are: the antenna is a register's) */
+ 	zs_gms = mode == 59u ? 2u : mode == 57u ? 3u : 1u; zs_gcp = mode == 59u ? 27u : mode == 57u ? 26u : 48u; zs_gpr = mode == 59u ? 6912u : mode == 57u ? 6528u : 6144u;
+ 	if (zs_grid && ((n >> 15) & 0x1ffu || ZSTAMP || (n & 16u) || (n & UINT32_C(0xfe0)) != 4032u)) { zs_grid = 0; zs_g1 = 0; return -22; }   /* (v12: no counters, dense stamps, uncompacted B) */
+ 	{   /* (v8) counter segments: n [17:15] B (MB 4, 6, 8, 12), [20:18] A (MA 1, 2, 4, 8); mode 53, 4032 only */
+@@ -7204,8 +7243,8 @@ AA_DOPT int ar_aa_zs_start(uint32_t mode, uint32_t tap, uint32_t n)
+ 		for (uint32_t o = 0x310; o <= 0x330; o += 8) { aa_dw(o, UINT32_C(0xff00)); aa_dw(o + 0x28, 0xffu); }
+ 		for (uint32_t c = 0; c < (zs_g1 ? 1u : 2u); c++) {
+ 			const uint32_t b = 0x58u * c;
+-			aa_dw(b + 0x00, tap0); aa_dw(b + 0x08, s->ring + ZS_SOFF + c * (n / 2u)); aa_dw(b + 0x10, (uint32_t)(uintptr_t)&L[c * 6u]);
+-			aa_dw(b + 0x18, c0); aa_dw(b + 0x1c, zs_g1 ? 2u * n0 : ZS_GBK); aa_dw(b + 0x40, UINT32_C(1) << 10); aa_dw(b + 0x44, 4u | (8u + c) << 7 | c << 11);
++			aa_dw(b + 0x00, tap0); aa_dw(b + 0x08, s->ring + ZS_SOFF + c * (n / 2u)); aa_dw(b + 0x10, (uint32_t)(uintptr_t)&L[c * 6u] | ZS_LMS);
++			aa_dw(b + 0x18, c0); aa_dw(b + 0x1c, zs_g1 ? (zs_1f ? 4u : 2u) * n0 : ZS_GBK); aa_dw(b + 0x40, UINT32_C(1) << 10); aa_dw(b + 0x44, 4u | (8u + c) << 7 | c << 11);
+ 			if (aa_dr(b + 0x00) != tap0 || aa_dr(b + 0x08) != s->ring + ZS_SOFF + c * (n / 2u) || (aa_dr(b + 0x10) & ~3u) != (uint32_t)(uintptr_t)&L[c * 6u] || (aa_dr(0x3a0) & 0xffu)) {
+ 				(void)AA_CALL(ar_aa_dms_stop)(93); return -93;
+ 			}
+@@ -7238,6 +7277,35 @@ AA_DOPT int ar_aa_zs_start(uint32_t mode, uint32_t tap, uint32_t n)
+ 	return 0;
+ }
+ 
++/* mode 59 over SDIO: the whole frame in slot f (bytes long, written back) copied into the packet being filled, FULL_N to
++   a packet: the bus has ~41 MB/s in packets of 48 KB and under 30 in packets of 8. The host's driver takes them apart. */
++AA_DOPT void ar_aa_zs_full(const uint8_t *f, uint32_t bytes, uint32_t k)
++{
++	uint8_t *const pk = zs_pk[zs_pkb], *const d = pk + zs_pkn * 8192u;
++	const uint32_t c0 = aa_dcyc(), end = (bytes + 31u) & ~31u;
++	if (bytes > 8192u || ((uint32_t)(uintptr_t)f & 31u)) { return; }
++	for (uint32_t o = 0; o < end; o += 1024u) {
++		const uint32_t n = end - o < 1024u ? end - o : 1024u;
++		aa_dc((void *)(uintptr_t)(f + o), n, 0);
++		const uint32_t *s = (const uint32_t *)(const void *)(f + o), *const e = s + n / 4u;
++		uint32_t *t = (uint32_t *)(void *)(d + o);
++		while (s < e) {
++			const uint32_t a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3], a4 = s[4], a5 = s[5], a6 = s[6], a7 = s[7];
++			t[0] = a0; t[1] = a1; t[2] = a2; t[3] = a3; t[4] = a4; t[5] = a5; t[6] = a6; t[7] = a7;
++			s += 8; t += 8;
++		}
++		aa_dc(d + o, n, 1);
++		AA_CALL(ar_sdio_tx_poll)();                    /* the packet before gone out: this one does not wait for the copy */
++		if (zs_tvalid && (int32_t)(aa_dcyc() - zs_pnext) >= 0) { (void)AA_CALL(ar_aa_zs_guard)(); }
++	}
++	for (uint32_t q = bytes; q < 8192u; q++) { d[q] = 0; }
++	aa_dc(d + (bytes & ~31u), 8192u - (bytes & ~31u), 1);
++	zs_cpcy = aa_dcyc() - c0;
++	if (++zs_pkn < FULL_N && k) { return; }
++	if (!AA_CALL(ar_sdio_send_zc)(pk, zs_pkn * 8192u)) { zs_pkb = (zs_pkb + 1u) % FULL_B; }
++	zs_pkn = 0;
++}
++
+ /* one frame (header, trailer, write-back, queue) from slot sl: k samples of block b (k = 0: an error frame) */
+ AA_DOPT void ar_aa_zs_frame(uint8_t *f, uint32_t b, uint32_t k, uint32_t flags, uint32_t tpos, uint32_t items, uint32_t dar)
+ {
+@@ -7251,7 +7319,11 @@ AA_DOPT void ar_aa_zs_frame(uint8_t *f, uint32_t b, uint32_t k, uint32_t flags,
+ 	hw[0] = UINT32_C(0x31444141); hw[1] = seq; hw[2] = k; hw[3] = b * s->n; hw[4] = tpos; hw[5] = items;
+ 	const uint32_t chv = v5 ? zs_chv : k && ZS_ISB(s, b % s->nblk) ? (s->chain == 2u ? 3u : 1u) : s->chain;
+ 	hw[6] = s->mode | chv << 8 | (flags | (s->err ? 4u : 0u)) << 16 | (v5 ? (zs_cm ? 7u : zs_dper ? (zs_breg ? 9u : 8u) : zs_breg ? 6u : 5u) : 3u) << 24; hw[7] = s->lost; hw[8] = s->busy;
+-	hw[9] = s->r9f8; hw[10] = (g > 0xffffu ? 0xffffu : g) | (s->maxfill > 0xffffu ? 0xffffu : s->maxfill) << 16;
++	hw[9] = s->r9f8;
++	/* The copy's cycles and the last SDIO packet's time, for a look at the timing. Keep it: without it the stream
++	 * loses 3 to 20 frames a second instead of none (3 starts each, P1 Nano VRX); why is not known. */
++	{ extern uint32_t ar_sdio_last_ticks(void); hw[9] = (zs_cpcy >> 4 & 0xffffu) | (ar_sdio_last_ticks() & 0xffffu) << 16; }
++	hw[10] = (g > 0xffffu ? 0xffffu : g) | (s->maxfill > 0xffffu ? 0xffffu : s->maxfill) << 16;
+ 	hw[11] = ZSTAMP && k ? (b + 1u) * s->n << 16 : 0u;            /* 44 u16 bad (0), 46 u32 stamp item index */
+ 	hw[12] = ZSTAMP && k ? (b + 1u) * s->n >> 16 : 0u;            /* 50..53: the DMA's stamp (not written here) */
+ 	hw[13] = zs_ovw << 16; hw[14] = zs_ovw >> 16 | b << 16; hw[15] = b >> 16 | dar << 16; const uint32_t gd = k && b == zs_gblk;
+@@ -7314,6 +7386,7 @@ AA_DOPT void ar_aa_zs_frame(uint8_t *f, uint32_t b, uint32_t k, uint32_t flags,
+ 	*tr = 0xbb;
+ 	aa_dc(f, ZS_SOFF, 1);
+ 	aa_dc(tr, 1, 1);
++	if (zs_59s) { AA_CALL(ar_aa_zs_full)(f, 18u + len + 1u, k); return; }
+ 	AA_CALL(ar_usb_zc_mark_cleaned)();
+ 	(void)AA_CALL(ar_usb_send_zc)(f, 18u + len + 1u);
+ }
+@@ -7325,15 +7398,16 @@ AA_DOPT void ar_aa_zs_gset(uint32_t u, uint32_t isb)
+ {
+ 	struct aa_dms *const s = AA_DMS;
+ 	struct aa_lli *const L = zs_Lt;
+-	const uint32_t nu = 2u * s->nblk, un = u + 1u < nu ? u + 1u : 0u, hb = s->n / 2u, m = zs_g1 ? 1u : isb ? 3u : 6u, bs = isb ? 4u * ZS_GBK : 2u * ZS_GBK;
+-	const uint32_t nc = zs_g1 ? 1u : 2u, ct = zs_g1 ? (isb ? s->n / 4u : s->n / 2u) : ZS_GBK;   /* (v13: one LLI, the whole unit) */
++	const uint32_t nu = 2u * s->nblk, un = zs_1f ? (u + 2u < nu ? u + 2u : 0u) : u + 1u < nu ? u + 1u : 0u, hb = s->n / 2u, m = zs_g1 ? 1u : isb ? 3u : 6u, bs = isb ? 4u * ZS_GBK : 2u * ZS_GBK;
++	const uint32_t nc = zs_g1 ? 1u : 2u, ct = zs_g1 ? (isb ? s->n / 4u : s->n / 2u) << zs_1f : ZS_GBK;   /* (v13: one LLI, the whole unit) */
+ 	const uint32_t ub = s->ring + ZS_SLOT * (u / 2u) + ZS_SOFF + (u % 2u) * s->n;
++	if (zs_1f && (u & 1u)) { return; }
+ 	aa_dc(&L[12u * u], 12u * 32u, 0);
+ 	for (uint32_t c = 0; c < nc; c++) {
+ 		for (uint32_t k = 0; k < m; k++) {
+ 			struct aa_lli *const g = &L[(2u * u + c) * 6u + k];
+ 			g->sar = isb ? ZS_BTAP(s) : s->tap; g->dar = ub + c * hb + k * bs; g->ctl = isb ? ZS_GCB : ZS_GCA; g->cth = ct;
+-			g->llp = (uint32_t)(uintptr_t)(k + 1u < m ? &g[1] : &L[(2u * un + c) * 6u]);
++			g->llp = (uint32_t)(uintptr_t)(k + 1u < m ? &g[1] : &L[(2u * un + c) * 6u]) | ZS_LMS;
+ 		}
+ 	}
+ 	aa_dc(&L[12u * u], 12u * 32u, 1);
+@@ -7429,6 +7503,7 @@ AA_DOPT void ar_aa_zs_stamp(uint32_t u, uint32_t isb)
+ 	__asm__ volatile("lw %0, 0(%2)\n\tadd %1, %0, zero\n\tcsrr %1, mcycle" : "=&r"(v), "=&r"(ts) : "r"(ae) : "memory");
+ 	__asm__ volatile("lw %0, 0(%2)\n\tadd %1, %0, zero\n\tcsrr %1, mcycle" : "=&r"(c), "=&r"(tc) : "r"(ac) : "memory");
+ 	c &= 0xfffu;
++	if (zs_1f && (u & 1u)) { c = c >= 2016u ? c - 2016u : 0u; }
+ 	if (pr) { const uint32_t ca = zs_sw ? zs_cur : isb, pw = zs_pow(isb ? v & 0xffffu : v >> 16); if (zs_lpe) { zs_glv[!ca] = (zs_glv[!ca] + 4u * pw) >> 1; zs_gpn += 4u; } else { zs_glv[!ca] += pw - (zs_glv[!ca] >> 2); zs_gpn++; } }   /* (v16; v17: swapped, the 32-bit tap is the antenna not in use) */
+ 	/* diagnostic "lag": the slot's distance from the hiccup lattice (A after reads 31 + 30 g, B 15 + 15 g): 0 = on it,
+ 	   else a shortened B group came before the stamp */
+@@ -7499,6 +7574,10 @@ AA_DOPT int ar_aa_zs_guard(void)
+ 	if (w >= items) { zs_pnext = t0 + 300u; if (v5) { zs_grs(u, 2u); } return 0; }            /* (DAR at the end: the change is under way) */
+ 	const uint32_t rem = items - w, cpr = zs_grid ? zs_gcp : v5 && isb ? zs_bcpr : 25u;   /* (v7: a regular B unit reads slower) */
+ 	const uint32_t rcy = rem * cpr + (zs_cm ? zs_ucr * ZS_CC : 0u), r24 = rem * (zs_grid && !zs_g1 ? 48u : 24u) + (zs_cm ? zs_ucr * ZS_CC : 0u);   /* (v8: + its counters) */
++	if (zs_1f && rcy > ZS_G && rcy < ZS_G + 6000u) {   /* (a copy in progress looks here every 13 us, the window is 10: the next look would be too late) */
++		while (aa_dcyc() - t0 < rcy - ZS_G) { }
++		return AA_CALL(ar_aa_zs_guard)();
++	}
+ 	if (rcy > ZS_G) { zs_pnext = t0 + rcy - ZS_G; if (v5) { zs_grs(u, 3u); } return 0; }
+ 	const uint32_t tend = t0 + rcy + 300u;
+ 	volatile const uint32_t *const e74 = (volatile const uint32_t *)(uintptr_t)(BB + 0xe74);
+@@ -7535,7 +7614,8 @@ AA_DOPT int ar_aa_zs_guard(void)
+ 		} else if (na != zs_cur) {
+ 			uint32_t c;
+ 			if (zs_lok) { zs_lok = 0; }
+-			do { c = aa_dr(0x1c) & 0xfffu; } while (c + 6u < items && c >= w && (int32_t)(aa_dcyc() - tend) < 0);
++			const uint32_t c1 = zs_1f && (u & 1u) ? items : 0u;
++			do { c = (aa_dr(0x1c) & 0xfffu) - c1; } while (c + 6u < items && c >= w && (int32_t)(aa_dcyc() - tend) < 0);
+ 			*(volatile uint32_t *)(uintptr_t)(BB + 0x208u) = zs_w208 | (na ? 4u : 0u);
+ 			zs_cur = na; zs_swn = 1u; zs_lnl++;
+ 		}
+@@ -7544,7 +7624,12 @@ AA_DOPT int ar_aa_zs_guard(void)
+ 	if (s->mode == 43u || s->mode == 45u) {
+ 		for (uint32_t p = 0; p < ZS_P; p++) { raw = *e74 >> 16; pb += zs_pow(raw); np++; }
+ 	}
+-	const uint32_t dar2 = aa_dr(0x08), t1 = aa_dcyc();
++	uint32_t dar2 = aa_dr(0x08);
++	if (zs_1f && !(u & 1u)) {   /* (inside an LLI the DMA's FIFO is not flushed at the unit's end: DAR gets there up to 16 reads later) */
++		const uint32_t dn = s->ring + ZS_SLOT * (u / 2u) + ZS_SOFF + n, tw = aa_dcyc();
++		while (dar2 >= s->ring + ZS_SLOT * (u / 2u) && dar2 < dn && aa_dcyc() - tw < 1500u) { dar2 = aa_dr(0x08); }
++	}
++	const uint32_t t1 = aa_dcyc();
+ 	uint32_t u2 = u, w2 = 0, it2 = 0;
+ 	if (v5 && dar2 >= s->ring && dar2 < s->rend) {
+ 		(void)zs_unit(s, dar2, &u2, &w2, &it2);
+@@ -7687,11 +7772,9 @@ static inline __attribute__((always_inline)) uint32_t zs_sreads(const struct aa_
+    the window has come, and then run the guard until it has seen the change (or 3 ZS_G past the window). */
+ AA_DOPT void ar_aa_zs_wait(void)
+ {
+-	extern void ar_usb_tx_poll(void);
+-	extern unsigned ar_usb_tx_room(void);
+ 	if (!zs_tvalid || (int32_t)(zs_tnext - aa_dcyc()) > (int32_t)ZS_WAIT) { return; }
+-	while (AA_CALL(ar_usb_tx_room)() < 2) {
+-		AA_CALL(ar_usb_tx_poll)();
++	while (zs_tx_room() < 2) {
++		zs_tx_poll();
+ 		if (zs_dper) { AA_CALL(ar_aa_zs_dstamp)(); }
+ 		if (zs_lpl) { AA_CALL(ar_aa_zs_ldec)(); }   /* (divfinal v19) */
+ 		const uint32_t t = aa_dcyc();
+@@ -7720,9 +7803,6 @@ AA_DOPT void ar_aa_zs_gate(void)
+ 
+ AA_DOPT int ar_aa_zs_service(void)
+ {
+-	extern int ar_usb_zc_busy(const uint8_t *data);
+-	extern void ar_usb_tx_poll(void);
+-	extern unsigned ar_usb_tx_room(void);
+ 	struct aa_dms *const s = AA_DMS;
+ 	const uint32_t t_in = aa_dcyc(), n = s->n, S = s->nblk, v5 = ZS_V5(s);
+ 	if (t_in - s->tsvc > s->maxgap) { s->maxgap = t_in - s->tsvc; }
+@@ -7730,7 +7810,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 	if (zs_lpl) { AA_CALL(ar_aa_zs_ldec)(); }   /* (divfinal v19) */
+ 	if (s->mode >= 41u) {
+ 		if (zs_tvalid && s->wt == s->cons && (int32_t)(zs_tnext - t_in) > 0) {          /* nothing due: USB only */
+-			AA_CALL(ar_usb_tx_poll)();
++			zs_tx_poll();
+ 			if (v5) { AA_CALL(ar_aa_zs_wait)(); }
+ 			s->tsvc = aa_dcyc(); s->busy += s->tsvc - t_in;
+ 			return 0;
+@@ -7738,8 +7818,8 @@ AA_DOPT int ar_aa_zs_service(void)
+ 		(void)AA_CALL(ar_aa_zs_guard)();
+ 	}
+ 	for (unsigned rep = 0; rep < 4u; rep++) {
+-		AA_CALL(ar_usb_tx_poll)();
+-		if (AA_CALL(ar_usb_tx_room)() < 2) { break; }
++		zs_tx_poll();
++		if (zs_tx_room() < 2) { break; }
+ 		const struct aa_lli *const L = ZS_LLI(s);
+ 		const uint32_t en = aa_dr(0x3a0), re = aa_dr(0x2e0), sar = aa_dr(0x00), llp = aa_dr(0x10) & ~3u, dar = aa_dr(0x08), t = aa_dcyc();
+ 		const uint32_t lo = (uint32_t)(uintptr_t)L;
+@@ -7751,7 +7831,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 			(void)AA_CALL(ar_aa_dms_stop)(why);
+ 			uint8_t *const f = (uint8_t *)(uintptr_t)(s->ring + ZS_SLOT * (s->cons % S) + zs_fo[s->cons % S]);
+ 			zs_chv = s->chain == 2u ? 16u : 0u;
+-			if (!AA_CALL(ar_usb_zc_busy)(f)) { AA_CALL(ar_aa_zs_frame)(f, s->cons, 0, 4u, t, s->wt * n, dar); }
++			if (!zs_tx_busy(f)) { AA_CALL(ar_aa_zs_frame)(f, s->cons, 0, 4u, t, s->wt * n, dar); }
+ 			break;
+ 		}
+ 		/* the DMA's block (absolute): its slot from DAR; whole laps from the time since the last look */
+@@ -7776,7 +7856,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 		/* overwrite watch: a queued slot the DMA has come back to */
+ 		for (uint32_t q = 0; q < zs_qn; q++) {
+ 			if (zs_q[q] != ~UINT32_C(0) && s->wt - zs_q[q] >= S - 1u) {
+-				if (AA_CALL(ar_usb_zc_busy)((const uint8_t *)(uintptr_t)(s->ring + ZS_SLOT * (zs_q[q] % S) + zs_fo[zs_q[q] % S]))) { zs_ovw++; }
++				if (zs_tx_busy((const uint8_t *)(uintptr_t)(s->ring + ZS_SLOT * (zs_q[q] % S) + zs_fo[zs_q[q] % S]))) { zs_ovw++; }
+ 				zs_q[q] = ~UINT32_C(0);
+ 			}
+ 		}
+@@ -7792,7 +7872,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 		if (s->lostf) { flags |= 1u; }
+ 		const uint32_t b = s->cons, sb = b % S;
+ 		uint8_t *f = (uint8_t *)(uintptr_t)(s->ring + ZS_SLOT * sb + zs_fo[sb]);
+-		if (AA_CALL(ar_usb_zc_busy)(f)) { break; }
++		if (zs_tx_busy(f)) { break; }
+ 		if (zs_dfer && v5 && ((zs_chb >> (sb * ZS_H(s))) & 3u) && avail < 4u) {   /* (v9b) not while the DMA reads a B unit */
+ 			const uint32_t dr_ = aa_dr(0x08);
+ 			if (dr_ >= s->ring && dr_ < s->rend) { uint32_t u_, w_, i_; (void)zs_unit(s, dr_, &u_, &w_, &i_); if (ZS_ISU(s, u_)) { zs_ndfr++; break; } }
+@@ -7803,7 +7883,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 			const uint32_t H = ZS_H(s), cb = (zs_chb >> (sb * H)) & ((UINT32_C(1) << H) - 1u);
+ 			uint32_t fo = 0;
+ 			zs_chv = cb | (s->chain == 2u ? 16u : 0u) | (zs_breg ? 8u : 0u) | (zs_cm ? 32u : 0u);
+-			if (zs_sw) { zs_chv |= ((zs_ant >> (sb * H)) & 3u) | 8u; }   /* (v17) bits 0 / 1 the units' antennas, bit 3: by the tap swap (full 16-bit units) */
++			if (zs_sw) { zs_chv |= ((zs_ant >> (sb * H)) & 3u) | 8u | (zs_1f ? 0x80u : 0u); }   /* (v17) bits 0 / 1 the units' antennas, bit 3: by the tap swap (full 16-bit units); bit 7: one LLI a frame, no gap between its units */
+ 			if ((s->mode == 53u || s->mode >= 55u) && !(zs_opt & 16u) && cb) {
+ 				uint8_t *const d0 = (uint8_t *)(uintptr_t)(s->ring + ZS_SLOT * sb + ZS_SOFF);
+ 				const uint32_t hs = s->chain == 2u ? 0u : 2u;
+@@ -7822,7 +7902,7 @@ AA_DOPT int ar_aa_zs_service(void)
+ 		s->cons = b + 1u;
+ 		s->maxgap = 0; s->maxfill = 0; s->lostf = 0;
+ 	}
+-	AA_CALL(ar_usb_tx_poll)();
++	zs_tx_poll();
+ 	if (v5) { AA_CALL(ar_aa_zs_wait)(); }
+ 	s->tsvc = aa_dcyc();
+ 	s->busy += s->tsvc - t_in;
+diff --git a/src/sdio_device.c b/src/sdio_device.c
+index 68f36b8..8366993 100644
+--- a/src/sdio_device.c
++++ b/src/sdio_device.c
+@@ -39,6 +39,7 @@ static uint8_t function_cis[128] __attribute__((aligned(128)));
+ #define receive_buffer ar_transport_dma.sdio.receive
+ #define transmit_buffers ar_transport_dma.sdio.transmit
+ static size_t transmit_lengths[AR_SDIO_TX_DEPTH];
++static const uint8_t *transmit_data[AR_SDIO_TX_DEPTH];   /* transmit_buffers[i], or a zero-copy packet */
+ static unsigned tx_head, tx_count;
+ static struct ar_sdio_stats stats;
+ static unsigned ready, rx_armed, rx_borrowed, tx_pending;
+@@ -108,8 +109,9 @@ static void start_transmit(void)
+ {
+ 	if (!ready || tx_pending || !tx_count) { return; }
+ 	barrier();
+-	ar_cache_clean(transmit_buffers[tx_head], transmit_lengths[tx_head]);
+-	write32(SDIO_BASE + TX_ADDR, pointer(transmit_buffers[tx_head]));
++	const uint8_t *const source = transmit_data[tx_head];
++	if (source == transmit_buffers[tx_head]) { ar_cache_clean(source, transmit_lengths[tx_head]); }
++	write32(SDIO_BASE + TX_ADDR, pointer(source));
+ 	update(SDIO_BASE + TX_LENGTH, 0x1fffff, (uint32_t)transmit_lengths[tx_head]);
+ 	control_byte(SDIO_BASE + TX_BLOCKS, (uint8_t)(transmit_lengths[tx_head] >> 9));
+ 	barrier();
+@@ -118,7 +120,7 @@ static void start_transmit(void)
+ 	stats.tx_packets++;
+ 	stats.tx_wire_bytes += transmit_lengths[tx_head];
+ #ifdef AR_SDIO_SIMULATED
+-	ar_test_submit(transmit_buffers[tx_head], transmit_lengths[tx_head]);
++	ar_test_submit(source, transmit_lengths[tx_head]);
+ #endif
+ }
+ 
+@@ -302,6 +304,7 @@ int ar_sdio_send(const uint8_t *data, size_t length)
+ 	memcpy(transmit_buffers[tail], data, length);
+ 	memset(transmit_buffers[tail] + length, 0, transfer - length);
+ 	transmit_lengths[tail] = transfer;
++	transmit_data[tail] = transmit_buffers[tail];
+ 	tx_count++;
+ 	if (tx_count > stats.tx_queue_high_water) { stats.tx_queue_high_water = tx_count; }
+ 	start_transmit();
+@@ -309,6 +312,39 @@ int ar_sdio_send(const uint8_t *data, size_t length)
+ 	return 0;
+ }
+ 
++int ar_sdio_send_zc(const uint8_t *data, size_t length)
++{
++	if (!ready || !length || length > AR_SDIO_ZC_MAX || (pointer(data) & 31u)) { return -1; }
++	if (tx_count == AR_SDIO_TX_DEPTH) { stats.tx_backpressure++; return -1; }
++	unsigned tail = (tx_head + tx_count) % AR_SDIO_TX_DEPTH;
++	transmit_lengths[tail] = (length + AR_SDIO_BLOCK - 1) & ~(size_t)(AR_SDIO_BLOCK - 1);
++	transmit_data[tail] = data;
++	tx_count++;
++	if (tx_count > stats.tx_queue_high_water) { stats.tx_queue_high_water = tx_count; }
++	start_transmit();
++	return 0;
++}
++
++int ar_sdio_zc_busy(const uint8_t *data)
++{
++	for (unsigned i = 0; i < tx_count; i++) {
++		if (transmit_data[(tx_head + i) % AR_SDIO_TX_DEPTH] == data) { return 1; }
++	}
++	return 0;
++}
++
++void ar_sdio_tx_poll(void)
++{
++	barrier();
++	const uint32_t events = read32(SDIO_BASE + EVENTS) & (2 | 4);
++	if (events) {
++		finish_transmit();
++		if (events & 4) { stats.errors++; }
++		update(SDIO_BASE + EVENTS, events, 0);
++	}
++	start_transmit();
++}
++
+ const struct ar_sdio_stats *ar_sdio_statistics(void) { return &stats; }
+ 
+ uint32_t ar_sdio_active_ticks(void)
+@@ -337,3 +373,6 @@ void ar_sdio_record_progress(uint32_t stage, uint32_t a, uint32_t b, uint32_t c)
+ 	progress_bank ^= 1;
+ 	write32(SDIO_BASE + CIS_COMMON, pointer(progress_bank ? progress_cis : common_cis));
+ }
++
++uint32_t ar_sdio_last_ticks(void);
++uint32_t ar_sdio_last_ticks(void) { return stats.tx_last_ticks; }
+diff --git a/tests/sdio_device_test.c b/tests/sdio_device_test.c
+index bcd65fd..6fe70dd 100644
+--- a/tests/sdio_device_test.c
++++ b/tests/sdio_device_test.c
+@@ -10,6 +10,7 @@ static unsigned used;
+ static uint8_t submitted[16][AR_SDIO_BUFFER_SIZE];
+ static size_t submitted_lengths[16];
+ static unsigned submissions;
++static const uint8_t *submitted_data;
+ static unsigned receive_grants;
+ static uint32_t *reg(uint32_t address)
+ {
+@@ -29,8 +30,9 @@ void ar_test_write8(uint32_t address, uint8_t value)
+ }
+ void ar_test_submit(const uint8_t *data, size_t length)
+ {
+-	assert(submissions < 16 && length <= AR_SDIO_BUFFER_SIZE);
+-	memcpy(submitted[submissions], data, length);
++	assert(submissions < 16);
++	submitted_data = data;
++	memcpy(submitted[submissions], data, length < AR_SDIO_BUFFER_SIZE ? length : AR_SDIO_BUFFER_SIZE);
+ 	submitted_lengths[submissions++] = length;
+ }
+ 
+@@ -127,6 +129,28 @@ int main(void)
+ 	assert(ar_sdio_statistics()->errors == 2);
+ 	assert(submitted_lengths[submissions - 1] == 512);
+ 	assert(submitted[submissions - 1][0] == 0xaa);
++	/* Zero copy: the caller's memory itself, busy until its transfer has ended, in order with the copied packets;
++	 * the transmit side alone polled leaves a received packet's event for the receive side. */
++	{
++		static uint8_t big[2][60 * 512] __attribute__((aligned(32)));
++		while (ar_sdio_tx_room() < AR_SDIO_TX_DEPTH) { *reg(0x04200134) = 2; ar_sdio_tx_poll(); }
++		*reg(0x04200134) = 0; submissions = 0;
++		assert(ar_sdio_send_zc(big[0] + 4, 512) < 0 && ar_sdio_send_zc(big[0], AR_SDIO_ZC_MAX + 1) < 0);
++		assert(ar_sdio_send_zc(big[0], 26947) == 0 && ar_sdio_send(hello, sizeof hello) == 0 && ar_sdio_send_zc(big[1], 512) == 0);
++		assert(submissions == 1 && submitted_data == big[0] && *reg(0x04200124) == (uint32_t)(uintptr_t)big[0]);
++		assert(*reg(0x0420015c) == 53 && (*reg(0x0420012c) & 0x1fffff) == 27136);
++		assert(ar_sdio_zc_busy(big[0]) && ar_sdio_zc_busy(big[1]));
++		ar_sdio_tx_poll();
++		assert(submissions == 1);
++		*reg(0x04200134) = 1 | 2;
++		ar_sdio_tx_poll();
++		assert(*reg(0x04200134) == 1 && !ar_sdio_zc_busy(big[0]) && ar_sdio_zc_busy(big[1]));
++		assert(submissions == 2 && submitted_data != big[0] && !memcmp(submitted_data, hello, sizeof hello));
++		*reg(0x04200134) = 2; ar_sdio_tx_poll();
++		assert(submissions == 3 && submitted_data == big[1] && *reg(0x0420015c) == 1);
++		*reg(0x04200134) = 2; ar_sdio_tx_poll();
++		assert(!ar_sdio_zc_busy(big[1]) && ar_sdio_tx_room() == AR_SDIO_TX_DEPTH);
++	}
+ 	puts("simulated SDIO register-contract tests passed");
+ 	return 0;
+ }
