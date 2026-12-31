@@ -2665,6 +2665,19 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             found = prc < d->B + 0.4f * g && poc > d->B + 0.6f * g;
         }
         err = (float)((double)(n0 + 12) - (double)sum - lsi);
+        // (That share counts all that lies in the 24 slots: the ringing where the edge crosses the radio's notch at the LO, and
+        // levels that lag behind an AC coupled carrier. Both change down a field: the rows' starts came out up to 0.37 us
+        // late at the top, 5 pixels, gone by row 60 - the picture bent there. On a strong signal the place where the
+        // line's own two levels are half crossed: within 0.02 us of a crystal's raster over the field. Not under 23 dB C/N:
+        // one crossing is noisier than the share, and in slow fades at 14 dB the lock was lost.)
+        if (found && strong_now(d) && post - pre > 0.5f * g && pre > d->B - 0.4f * g) {
+            const int16_t *q = slot(d, n0 - 13); const float h = d->foff - 0.5f * (pre + post);
+            for (int i = 1; i < 26; i++) if ((float)q[i] < h && (float)q[i - 1] >= h && (float)q[i + 1] < h) {
+                const float e = (float)((double)(n0 - 13 + i) + 0.5 - (double)(((h - (float)q[i])) / ((float)q[i - 1] - (float)q[i])) - lsi);
+                if (fabsf(e - err) < 8.0f) err = e;              // (the two are 5 slots apart at most: further off it is another edge, a dip before the sync)
+                break;
+            }
+        }
     }
     const int infd = d->fd_on && fd_in(d, (double)n0 - 20.0, (double)n0 + 46.0);   // (the fade hold: no pulse is looked for in a held stretch, and none is missed there)
     if (infd) found = 0;
