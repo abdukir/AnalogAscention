@@ -44,7 +44,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h engine/aa_work.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h app/fusionsel.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h engine/aa_late.h engine/aa_work.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h app/fusionsel.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
 

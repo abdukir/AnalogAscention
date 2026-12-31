@@ -99,6 +99,13 @@ int  aa_can_diversity_scheme(void);
 /* the two-antenna pair stream (mode 61, the menu's SIGNAL > Antennas FUSION) runs in this run: 1; else 0 (the
  * standard decoder's antenna choice, mode 59) */
 int  aa_fusion_active(void);
+/* The stream's way from the radio since the last call, mode 59 with the fast decoder on the reader's thread (0: no such run):
+ * packets; frames the radio threw away because its bus was not read in time, and at how many places; frames lost before the
+ * decoder (the driver's queue full); the driver's interrupt to our read, mean and longest, and the longest time between two
+ * packets, us; frames decoded, left out (whole fields, a decoder too slow for the stream) and dropped as too old
+ * (aa_late.h); the CPU time of the decoder's two stages, us in all; one field of one_of is decoded. One caller. */
+typedef struct { unsigned long packets, radio_lost, radio_holes, queue_lost, decoded, left_out, late; double way_us, way_max_us, pause_max_us, front_us, back_us; int one_of; } aa_way_t;
+int  aa_way(aa_way_t *o);
 /* Weak-signal assist: 0 = off, 1 = AUTO (acts only below about 15 dB of video SNR, C/N with the VTX's deviation: a softer luma filter, a stronger
  * noise filter over time, the repair of alias clicks; above it the picture is exactly as without). Fade hold: 0 = off,
  * else the longest time in ms that a fade (carrier 10 dB below its running level) or a lost lock shows the last picture
