@@ -3206,6 +3206,7 @@ static void retune(aaf_t *d) {
     const int16_t dl = (int16_t)(d->foffi - old);
     for (int i = 0; i < d->fb_n; i++) d->fb[i] = (int16_t)(d->fb[i] + dl);
     for (int i = 0; i < 2; i++) for (int r = 0; r < 9; r++) for (int m = 0; m < 8; m++) d->hrow[i][r][m] = (int16_t)(d->hrow[i][r][m] + dl);
+    if (d->ln_on) d->ln_black = sat16((int64_t)d->ln_black + dl);   // (and the black of a line being drawn: else the rest of it comes out darker or brighter)
 }
 #ifdef AAF_DEBUG
 static void fdump(const aaf_t *d, int64_t n0, const int16_t *p, int n, int nj) {
