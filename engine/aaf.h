@@ -128,6 +128,22 @@ void aaf_pair_cheap(aaf_t *d, int on);
 // the thread has (the same numbers as threaded: the second stage.s lock, carrier and I / Q balance after the unit two
 // before). aaf_pipe_sync: the second stage.s units all done (before settings change from this thread).
 void aaf_set_pair_pipeline(aaf_t *d, int cpu);
+// mode 59 on two threads (aaf_split.inc): this one up to the slot rows, a second one on core cpu (-1: any;
+// -2: none, both in turn - the same picture bit for bit, for the tests) from the line tracker on; every callback comes on
+// that thread. packs: units a hand-over (a unit is 136 us; 4), 0: off. start: called on that thread as it starts (its
+#define AAF_STALE_PCT 60                          // a field with this many of its lines in holes of the stream is the one before's, not a new one
+int aaf_field_holes(const aaf_t *d);               // % of the lines of the field being handed out (in its callback) that lay in holes: the field before's
+uint64_t aaf_fresh_fields(const aaf_t *d);         // ... fields handed out so far that were not stale
+int aaf_pal_now(const aaf_t *d);
+int aaf_picture_now(const aaf_t *d);               // ... on the first stage's thread: 2 line and field lock, 1 lines only, 0 neither
+int64_t aaf_split_cpu_ns(const aaf_t *d);          // ... the second thread's CPU time since it started
+double aaf_split_cpu_us(aaf_t *d);                 // the second thread's CPU time since the last call, us
+// priority). 0: done. aaf_split_sync: the second stage done with all it has.
+int aaf_set_split(aaf_t *d, int packs, int cpu, void (*start)(int cpu));
+// The scratch of that many threads about to call aaf_frame is put by (aa_work.h); -1: no memory for it.
+int aaf_reserve(int threads);
+void aaf_split_sync(aaf_t *d);
+void aaf_split_stats(const aaf_t *d, uint64_t *packs, uint64_t *waits, uint64_t *naps);
 // with it (call this first): a middle stage between the two - the first stage then only combines the chains, takes
 // the phases and fits the grid; the middle one makes the native samples, the steps, their turns, the late-read check,
 // B's delay, the line anchor, the per-sample combining and the fill; the second the slots and after. Its own thread
@@ -192,6 +208,7 @@ typedef struct {
     uint64_t held_filled;                                                   // ... of them made again from this field's rows around them (a short run)
     uint64_t held_px;                                                       // ... their pixels made again or kept from the field before (the fade's columns)
     uint64_t early_fields;                                                  // fields handed out early at a vertical move, rather than late (AAF_FLUID)
+    uint64_t kept_rows;                                                     // rows whose picture was gone, shown as the field before left them (AAF_KEEP: for two fields at most)
     uint64_t held_live;                                                     // rows of a fade's run too long to make again, shown as received (AAF_FLUID; else the field before's)
     double fs_tip_hi, fs_tip_mean; uint64_t fs_no, lo_shifts, lo_dropped;                          // the field handed out last: its highest and its mean tracked sync tip over the picture's rows (MHz from the LO, the levels' own track), and a count of the fields with them (the carrier placement: aa_engine.c, AA_PLACE)
     int miss_run, miss_run_line;                                            // the field handed out last (as its callback runs): the most lines in a row whose sync pulse was not found (the fade hold's lines neither count nor break a run), and the field line that run began on (-1: no run, or no vertical lock then); a run still going at the field's end counts in both fields
@@ -229,6 +246,7 @@ typedef struct {
     uint64_t pf_tc_wrong, pf_tc_held, pf_tw_rec, pf_tw_top;   // (the pair stream's level check, line_begin: looks that found the signal's top off the lock's sync, window moves held for want of a passed look, windows put back to their start with the lock ended - of them by the look)
     uint64_t wk_lvmove;                  // (the weak level rule: lines on which both levels were moved by more than the lines' noise makes - AAF_WKLF)
     double clip_a, clip_b;               // (the pair stream, AAF_PFENV 2: % of each chain's reads at a rail - clip_pct is the larger; mode 59: both the same as clip_pct)
+    uint64_t gap_placed, gap_second, gap_moved;   // (units behind a hole placed by their own stamp; by the one of the unit after them; units whose signal said otherwise by far)
     int agc_ch;                          // (the chain the receiver's gain control takes its read size from: the pair stream's larger one; mode 59 the antenna read now)
     double pf_m2m4_a, pf_m2m4_b;         // (the pair stream: each chain's C/N by M2M4 from the pairs - what cn_db_a / cn_db_b held before AAF_PFENV 2; the envelope's figures there now, as mode 59's)
 } aaf_stats_t;

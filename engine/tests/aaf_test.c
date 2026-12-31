@@ -90,6 +90,7 @@ typedef struct {
     int tail;                            // (frame_aap1, kind units: the probe tail OUTSIDE the payload as image fb31be88's quiet units send it - this many
                                          // cycles (32 dual pairs and one LLI fetch a channel) after the data: in the header's span (32) and so in P (28 =
                                          // span / k, stretched), the end stamps after it (64 bit 3), the next unit's start that much later)
+    int one;                                                        // (the AR9311's radio image: header byte 25 bit 7)
 } gen_t;
 
 static double urand(gen_t *g) { g->rng ^= g->rng << 13; g->rng ^= g->rng >> 7; g->rng ^= g->rng << 17; return (double)(g->rng >> 11) / 9007199254740992.0; }
@@ -164,7 +165,7 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(
 // One frame as the radio sends it. Time is in bins of 1/7 radio cycle: a read slot 168, a native sample 125 (aaf.c).
 static void frame(gen_t *g, uint8_t *p) {
     if (!g->started) { g->started = 1; g->pos = 7 * 1000; if (!g->rng) g->rng = 88172645463325252ull; }
-    memset(p, 0, FLEN); memcpy(p, "AAD1", 4); put32(p + 4, g->seq++); put32(p + 8, 2 * UR); p[24] = 59; p[27] = 5;
+    memset(p, 0, FLEN); memcpy(p, "AAD1", 4); put32(p + 4, g->seq++); put32(p + 8, 2 * UR); p[24] = 59; p[27] = 5; if (g->one) p[25] |= 0x80;
     put32(p + 16, (uint32_t)(g->pos / 7));
     const double nz = g->cn_db >= 99 ? 0 : pow(10.0, -g->cn_db / 20.0) * M_SQRT1_2;     // noise per axis, against a carrier of 1
     for (int u = 0; u < 2; u++) {
@@ -189,7 +190,7 @@ static void frame(gen_t *g, uint8_t *p) {
             q[2 * i] = (uint8_t)(int8_t)(li < -128 ? -128 : li > 127 ? 127 : li); q[2 * i + 1] = (uint8_t)(int8_t)(lq < -128 ? -128 : lq > 127 ? 127 : lq);
         }
         p[u ? 54 : 44] = (uint8_t)r; p[u ? 55 : 45] = (uint8_t)(r >> 8); put32(p + (u ? 50 : 46), mc);
-        g->pos += 168 * (int64_t)(UR - 1 + (UR - 1) / 8 + 4);            // the next unit's first read: 4 slots after the last
+        g->pos += 168 * (int64_t)(UR - 1 + (UR - 1) / 8 + (g->one && !u ? 2 : 4));   // the next unit's first read: 4 slots after the last (one: both units in one transfer of the radio, a burst's gap)
         g->end_mc = (uint32_t)(g->pos / 7);
         if (urand(g) < g->p_change) g->pos += 14 * (1 + (int)(urand(g) * 3));
     }
