@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **The radio image and the decoder for an AR8030 on SDIO with two Cortex-A53** (BetaFPV P1 HD VRX Nano and VR04 HD,
+  Artosyn AR9311): `firmware/open8030-analog-sdio.patch` (`AA_SDIO=1 firmware/build.sh`, mode 59 over SDIO) and the
+  fast decoder in two stages on two threads. The engine only: the application is not ported to these units. The two
+  stages, the hole handling and the quicker kernels are from PandoraOS.
+- **No bend at the top of the picture** (fast decoder, strong signal): a line starts where its sync edge is half way
+  (at worst 0.43 us off before, 0.03 us after, VRX Pro). Below 23 dB as before.
+- **No dashes where the decoder's window moves inside a line** (fast decoder): the rest of such a line came out about
+  2 levels darker or brighter.
+- **Level colour fix costs less** (VRX Pro, NTSC, 36 dB): the decoder 168 us a frame instead of 191 - 194, the receiver
+  76 % of a core instead of 85 %.
+
 ## 0.1.0-beta10 (2026-12-20)
 
 A test release (a GitHub pre-release) with a simpler menu, stronger bright colours in the fast decoder (PAL and

@@ -390,6 +390,27 @@ cp analogascention-dmafuse.img.sha256 /tmp/dmf/analogascention.img.sha256
 bash /tmp/dmf/build.sh            # -> /tmp/dmf/analogascention.img; install it as analogascention-dmafuse.img
 ```
 
+## The image for an AR8030 on SDIO (BetaFPV P1 HD VRX Nano, VR04 HD)
+
+The images above talk USB. On the Artosyn AR9311 receivers the radio is on SDIO: `open8030-analog-sdio.patch` goes on
+top of `open8030-analog-dmadiv.patch` and gives the same STREAM mode 59 there. Build it with
+
+    AA_SDIO=1 firmware/build.sh        # -> firmware/analogascention-sdio.img
+
+    d901ad0879d8dfa78cac145f9edff3f8642ff19277c9ac6b1d71d64bb21e30e3  analogascention-sdio.img
+
+This is also in `analogascention-sdio.img.sha256`. The other images, their patches and checksums are unchanged. The
+patch:
+
+- adds Open8030's own `profiles/betafpv-p1-nano-vrx.c`, which is newer than the pinned commit;
+- sends eight frames a packet (64 KB, each frame on its own 8 KB), copied into two buffers that go out as they are:
+  the bus carries 41 MB/s in packets of 48 KB and under 30 in packets of 8, the stream needs 33;
+- reads both units of a frame with one entry of the DMA's list (header byte 25 bit 7), fetched over the DMA's second
+  bus master: with one entry a unit, a fetch waited for the SDIO controller at 5 - 7 % of the unit changes;
+- refuses every stream but mode 59 when the host is on SDIO.
+
+The host needs an SDIO clock of 100 MHz (at 50 MHz the bus carries 24 MB/s) and a driver that takes the packets apart.
+
 ## The radio config is not here
 
 The radio driver uploads a JSON config together with the image (`BB_CFG`). That config's content is the radio

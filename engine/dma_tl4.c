@@ -23,6 +23,7 @@
 #endif
 #include "dma_tl4.h"
 #include "dma_l5.h"
+#include "aa_work.h"
 
 #define T DTL4_T
 #define S24 168
@@ -57,6 +58,13 @@ static const int32_t C7H[4][C7N] = {   // 1e-5 of the boundaries: g1 unit start,
 };
 #define DPB_MAXG 128                   // (B units, the Viterbi after the stamp) long spacings at most, positions kept per count
 #define DPB_W 64
+// A decoding thread's scratch (aa_work.h; each function that uses it gets it at its start)
+typedef struct {
+    int32_t cmp[MAXH], key[MAXH], pc[MAXH], chain[1024], nq[4096 + 64]; float fr[EVN + 8] __attribute__((aligned(16))), fi[EVN + 8] __attribute__((aligned(16))), am[EVN + 8] __attribute__((aligned(16)));
+    int16_t an[EVN + 16] __attribute__((aligned(16))), th[EVN + 16] __attribute__((aligned(16))), sa[DPB_W][32] __attribute__((aligned(16))); uint8_t dm[EVN + 8] __attribute__((aligned(16)));
+} dtl4_work_t;
+AA_WORK(dtl4_work, dtl4_work_t)
+int dtl4_reserve(int threads) { return dtl4_work_reserve(threads); }
 
 typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t ph; int16_t ev; int8_t L, sh, nb; uint8_t bw, wid, bc; int8_t kf; } hyp_t;   // node -2: not made yet (parent par)
 typedef struct { int64_t nat; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t sh; int16_t ph; int8_t bc; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
@@ -325,7 +333,7 @@ static inline int32_t new_node(dtl4_t *t, int32_t parent, int64_t nat, int ph, i
 // threshold first: it keeps the cheapest of each key, so the result is that of the de-duplication first.)
 // nv: the candidates there were (those left out cost more than the threshold above one that was kept)
 static int prune(dtl4_t *t, int n, int m, int64_t J, int nv) {
-    static _Thread_local int32_t cmp[MAXH]; static _Thread_local int16_t slot[T * 4]; static _Thread_local int32_t key[MAXH];
+    dtl4_work_t *const w_ = dtl4_work_get(); int32_t *const cmp = w_->cmp, *const key = w_->key; static _Thread_local int16_t slot[T * 4];
     hyp_t *src = t->h2; int32_t best = INT32_MAX;
     if (n == 1 && m >= 1) {
         if (src->node == -2) src->node = new_node(t, src->par, src->nat, src->ph, src->j0, src->L, src->ev, src->sh, src->bc);
@@ -434,8 +442,8 @@ static void ev_costs(const int16_t *restrict a, const int16_t *restrict th, cons
 }
 struct dtl4_ev { double dci, dcq, amp, sig; int warm; uint16_t xp; int mode, noang; };   // running DC, mean amplitude, rotation noise (1/65536 turn), the read before
 static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
-    static _Thread_local float fr[EVN + 8], fi[EVN + 8], am[EVN + 8];
-    static _Thread_local int16_t an[EVN + 16], th[EVN + 16]; static _Thread_local uint8_t dm[EVN + 8];
+    dtl4_work_t *const w_ = dtl4_work_get(); float *const fr = w_->fr, *const fi = w_->fi, *const am = w_->am;
+    int16_t *const an = w_->an, *const th = w_->th; uint8_t *const dm = w_->dm;
     int8_t *restrict dc = f->dc + HB, *restrict dc3 = f->dc3 + HB;
     const uint8_t *restrict b = (const uint8_t *)s;
     int32_t si_ = 0, sq_ = 0;
@@ -572,6 +580,9 @@ SCHED static void evA_v(evq_t *q, const uint16_t *restrict s, int c, int16_t *re
 // the same with the products and the arctangent in half precision (8 lanes): the angle to about 1e-4 turn.
 // UH blocks of 8 reads at a time, written step by step across the blocks: the A55 issues in order, and each block
 // is one long chain of 4-cycle operations.
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC   // a Cortex-A53 (the P1) has no half precision
+#define evA_h evA_v
+#else
 SCHED static void evA_h(evq_t *q, const uint16_t *restrict s, int c, int16_t *restrict an, int16_t *restrict gh) {
     int i = 0;
     if (c >= 8 * UH) {
@@ -609,6 +620,7 @@ SCHED static void evA_h(evq_t *q, const uint16_t *restrict s, int c, int16_t *re
     }
     if (i < c) evA_s(q, s + i, c - i, an + i, gh + i);
 }
+#endif
 SCHED static void evB_v(const int16_t *restrict an, const int16_t *restrict gh, int8_t *restrict dc, int8_t *restrict dc3, uint8_t *restrict dm, int n) {
     int i = 0;
     const int16x8_t cap = vdupq_n_s16(CAPQ), c63 = vdupq_n_s16(63);
@@ -642,7 +654,7 @@ static void dc_sums(const uint16_t *s, int n, int32_t *si, int32_t *sq) {
 }
 #endif
 static void evidence2(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f, int vec) {
-    static _Thread_local int16_t an[EVN + 16], gh[EVN + 8]; static _Thread_local uint8_t dm[EVN + 8];
+    dtl4_work_t *const w_ = dtl4_work_get(); int16_t *const an = w_->an, *const gh = w_->th; uint8_t *const dm = w_->dm;
     (void)vec;
     int32_t si_, sq_; dc_sums(s, n, &si_, &sq_);
     const double si = (double)si_ / n, sq = (double)sq_ / n;
@@ -732,7 +744,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o, uint16_t *xo, int xcap) 
         const int c = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, p->ph) : 0);
         if (c < bc) { bc = c; bi = i; }
     }
-    static _Thread_local int32_t chain[1024]; int nc = 0;
+    int32_t *const chain = dtl4_work_get()->chain; int nc = 0;
     for (int32_t id = t->h[bi].node; id >= 0 && nc < 1024; ) {
         const node_t *nd = &t->pool[id & (NPOOL - 1)];
         if (nd_gone(t, id)) break;   // (the slot taken by a newer node; ids mod 2^31)
@@ -1030,7 +1042,7 @@ static inline void dpb_grp(const dtl4_t *t, int64_t p, int s, int16_t *restrict 
 // one pass of the Viterbi from read J0 (phase P0, cost v0) to se: the rows V / BP (t->dpb_v / dpb_bp), the end states in r
 static void dpb_pass(dtl4_t *t, int64_t J0, int64_t se, int64_t P0, int32_t v0, dpb_res_t *r) {
     const int W = t->dpb_w; int32_t *V = t->dpb_v; uint8_t *BP = t->dpb_bp; const int lmin = t->dpb_lmin;
-    static _Thread_local int32_t nq[4096 + 64]; static _Thread_local int16_t SA[DPB_W][32];
+    dtl4_work_t *const w_ = dtl4_work_get(); int32_t *const nq = w_->nq; int16_t (*const SA)[32] = w_->sa;
     {   // the least any path can cost, running (sum of min(dc, 0)) over reads J0 .. se - 1
         int32_t c = 0; const int8_t *d = t->dcb + (J0 - t->b0); const int n = (int)(se - J0);
         nq[0] = 0; for (int i = 1; i < n; i++) { const int x = d[i]; c += x < 0 ? x : 0; nq[i] = c; }
@@ -1585,7 +1597,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 t->st.search[3]++;
             } else t->st.search[2]++;
         } else t->st.search[nh > 1 ? 0 : 1]++;
-        static _Thread_local int32_t pc[MAXH]; int32_t pbest = INT32_MAX;
+        int32_t *const pc = dtl4_work_get()->pc; int32_t pbest = INT32_MAX;
         for (int i = 0; i < nh; i++) {                   // the cost through each group's last read
             const hyp_t *p = &t->h[i]; if (p->j0 + p->L != J) continue;
             pc[i] = p->cost + mask_sum(t, p->j0, p->L - 1, p->ph); if (pc[i] < pbest) pbest = pc[i];

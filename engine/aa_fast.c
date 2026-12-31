@@ -407,6 +407,12 @@ int aa_fast_stage_line(char *buf, size_t n) {
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
     return 1;
 }
+// (A standard chosen while a picture of the other one is locked holds at once: the lock starts afresh and
+// the search takes only the chosen one. It was asked only at the next search, so the old picture stayed.)
+static void std_now(void) {
+    aaf_set_standard(fd, w_std); if (!w_std) return;
+    aaf_stats_t a; aaf_stats(fd, &a); if (a.locked && (w_std == 2) != !!a.pal) aaf_retune(fd);
+}
 static void take_settings(int *gen) {
     const int g = w_gen; if (g == *gen) return;
     *gen = g; aaf_pipe_sync(fd);                                 // (the pipeline's second stage done before its settings move)
@@ -415,7 +421,7 @@ static void take_settings(int *gen) {
     { int g[4] = {w_glo, w_ghi, w_gslo, w_gshi}; const char *e = getenv("AA_FAST_CGATE");   // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds at every level; =LO,HI,SLO,SHI: weak, strong - whatever the engine says)
       if (e) { int v[4]; const int k = sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]);
           if (k == 4) memcpy(g, v, sizeof g); else if (k >= 2) { g[0] = g[2] = v[0]; g[1] = g[3] = v[1]; } else if (!atoi(e)) g[0] = g[1] = g[2] = g[3] = 0; }
-      aaf_set_colour_gates(fd, g[0], g[1], g[2], g[3]); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_click_repair(fd, w_cr); aaf_set_fade_hold(fd, w_hold);
+      aaf_set_colour_gates(fd, g[0], g[1], g[2], g[3]); } std_now(); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_click_repair(fd, w_cr); aaf_set_fade_hold(fd, w_hold);
     nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
 static int f_inline, f_want_thread, in_gen;
@@ -506,6 +512,7 @@ static inline void decode_one(fq_t *f, int *gen, int depth) {
     }
 }
 static void pipe_start(int cpu) { (void)cpu; const int p = getenv("AA_FAST_PIPE_PRIO") ? atoi(getenv("AA_FAST_PIPE_PRIO")) : f_prio; if (f_rt && p > 0) f_rt(p); }   // (the pair pipeline's second thread: the decoder's priority; AA_FAST_PIPE_PRIO=0 the normal one)
+static void split_start(int cpu) { f_here = 1; pipe_start(cpu); }   // (aaf_split.inc's second thread: the callbacks come on it - aa_fast_here)
 static void *fast_main(void *arg) {
     (void)arg; f_here = 1;
     if (f_pin) f_pin(f_core);
@@ -581,7 +588,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     if (fd && getenv("AA_PAIR_STAGES") && atoi(getenv("AA_PAIR_STAGES"))) { aaf_stages(fd, 1); f_stg = 1; }   // (the decoder's time per stage: aa_fast_stage_line)              // (the pair stream: its tables before the first frame)
     nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_step_s = aaf_nr_table(2); nr_rest_s = aaf_nr_table(3);
     nr_weak = getenv("AA_FAST_NRWEAK") ? atoi(getenv("AA_FAST_NRWEAK")) != 0 : 1; nr_weakc = getenv("AA_FAST_NRWEAKC") ? atoi(getenv("AA_FAST_NRWEAKC")) != 0 : 0; nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
-    if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
+    if (!fq || !y720 || !c720 || !fd || aaf_reserve(1)) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
     memset(fq, 0, FQ * sizeof *fq); memset(y720, 16, (size_t)ROWS * COLS); memset(c720, 128, (size_t)ROWS * COLS);
     aaf_set_line_cb(fd, on_line); f_audio = 0;
     aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
@@ -603,6 +610,10 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     aaf_set_pair_mid(fd, f_mid);
     aaf_set_pair_pipeline_hook(fd, pipe_start);                  // (the second stage's thread at the decoder's priority: on core 0 with the USB interrupts, read -> decoded 1.1 ms at most at the normal one, 2026-12-16)
     aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3 alone: the engine puts the reader on core 0 then (aa_engine.c, reader_core) - on core 0 the interrupts stalled the second stage 2.5 ms, on 3 with the reader kind units dropped 1500 a second, 2026-12-16; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)
+    // Two cores of the smaller kind (the AR9311's Cortex-A53): neither does it alone, so the decoder on both (aaf_split.inc) -
+    // the reader's up to the slot rows, the rows and the callbacks on the other. AA_FAST_SPLIT=n: units a hand-over, 0 off; _CORE its core.
+    { const char *e = getenv("AA_FAST_SPLIT"), *ec = getenv("AA_FAST_SPLIT_CORE"); const int n = e ? atoi(e) : !f_want_thread && sysconf(_SC_NPROCESSORS_ONLN) == 2 ? 4 : 0;
+      if (n > 0 && !f_want_thread) fprintf(stderr, "aa: decoder: on two cores, %d units a hand-over%s\n", n, aaf_set_split(fd, n, ec ? atoi(ec) : 0, split_start) ? ": no thread, on one" : ""); }
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
     gv_on = f_want_thread && !(getenv("AA_PAIR_GOV") && !atoi(getenv("AA_PAIR_GOV")));
     gv_q = getenv("AA_PAIR_GOV_Q") ? atoi(getenv("AA_PAIR_GOV_Q")) : 2; if (gv_q < 1) gv_q = 1;
@@ -644,6 +655,11 @@ void aa_fast_stop(void) {
     aaf_free(fd); fd = NULL; free(fq); fq = NULL; free(y720); free(c720); y720 = c720 = NULL;
 }
 int aa_fast_on(void) { return f_on; }
+int aa_fast_inline(void) { return f_on && f_inline; }   // (decoded where it is read)
+int aa_fast_now(int *pal, uint64_t *fresh, int64_t *back_ns) {
+    if (!f_on || !fd) { *pal = 0; *fresh = 0; *back_ns = 0; return 0; }
+    *fresh = aaf_fresh_fields(fd); *back_ns = aaf_split_cpu_ns(fd); *pal = aaf_pal_now(fd); return aaf_picture_now(fd);
+}
 int aa_fast_here(void) { return f_here; }
 int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
     if (!f_on) return -2;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Part of AnalogAscention.
+// Parts of it by PandoraOS (github.com/PandorasBuechse/PandoraOS), December 2026.
 // aaf: the lean decoder for the DMA stream of mode 59 (see aaf.h, docs/FAST.md).
 //
 // Time is counted in bins of 1/7 radio cycle (400 MHz / 7): a read slot (24 cycles) is 168 bins, a native sample of
@@ -28,6 +29,7 @@
 #include <time.h>
 #include <pthread.h>
 #include "aaf.h"
+#include "aa_work.h"
 #if defined(__aarch64__) && !defined(AAF_NO_NEON)
 #include <arm_neon.h>
 #define AAF_NEON 1
@@ -69,6 +71,15 @@
 #define FB_N 32768                      // slots kept in time order (the line search wants 20 lines; the pair stream twice that: a search in pieces)
 typedef struct { int on, nb, n, line, i0, i1, b1; double L; } acq_f_t;   // a standard's fold in trk_acquire
 #define ACQ_GAP 1280                    // (the pair stream) slots between two chunks of a search in pieces: 21 chunks over some 8 units
+// The longest hole in the stream a picture is carried over, slots: 178 ms with a vertical lock - seven PAL fields left out on
+// purpose and some lost besides (a longer one ends the lock, and the next one may put the picture at another
+// height: with 71 ms, one of four fields left 11 ms for lost ones), 3.6 ms without, 1 ms without a lock.
+#define GAP_MAX 3000000
+// AAD1 byte 25 bit 7 (the AR9311's radio image): both a frame's units in one transfer, so between them no more than a burst's
+// gap, and not the two slots the radio needs to fetch its next transfer. d->one: such a stream; the slots from a unit's start to the next's:
+#define SEAM(d, idx) ((d)->one && !(idx) ? 2 : 0)
+#define USPAN(d, idx) (2270 - SEAM(d, idx))
+#define GAP_OK(locked, vlock) (168 * (int64_t)((locked) ? (vlock) ? GAP_MAX : 60000 : 16000))
 #define FB_KEEP 896                     // ... of them kept from unit to unit while locked
 #define NPH 8                           // pixel grid positions against the bursts
 #define NTL 17                          // luma filter: slots a pixel
@@ -80,6 +91,7 @@ typedef struct { int on, nb, n, line, i0, i1, b1; double L; } acq_f_t;   // a st
 #define NOSTAMP (-100000)
 #define LAM 612                         // a jump's price (0.6 turn in evidence units: 1020 a turn)
 #define LAM_UC 153
+#define SURE 1000                      // (AAF_JOIN: what a stretch has to gain to lie inside a unit, not at its start)
 #define CHECK 64                        // units between phase checks
 #define AL16 __attribute__((aligned(16)))
 // the work per group and line: no stack check at each call (a distribution's compiler adds one to every function with an array)
@@ -98,7 +110,13 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 #define AU_QN 64                                     // finished sound blocks kept to a unit's end (a unit makes 28 or 29)
 #define AAF_CAP 20                                   // the pair stream's colour anchor: its classes of units (the radio's frame count mod this)
 #define AAF_CAT 10                                   // the pair stream's colour gain: its types of units (both chains, combined by weight eighths, one chain)
+// (aaf_split.inc: what the second stage reads of the first's state, with each unit; what the first reads of the second's)
+typedef struct { float rip[2], envm[2]; int rip_ok[2]; double share_b; int wkv, wk_want, nr_wk, cg_wkf, wn_on, fd_on, anc_ok; double wf_s0, wf_s1, wf_q0, wf_q1; double fd_us, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; } sp_bi_t;
+typedef struct { int locked, vlock, vprov, fast, pal, field_line, T1w, lt_flr; double lt_ls, L; } sp_fs_t;
+#define BI(x) (d->sp ? d->bi.x : d->x)
+#define FS(x) (d->sp ? d->fs.x : d->x)
 struct aaf {
+    struct sp_s *sp; sp_bi_t bi; sp_fs_t fs; int sp_in;      // (aaf_set_split: NULL off)
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
     aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n; int sh_on, sh_wait, sh_n; float sh_m, sh_s0; const volatile int *tl_gen; const volatile double *tl_sum; int tl_seen; double tl_done;   // (tl_: where the tells come from, aaf_set_lo_tell; sh_: a told LO move, aaf_lo_shift; fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
@@ -161,7 +179,7 @@ struct aaf {
     // colour gain G(f) on a grid for the standard lf_gpal (lf_model)
     // (lf_ver: the model, 1 = colourfix-lf's, 2 = refitted on the known-source bench (explore/picolour); lf_gver the grid's)
     int lf_on, lf_ver, lf_gver, lf_tpal, lf_gpal, lf_m1; float lf_n0, lf_n1; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
-    float lf_G[241][2]; uint64_t lf_builds; int lf_wq;   // (lf_wq: how much of the fix this line takes, Q15: the colour gate's weight)
+    float lf_G[241][2]; uint64_t lf_builds; int lf_row0, lf_wq;   // (lf_wq: how much of the fix this line takes, Q15: the colour gate's weight)
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
     int tab_pal, tab_colour, tab_sharp, tab_detail;
     // colour
@@ -181,6 +199,9 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
+    int one, seam;      // (SEAM; this unit's end)
+    float hm_h[2][2][NBUR], hm_n[2][2]; int hm_b[2][2];   // (AAF_JOIN: where the stretches of 1 and 2 steps lie, by the frame's unit; at_home)
+    int join, chk_soon;       // (AAF_JOIN: the timeline for a radio that stamps every unit, 1; the whole unit's check is due in the next unit that can have it)
     int drift, dr_dir, dr_P; uint32_t dr_last;   // (the read phase's drift looked for on a unit's tail every drift units: AAF_DRIFT; 0 only every CHECK units, as before. dr_*: its steps' way and spacing, so as to look only where the next is due)
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
@@ -194,6 +215,13 @@ struct aaf {
     // (rows the fade hold kept, held_fill: hr_n rows from hr_lo, hr_up = the row above them is this field's; em_row the
     // last row of this field drawn)
     int hr_lo, hr_n, hr_up, em_row;
+    // (how long a lost row may stay the field before's, in fields (AAF_KEEP, default 2, 0 never), and per row the
+    // slot its line last came in whole: keep_row)
+    int keep_n; double row_at[AAF_MAX_FIELD_LINES];
+    // (a short stretch of a weak signal, found with the fades: fade_scan. wf_k its C/N (power; AAF_SHORTWEAK, dB, default 13,
+    // 0 off), wf_s / wf_q the last two such stretches (slots), wf_cur / wf_nxt this unit or the next has one; per antenna wf_ps the
+    // power of the envelope's windows so far, wf_no the noise's power, wf_lv the signal's (dc_take), wf_u units since the start)
+    double wf_s0, wf_s1, wf_q0, wf_q1; int wf_cur, wf_nxt, wf_u; float wf_k, wf_ps[2], wf_no[2], wf_lv[2];
     int ln_dmg; int16_t hx0[AAF_MAX_FIELD_LINES], hx1[AAF_MAX_FIELD_LINES];   // (this line runs into a fade; per row the columns it took, held_span)
     int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
     int cgate, cg_wkf, ln_gw, ce_ok[2]; float cg_l[2], cg_h[2], cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
@@ -202,6 +230,9 @@ struct aaf {
     uint8_t pvh[AAF_MAX_FIELD_LINES][AAF_COLS];   // (a fade's row: its columns in the fade as the field before left them, line_begin; held_fill)
     uint8_t pvb[AAF_COLS] AL16;                   // (the row below a run of them so, line_begin; held_fill's still test)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
+    int old_gap;                                  // (AAF_GAPOLD=1: the place behind a hole from the signal alone)
+    int hr_hole, no_hole_fill;                    // (the run at hand has rows in a hole of the stream; AAF_HOLEFILL=0: those stay the field before's)
+    int64_t hol_lo[4], hol_hi4[4], hol_hi; int hol_k; int hol_rows, all_rows, hol_pct; uint64_t fresh_fields;   // (the last holes in the stream, slots [lo, hi), and the last one's end)
     int64_t gf_lo[4], gf_hi[4]; int gf_k;   // (the pair stream's gap fills, slots [lo, hi): the last four - no burst taken from them, chroma_begin)
     // (the pair stream's colour anchor, aaf_pairs.inc pf_colour_anchor: the last eight units' first slots, their class and
     // their move (native samples); per class the bursts' phase against the colour loop with the move taken off (turns,
@@ -311,6 +342,7 @@ static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOT
 //     the next burst), G_h7a, G_h7b (the empty slot's share of the gap step and of the next burst's first step).
 static int16_t SLq[U]; static uint8_t Rq[U], ktab[125][8], NofD[125]; static int tabs_done;
 static int16_t KM[125][8] AL16;         // -1 where a burst's step is the longer of its two lengths, by its first read's phase
+static int16_t KS[250][8] AL16;         // the same rows in the order a unit's bursts meet them (12 bins on each), twice over: KS[73 ph % 125 + b] = KM[(ph + 12 b) % 125]
 static int16_t G_ce[133], G_ce6[133], G_ce8[133], G_c6h[133], G_cnh[133], G_h7a[133], G_h7b[133], G_m2[133]; static uint8_t G_k[133], G_kg[133]; static int16_t G_m3g[133];   // (G_m3g: the gap's step is 3 native samples long)
 // The phase at a slot boundary from the reads around it, as weights on three steps (Q15), three sets: 0 the straight
 // line between the two reads next to it (one weight, the others 0), 1 and 2 four reads, for NTSC and PAL.
@@ -431,6 +463,7 @@ static void tabs_init(void) {
         NofD[d0] = (uint8_t)((73 * d0) % 125);
         for (int j = 0; j < 8; j++) KM[d0][j] = (int16_t)(ktab[d0][j] > (j ? 1 : 2) ? -1 : 0);
     }
+    for (int i = 0; i < 250; i++) memcpy(KS[i], KM[12 * i % 125], sizeof KS[0]);
     for (int n = 0; n < 133; n++) {
         const int dl = (12 * n) % 125, k = kk(dl), dn = (dl + 43) % 125, x = dn - OP;
         G_k[n] = (uint8_t)k; G_m2[n] = (int16_t)(k == 2 ? -1 : 0);
@@ -673,7 +706,7 @@ static void dc_take(aaf_t *d, int ant, const uint8_t *raw) {
             if (mean < 4) continue;
             if (!clip && mean > 0.6f * d->envm[ant]) { sii += (double)li; sqq += (double)lq; sxy += (double)lx; sn += 15; }
             int b = (int)(sqrtf(var > 0 ? var : 0) / mean * 200.0f); if (b > 63) b = 63;
-            d->rhist[ant][b]++; d->rtot[ant]++;
+            d->rhist[ant][b]++; d->rtot[ant]++; d->wf_ps[ant] += s2;
         }
         const float m = sm / (float)nw;
         if (k == 0) d->envm[ant] = m; else d->envm[ant] += 0.25f * (m - d->envm[ant]);
@@ -683,6 +716,10 @@ static void dc_take(aaf_t *d, int ant, const uint8_t *raw) {
             while (b < 63 && (acc += d->rhist[ant][b]) * 5 < d->rtot[ant]) b++;
             const float r = ((float)b + 0.5f) / 200.0f;
             if (!d->rip_ok[ant]) { d->rip[ant] = r; d->rip_ok[ant] = 1; } else d->rip[ant] += 0.25f * (r - d->rip[ant]);
+            // (the same windows' power, and the noise's in it: fade_scan)
+            const float lv = d->wf_ps[ant] / (15.0f * (float)d->rtot[ant]), no = 2.0f * r * r * lv;
+            if (d->wf_lv[ant] <= 0) { d->wf_lv[ant] = lv; d->wf_no[ant] = no; } else { d->wf_lv[ant] += 0.25f * (lv - d->wf_lv[ant]); d->wf_no[ant] += 0.25f * (no - d->wf_no[ant]); }
+            d->wf_ps[ant] = 0;
             memset(d->rhist[ant], 0, sizeof d->rhist[ant]); d->rtot[ant] = 0;
         }
         // (the balance follows what is measured on a clean carrier, slowly, and stays near the built-in numbers)
@@ -713,8 +750,25 @@ static void dc_take(aaf_t *d, int ant, const uint8_t *raw) {
     }
     if (ch) d->atab_ok[ant] = 0;
 }
+// a group's phases (row j: read j of its 8 bursts) in read order
+static inline void an_group(const int16_t (*P)[8], int16_t *o) {
+#ifdef AAF_NEON
+    int16x8_t r[8], a[8];
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; i++) r[i] = vld1q_s16(P[i]);
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; i++) { a[i] = vzip1q_s16(r[i], r[i + 4]); a[i + 4] = vzip2q_s16(r[i], r[i + 4]); }
+#pragma GCC unroll 2
+    for (int h = 0; h < 2; h++) {
+        const int16x8_t b0 = vzip1q_s16(a[4 * h], a[4 * h + 2]), b1 = vzip2q_s16(a[4 * h], a[4 * h + 2]), b2 = vzip1q_s16(a[4 * h + 1], a[4 * h + 3]), b3 = vzip2q_s16(a[4 * h + 1], a[4 * h + 3]);
+        vst1q_s16(o + 32 * h, vzip1q_s16(b0, b2)); vst1q_s16(o + 32 * h + 8, vzip2q_s16(b0, b2)); vst1q_s16(o + 32 * h + 16, vzip1q_s16(b1, b3)); vst1q_s16(o + 32 * h + 24, vzip2q_s16(b1, b3));
+    }
+#else
+    for (int m = 0; m < 8; m++) for (int j = 0; j < 8; j++) o[8 * m + j] = P[j][m];
+#endif
+}
 HOT static void pb_an(aaf_t *d, int16_t (*PBu)[8][8]) {
-    for (int b = 0; b < NBUR; b++) { const int g = b < 248 ? b >> 3 : 31, m = b < 248 ? b & 7 : b - 244; for (int j = 0; j < 8; j++) d->an[8 * b + j] = PBu[g][j][m]; }
+    for (int g = 0; g < NGRP; g++) an_group((const int16_t (*)[8])PBu[g], d->an + 64 * (g < 31 ? g : 0) + (g < 31 ? 0 : 8 * 244));   // (the last group: bursts 244 .. 251, four of them again)
     for (int i = U; i < U + 16; i++) d->an[i] = d->an[U - 1];
 }
 
@@ -746,33 +800,43 @@ static inline void ev_one(aaf_t *d, int q) {
     int16_t *dl = &d->dl[0][0];
     dl[q] = (int16_t)(e[lo] - e[lo - 1]); d->ev_lo += e[lo - 1];
 }
+#ifdef AAF_NEON
+// The same for the steps qa .. U - 5 (qa = 4 mod 8), 8 at a time; returns the shorter ones' sum. The seven steps around one are
+// two threes and the last; a three put in order serves twice, as the first of one step's and the second of the step 3
+// on, so each is ordered once: out of two ordered threes the 3rd and the 4th of the six, and the seventh between them.
+// (an is read up to 14 past the last of these: pb_an's margin.)
+INL int32_t ev_steps(aaf_t *d, int qa) {
+    static const uint8_t gapl[8] = {0, 0, 0, 0, 255, 0, 0, 0};           // (the lane of a burst's first step: q = 4 mod 8 at lane 0)
+    const uint8x8_t gm = vld1_u8(gapl); const int16_t *an = d->an; int16_t *o = &d->dl[0][0]; uint16x8_t acc = vdupq_n_u16(0);   // (251 prices of 255 at the most: they fit)
+    typedef struct { int16x8_t a, b, c; } three;
+#define ST(q) vsubq_s16(vld1q_s16(an + (q)), vld1q_s16(an + (q) - 1))
+#define TH(t, w0, w1) do { const int16x8_t x = w0, y = vextq_s16(w0, w1, 1), z = vextq_s16(w0, w1, 2), l = vminq_s16(x, y), h = vmaxq_s16(x, y), m = vminq_s16(h, z); \
+        t.c = vmaxq_s16(h, z); t.a = vminq_s16(l, m); t.b = vmaxq_s16(l, m); } while (0)
+    int16x8_t W0 = ST(qa - 3), W1 = ST(qa + 5); three A; TH(A, W0, W1);
+    for (int q = qa; q < U - 4; q += 8) {
+        const int16x8_t W2 = ST(q + 13); three N; TH(N, W1, W2);
+        const int16x8_t Ba = vextq_s16(A.a, N.a, 3), Bb = vextq_s16(A.b, N.b, 3), Bc = vextq_s16(A.c, N.c, 3), aq = vextq_s16(W0, W1, 3), v6 = vextq_s16(W0, W1, 6);
+        const int16x8_t m3 = vminq_s16(vminq_s16(A.c, Bc), vminq_s16(vmaxq_s16(A.a, Bb), vmaxq_s16(A.b, Ba)));
+        const int16x8_t m4 = vmaxq_s16(vmaxq_s16(A.a, Ba), vmaxq_s16(vminq_s16(A.b, Bc), vminq_s16(A.c, Bb)));
+        const int16x8_t r1 = vmaxq_s16(m3, vminq_s16(v6, m4)), d1 = vsubq_s16(aq, r1), d2 = vsubq_s16(d1, r1), d3 = vsubq_s16(d2, r1);
+#define EK(x) vqshrun_n_s16(vqabsq_s16(x), 6)                              // (the hold at a quarter turn, 16384 >> 6, is over the 255 already)
+        const uint8x8_t e1 = EK(d1), e2 = EK(d2), e3 = EK(d3), lo = vbsl_u8(gm, e2, e1), hi = vbsl_u8(gm, e3, e2);
+#undef EK
+        vst1q_s16(o + q, vreinterpretq_s16_u16(vsubl_u8(hi, lo))); acc = vaddw_u8(acc, lo);
+        W0 = W1; W1 = W2; A = N;
+    }
+#undef TH
+#undef ST
+    return (int32_t)vaddlvq_u16(acc);
+}
+#endif
 HOT static void tl_evidence(aaf_t *d) {
     d->ev_lo = 0; d->dl[0][0] = 0;
 #ifdef AAF_NEON
     if (!d->ref) {
-        const int16_t *an = d->an;                                               // 8 steps at a time (the ends one by one: their windows are cut)
-        for (int q = 1; q < 4; q++) ev_one(d, q);
+        for (int q = 1; q < 4; q++) ev_one(d, q);                                // (the ends one by one: their windows are cut)
         for (int q = U - 4; q < U; q++) ev_one(d, q);
-        static const int16_t gapl[8] = {0, 0, 0, 0, -1, 0, 0, 0};       // (the lane of a burst's first step: q = 4 mod 8 at lane 0)
-        const int16x8_t lim = vdupq_n_s16(16384), top = vdupq_n_s16(255); const uint16x8_t gm = vreinterpretq_u16_s16(vld1q_s16(gapl));
-        int32x4_t acc = vdupq_n_s32(0); int16x8_t V0 = vld1q_s16(an);
-        for (int q0 = 4; q0 < U - 4; q0 += 8) {
-            const int16x8_t V1 = vld1q_s16(an + q0 + 4);
-            const int16x8_t L1 = vextq_s16(V0, V1, 1), L2 = vextq_s16(V0, V1, 2), L3 = vextq_s16(V0, V1, 3), L4 = vextq_s16(V0, V1, 4), L5 = vextq_s16(V0, V1, 5), L6 = vextq_s16(V0, V1, 6), L7 = vextq_s16(V0, V1, 7);
-            int16x8_t v[7] = {vsubq_s16(L1, V0), vsubq_s16(L2, L1), vsubq_s16(L3, L2), vsubq_s16(L4, L3), vsubq_s16(L5, L4), vsubq_s16(L6, L5), vsubq_s16(L7, L6)};
-            const int16x8_t aq = v[3];
-#define CX(a, b) do { const int16x8_t lo = vminq_s16(v[a], v[b]), hi = vmaxq_s16(v[a], v[b]); v[a] = lo; v[b] = hi; } while (0)
-            CX(0, 5); CX(0, 3); CX(1, 6); CX(2, 4); CX(0, 1); CX(3, 5); CX(2, 6); CX(2, 3); CX(3, 6); CX(4, 5); CX(1, 4); CX(1, 3); CX(3, 4);
-#undef CX
-            const int16x8_t r1 = v[3], r2 = vaddq_s16(r1, r1), r3 = vaddq_s16(r2, r1);
-#define EK(r) vminq_s16(vshrq_n_s16(vminq_s16(vqabsq_s16(vsubq_s16(aq, r)), lim), 6), top)
-            const int16x8_t e1 = EK(r1), e2 = EK(r2), e3 = EK(r3);
-#undef EK
-            const int16x8_t lo = vbslq_s16(gm, e2, e1), hi = vbslq_s16(gm, e3, e2);
-            vst1q_s16(&d->dl[0][0] + q0, vsubq_s16(hi, lo)); acc = vpadalq_s16(acc, lo);
-            V0 = V1;
-        }
-        d->ev_lo += vaddvq_s32(acc);
+        d->ev_lo += ev_steps(d, 4);
         return;
     }
 #endif
@@ -783,31 +847,13 @@ HOT static void tl_evidence(aaf_t *d) {
 // other bursts' dl and ev_lo are not this unit's afterwards.
 #define TAILB 32
 HOT static void tl_evidence_tail(aaf_t *d, int16_t (*PBu)[8][8]) {
-    for (int b = NBUR - TAILB - 4; b < NBUR; b++) { const int g = b < 248 ? b >> 3 : 31, m = b < 248 ? b & 7 : b - 244; for (int j = 0; j < 8; j++) d->an[8 * b + j] = PBu[g][j][m]; }
+    for (int g = 27; g < NGRP; g++) an_group((const int16_t (*)[8])PBu[g], d->an + 8 * (g < 31 ? 8 * g : 244));
     for (int i = U; i < U + 16; i++) d->an[i] = d->an[U - 1];
     const int qa = 8 * (NBUR - TAILB) - 4;
 #ifdef AAF_NEON
     if (!d->ref) {
-        const int16_t *an = d->an;
         for (int q = U - 4; q < U; q++) ev_one(d, q);
-        static const int16_t gapl[8] = {0, 0, 0, 0, -1, 0, 0, 0};
-        const int16x8_t lim = vdupq_n_s16(16384), top = vdupq_n_s16(255); const uint16x8_t gm = vreinterpretq_u16_s16(vld1q_s16(gapl));
-        int16x8_t V0 = vld1q_s16(an + qa - 4);
-        for (int q0 = qa; q0 < U - 4; q0 += 8) {
-            const int16x8_t V1 = vld1q_s16(an + q0 + 4);
-            const int16x8_t L1 = vextq_s16(V0, V1, 1), L2 = vextq_s16(V0, V1, 2), L3 = vextq_s16(V0, V1, 3), L4 = vextq_s16(V0, V1, 4), L5 = vextq_s16(V0, V1, 5), L6 = vextq_s16(V0, V1, 6), L7 = vextq_s16(V0, V1, 7);
-            int16x8_t v[7] = {vsubq_s16(L1, V0), vsubq_s16(L2, L1), vsubq_s16(L3, L2), vsubq_s16(L4, L3), vsubq_s16(L5, L4), vsubq_s16(L6, L5), vsubq_s16(L7, L6)};
-            const int16x8_t aq = v[3];
-#define CX(a, b) do { const int16x8_t lo = vminq_s16(v[a], v[b]), hi = vmaxq_s16(v[a], v[b]); v[a] = lo; v[b] = hi; } while (0)
-            CX(0, 5); CX(0, 3); CX(1, 6); CX(2, 4); CX(0, 1); CX(3, 5); CX(2, 6); CX(2, 3); CX(3, 6); CX(4, 5); CX(1, 4); CX(1, 3); CX(3, 4);
-#undef CX
-            const int16x8_t r1 = v[3], r2 = vaddq_s16(r1, r1), r3 = vaddq_s16(r2, r1);
-#define EK(r) vminq_s16(vshrq_n_s16(vminq_s16(vqabsq_s16(vsubq_s16(aq, r)), lim), 6), top)
-            const int16x8_t e1 = EK(r1), e2 = EK(r2), e3 = EK(r3);
-#undef EK
-            vst1q_s16(&d->dl[0][0] + q0, vsubq_s16(vbslq_s16(gm, e3, e2), vbslq_s16(gm, e2, e1)));
-            V0 = V1;
-        }
+        ev_steps(d, qa);
         return;
     }
 #endif
@@ -828,46 +874,119 @@ INL void bcosts(const aaf_t *d, int b, int ph, int n, int32_t *cb) {
         cb[s] = c; ph += 14; ph -= 125 & -(ph >= 125);
     }
 }
-HOT static int tl_cost(const aaf_t *d, int v) {
-    int ph = ((v % 125) + 125) % 125;                          // (a burst's first read: 12 bins after the one before)
+// n bursts' cost from burst b on (less their share of ev_lo), the first one's first read at phase ph; cost3: at ph - 1,
+// ph and ph + 1. The bursts' rows lie one after the other in KS, 125 at the most before they start over.
+static inline int32_t costs(const aaf_t *d, int b, int n, int ph) {
+    int32_t c = 0;
 #ifdef AAF_NEON
     if (!d->ref) {
-        int32x4_t acc = vdupq_n_s32(0);
-        for (int b = 0; b < NBUR; b++) { acc = vpadalq_s16(acc, vandq_s16(vld1q_s16(d->dl[b]), vld1q_s16(KM[ph]))); ph += 12; ph -= 125 & -(ph >= 125); }
-        return d->ev_lo + vaddvq_s32(acc);
+        const int16_t *D = d->dl[b], *K = KS[NofD[ph]]; int32x4_t acc = vdupq_n_s32(0);
+        while (n > 0) {
+            const int m = n > 125 ? 125 : n; const int16_t *k = K; int i = 0;
+            int16x8_t a = vdupq_n_s16(0);                        // (a price is under 256: 125 of them fit)
+            for (; i + 4 <= m; i += 4, D += 32, k += 32)
+                a = vaddq_s16(vaddq_s16(vaddq_s16(vaddq_s16(a, vandq_s16(vld1q_s16(D), vld1q_s16(k))), vandq_s16(vld1q_s16(D + 8), vld1q_s16(k + 8))), vandq_s16(vld1q_s16(D + 16), vld1q_s16(k + 16))), vandq_s16(vld1q_s16(D + 24), vld1q_s16(k + 24)));
+            for (; i < m; i++, D += 8, k += 8) a = vaddq_s16(a, vandq_s16(vld1q_s16(D), vld1q_s16(k)));
+            acc = vpadalq_s16(acc, a); n -= m;
+        }
+        return vaddvq_s32(acc);
     }
 #endif
-    int c = d->ev_lo;
-    for (int b = 0; b < NBUR; b++) { int32_t cb; bcosts(d, b, ph, 1, &cb); c += cb; ph += 12; ph -= 125 & -(ph >= 125); }
+    for (; n > 0; n--, b++) { int32_t cb; bcosts(d, b, ph, 1, &cb); c += cb; ph += 12; ph -= 125 & -(ph >= 125); }
     return c;
 }
-static int tl_acquire(const aaf_t *d, int *cmin) {
-    int best = 0, bc = 1 << 30;
-    for (int v = 0; v < 125; v++) { const int c = tl_cost(d, v); if (c < bc) { bc = c; best = v; } }
+static inline void cost3(const aaf_t *d, int b, int n, int ph, int32_t c[3]) {
+    const int p0 = ph ? ph - 1 : 124, p2 = ph < 124 ? ph + 1 : 0;
+#ifdef AAF_NEON
+    if (!d->ref) {
+        const int16_t *D = d->dl[b], *const K0 = KS[NofD[p0]], *const K1 = KS[NofD[ph]], *const K2 = KS[NofD[p2]];
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0;
+        while (n > 0) {
+            const int m = n > 125 ? 125 : n; const int16_t *k0 = K0, *k1 = K1, *k2 = K2; int16x8_t a0 = vdupq_n_s16(0), a1 = a0, a2 = a0;
+#pragma GCC unroll 2
+            for (int i = 0; i < m; i++, D += 8, k0 += 8, k1 += 8, k2 += 8) {
+                const int16x8_t x = vld1q_s16(D);
+                a0 = vaddq_s16(a0, vandq_s16(x, vld1q_s16(k0))); a1 = vaddq_s16(a1, vandq_s16(x, vld1q_s16(k1))); a2 = vaddq_s16(a2, vandq_s16(x, vld1q_s16(k2)));
+            }
+            s0 = vpadalq_s16(s0, a0); s1 = vpadalq_s16(s1, a1); s2 = vpadalq_s16(s2, a2); n -= m;
+        }
+        c[0] = vaddvq_s32(s0); c[1] = vaddvq_s32(s1); c[2] = vaddvq_s32(s2);
+        return;
+    }
+#endif
+    c[0] = costs(d, b, n, p0); c[1] = costs(d, b, n, ph); c[2] = costs(d, b, n, p2);
+}
+HOT static int tl_cost(const aaf_t *d, int v) { return d->ev_lo + costs(d, 0, NBUR, ((v % 125) + 125) % 125); }   // (a burst's first read: 12 bins after the one before)
+// (the decoding threads' scratch: aa_work.h. aaf_frame and the stages' threads get theirs at their entry)
+typedef struct { uint8_t place[NBUR][9], place2[NBUR][24 + 1]; int32_t sb[1024 + 8] __attribute__((aligned(16))); int16_t cst[9][NBUR] AL16, acq[2 * 8 * 125] AL16; } aaf_work_t;
+AA_WORK(aaf_work, aaf_work_t)
+// The best of all 125 phases. From one phase to the next only the reads that cross an edge between the two lengths
+// change: a burst's step j is the longer one with the burst's first read in a run of phases, KM, 86 long for the gap's
+// step (from 0) and 43 for the others (from -43 j; the run before begins where this one ends). Bursts 125 apart have the
+// same phase, so their prices are added first, and the burst whose step j crosses at phase v is 73 (run's start - v).
+#define ACQ_AT(ph) (((ph) * 73) % 125 * 8)
+HOT static int tl_acquire(const aaf_t *d, int *cmin) {
+    int best = 0, bc = tl_cost(d, 0), c = bc;
+    if (d->ref) { for (int v = 1; v < 125; v++) { c = tl_cost(d, v); if (c < bc) { bc = c; best = v; } } if (cmin) *cmin = bc; return best; }
+    int16_t *const E = aaf_work_get()->acq; const int16_t *const D = d->dl[0];
+    for (int i = 0; i < 8 * 125; i++) E[i] = (int16_t)(D[i] + D[i + 8 * 125]);
+    for (int i = 0; i < 8 * (NBUR - 250); i++) E[i] = (int16_t)(E[i] + D[i + 8 * 250]);
+    memcpy(E + 8 * 125, E, 8 * 125 * sizeof *E);
+    for (int v = 1, n = 125 - 73; v < 125; v++) {
+        const int16_t *const e = E + 8 * n;
+        c += e[ACQ_AT(0)] - e[ACQ_AT(86)];
+#define ACQ_J(j) c += e[ACQ_AT(375 - 43 * (j)) + (j)] - e[ACQ_AT(375 - 43 * ((j) - 1)) + (j)]
+        ACQ_J(1); ACQ_J(2); ACQ_J(3); ACQ_J(4); ACQ_J(5); ACQ_J(6); ACQ_J(7);
+#undef ACQ_J
+        if (c < bc) { bc = c; best = v; }
+        n -= 73; n += 125 & -(n < 0);
+    }
     if (cmin) *cmin = bc;
     return best;
 }
 // The jumps inside a unit: states s = 0 .. S (stretch so far, never falling), bursts in turn. C: the stretch total by
 // the stamps (-1: unknown); what is left over is the unit change's. Returns the jumps (burst, c) and *rest.
+static void pf_thread(void);          // (the pair streams', aaf_pairs.inc)
+// the bursts b0 .. b1 - 1, the first one's first read at phase ph: their costs with s = 0 .. S steps before them
+HOT static void place_costs(const aaf_t *d, int ph, int S, int b0, int b1, int16_t (*o)[NBUR]) {
+    for (int s = 0; s <= S; s++) {
+        int i = NofD[ph], b = b0; int16_t *const c = o[s];
+#ifdef AAF_NEON
+        if (!d->ref) for (; b + 8 <= b1; b += 8, i += 8) {       // (KS holds the rows twice over: 8 of them from any of the first 125)
+            i -= 125 & -(i >= 125); const int16_t *D = d->dl[b], *K = KS[i];
+#define R(k) vandq_s16(vld1q_s16(D + 8 * (k)), vld1q_s16(K + 8 * (k)))
+            vst1q_s16(c + b, vpaddq_s16(vpaddq_s16(vpaddq_s16(R(0), R(1)), vpaddq_s16(R(2), R(3))), vpaddq_s16(vpaddq_s16(R(4), R(5)), vpaddq_s16(R(6), R(7)))));
+#undef R
+        }
+#endif
+        for (; b < b1; b++, i++) { i -= 125 & -(i >= 125); int v = 0; for (int j = 0; j < 8; j++) v += d->dl[b][j] & KS[i][j]; c[b] = (int16_t)v; }
+        ph += 14; ph -= 125 & -(ph >= 125);
+    }
+}
+// the search itself, for a number of states known when it is compiled
+INL void place_run(const int16_t (*cst)[NBUR], const int S, int32_t *out, uint8_t (*const bp)[9]) {
+    int32_t best[9]; best[0] = cst[0][0];
+    for (int s = 1; s <= S; s++) best[s] = 1 << 29;
+    for (int b = 1; b < NBUR; b++) {
+        int32_t m = best[0]; int mi = 0;                         // the best of the states below s
+        best[0] = m + cst[0][b];
+#pragma GCC unroll 8
+        for (int s = 1; s <= S; s++) {
+            const int32_t o = best[s], j = m + LAM; const int up = j < o;
+            bp[b][s] = (uint8_t)(up ? mi : s); best[s] = (up ? j : o) + cst[s][b];
+            mi = o < m ? s : mi; m = o < m ? o : m;
+        }
+    }
+    for (int s = 0; s <= S; s++) out[s] = best[s];
+}
 HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *jmp, int *rest, int32_t *cost) {
     const int S = C < 0 ? 8 : C > 8 ? 8 : C;
-    int32_t best[9], nb[9]; static __thread uint8_t bp[NBUR][9];   // (scratch: per thread - decoders and the pipeline's stages run side by side)
-    for (int s = 0; s <= S; s++) best[s] = 1 << 29;
-    int ph = v0 % 125; int32_t cb[9];
-    bcosts(d, 0, ph, 1, best);
-    for (int b = 1; b < NBUR; b++) {
-        ph += 12; ph -= 125 & -(ph >= 125);
-        if (b == fb) ph = (ph + 14 * fc) % 125;                  // (a jump known beforehand: not a state's)
-        bcosts(d, b, ph, S + 1, cb);
-        int32_t m = 1 << 29; int mi = 0;                         // the best of the states below s
-        for (int s = 0; s <= S; s++) {
-            int32_t c = best[s]; int from = s;
-            if (m + LAM < c) { c = m + LAM; from = mi; }
-            if (best[s] < m) { m = best[s]; mi = s; }
-            nb[s] = c + cb[s]; bp[b][s] = (uint8_t)from;
-        }
-        memcpy(best, nb, sizeof(int32_t) * (size_t)(S + 1));
-    }
+    aaf_work_t *const w = aaf_work_get(); int32_t best[9]; uint8_t (*const bp)[9] = w->place;   // (scratch: per thread - decoders and the pipeline's stages run side by side)
+    const int ph = v0 % 125, bj = fb >= 1 && fb < NBUR ? fb : NBUR;
+    place_costs(d, ph, S, 0, bj, w->cst);
+    if (bj < NBUR) place_costs(d, (ph + 12 * bj + 14 * fc) % 125, S, bj, NBUR, w->cst);   // (a jump known beforehand: not a state's)
+    const int16_t (*const cst)[NBUR] = (const int16_t (*)[NBUR])w->cst;
+    if (S == 2) place_run(cst, 2, best, bp); else if (S == 1) place_run(cst, 1, best, bp); else if (S == 3) place_run(cst, 3, best, bp); else place_run(cst, S, best, bp);
     if (C >= 0 && C <= 8) for (int s = 0; s <= S; s++) if (s != C) best[s] += LAM_UC;
     int s = 0; for (int i = 1; i <= S; i++) if (best[i] < best[s]) s = i;
     const int send = s; int nj = 0; jump_t tmp[9];
@@ -876,6 +995,24 @@ HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *j
     *rest = C < 0 ? 0 : C - send; *cost = best[send];
     return nj;
 }
+// A unit's first phase as the stamps have it, v0, against its own signal (its evidence made): how many bins to
+// move it. One either way for the two clocks' drift, as the check of the whole unit does it. More only where the signal is
+// sure - a unit of the vertical interval, all at the sync's level, says nothing: its best phase is any - and another phase
+// fits far better with the stretches of both found: a stamp that is wrong after all.
+static int tl_confirm(aaf_t *d, int v0) {
+    jump_t j[16]; int r; int32_t c0, c1, c3[3];
+    cost3(d, 0, NBUR, v0, c3);
+    const int sh = c3[0] + 300 < c3[1] && c3[0] <= c3[2] ? -1 : c3[2] + 300 < c3[1] && c3[2] < c3[0] ? 1 : 0;
+    const int v2 = tl_acquire(d, NULL); int d2 = (v2 - v0 + 125) % 125; if (d2 > 62) d2 -= 125;
+    d->st.tl_acq++;
+    if (abs(d2) <= 2) return sh;
+    tl_place(d, v2, -1, -1, 0, j, &r, &c1);
+    if (c1 > -8000) return sh;
+    tl_place(d, (v0 + sh + 125) % 125, -1, -1, 0, j, &r, &c0);
+    if (c1 + 4 * LAM >= c0) return sh;
+    d->st.gap_moved++;
+    return d2;
+}
 // The same with more states and, start set, a stretch before the unit's first burst as well (*s0). For the two units
 // around one without a stamp (process_unit): their stretch is known together, and it is often a slot and more.
 // base: the states stand for base .. base + S steps (base > 0 with start: most of a large stretch lies at the unit
@@ -883,7 +1020,7 @@ HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *j
 #define PMAX 24
 static int tl_place2(const aaf_t *d, int v0, int base, int C, int exact, int start, int fb, int fc, jump_t *jmp, int *rest, int32_t *cost, int *s0) {
     const int S = C - base > PMAX ? PMAX : C - base;
-    int32_t best[PMAX + 1], nb[PMAX + 1], cb[PMAX + 1]; static __thread uint8_t bp[NBUR][PMAX + 1];
+    int32_t best[PMAX + 1], nb[PMAX + 1], cb[PMAX + 1]; _Static_assert(PMAX == 24, "aaf_work_t"); uint8_t (*const bp)[PMAX + 1] = aaf_work_get()->place2;
     int ph = (int)(((int64_t)v0 + 14 * (int64_t)base) % 125);
     bcosts(d, 0, ph, S + 1, cb);
     for (int s = 0; s <= S; s++) best[s] = base ? cb[s] + LAM : !s ? cb[0] : start ? cb[s] + LAM : 1 << 29;
@@ -915,15 +1052,46 @@ static int tl_place2(const aaf_t *d, int v0, int base, int C, int exact, int sta
     return nj;
 }
 // (two units on: un's stamp to n2's, the unit between having none)
-static int stamp_C2(const struct unit *un, const struct unit *n2) {
+// (AAF_JOIN: the AR9311's image delays a read by one or two steps at the same burst of every frame's unit - 5, 8 and 93 on the
+// bench -, and one step's evidence, some 150 a burst, is less than a single unit's noise: found 1 to 5 bursts off, each a dot
+// or two, half of all that were left. So the place found most often of late is taken, where this unit's evidence is not
+// clearly against it; and where a step's gain was too small to be found at all, it is asked for there.)
+#define HOME_D 8                        // bursts from it
+#define HOME_L 612                      // what the unit's evidence may be against it
+static int at_home(aaf_t *d, int idx, jump_t *jmp, int nj, int *rest) {
+    idx &= 1;
+    if (!nj && (*rest == 1 || *rest == 2) && d->hm_b[idx][*rest - 1]) {
+        const int c = *rest, h = d->hm_b[idx][c - 1]; int ph = (d->tl_v + 12 * h) % 125; int32_t g = 0, a, m;
+        for (int b = h; b < NBUR; b++) { bcosts(d, b, ph, 1, &a); bcosts(d, b, (ph + 14 * c) % 125, 1, &m); g += a - m; ph += 12; ph -= 125 & -(ph >= 125); }
+        if (g > 0) { jmp[0].b = h; jmp[0].c = c; *rest = 0; return 1; }
+        return 0;
+    }
+    int before = 0;
+    for (int i = 0; i < nj; before += jmp[i++].c) {
+        const int c = jmp[i].c, b0 = jmp[i].b; if (c < 1 || c > 2) continue;
+        float *const H = d->hm_h[idx][c - 1]; const int h = d->hm_b[idx][c - 1];
+        if (h && h != b0 && abs(h - b0) <= HOME_D && (!i || jmp[i - 1].b < h) && (i + 1 == nj || jmp[i + 1].b > h)) {
+            const int lo = h < b0 ? h : b0, hi = h < b0 ? b0 : h; int ph = (d->tl_v + 14 * before + 12 * lo) % 125; int32_t g = 0, a, m;
+            for (int b = lo; b < hi; b++) { bcosts(d, b, ph, 1, &a); bcosts(d, b, (ph + 14 * c) % 125, 1, &m); g += h < b0 ? m - a : a - m; ph += 12; ph -= 125 & -(ph >= 125); }
+            if (g < HOME_L) jmp[i].b = h;
+        }
+        H[b0] += 1; d->hm_n[idx][c - 1] += 1;                    // (the place found, not the one taken: a place that moved is seen)
+        if (d->hm_n[idx][c - 1] >= 128) { for (int b = 0; b < NBUR; b++) H[b] *= 0.5f; d->hm_n[idx][c - 1] *= 0.5f; }
+        int bm = 1; for (int b = 2; b < NBUR; b++) if (H[b] > H[bm]) bm = b;
+        float near = 0; for (int b = bm > 5 ? bm - 4 : 1; b <= bm + 4 && b < NBUR; b++) near += H[b];
+        d->hm_b[idx][c - 1] = d->hm_n[idx][c - 1] >= 16 && near > 0.5f * d->hm_n[idx][c - 1] ? bm : 0;
+    }
+    return nj;
+}
+static int stamp_C2(const aaf_t *d, const struct unit *un, const struct unit *n2) {
     if (un->r >= U || n2->r >= U) return NOSTAMP;
-    const int32_t nom = 24 * ((SLq[U - 1] - SLq[un->r]) + 4 + 2270 + SLq[n2->r]);
+    const int32_t nom = 24 * ((SLq[U - 1] - SLq[un->r]) + 4 + 2270 - (d->one ? 2 : 0) + SLq[n2->r]);
     const int32_t c = (int32_t)(n2->mc - un->mc) - nom;
     return (c & 1) || c < -16 || c >= 8000 ? NOSTAMP : c / 2;
 }
-static int stamp_C(const struct unit *un, const struct unit *nx) {
+static int stamp_C(const aaf_t *d, const struct unit *un, const struct unit *nx) {
     if (un->r >= U || nx->r >= U) return NOSTAMP;
-    const int32_t nom = 24 * ((SLq[U - 1] - SLq[un->r]) + 4 + SLq[nx->r]);
+    const int32_t nom = 24 * ((SLq[U - 1] - SLq[un->r]) + 4 - SEAM(d, un->idx) + SLq[nx->r]);
     const int32_t c = (int32_t)(nx->mc - un->mc) - nom;
     return (c & 1) || c < -16 || c >= 8000 ? NOSTAMP : c / 2;
 }
@@ -1168,11 +1336,11 @@ static inline float cshare(const aaf_t *d, int64_t a, int64_t b, float c, float 
     for (int i = 0; i < n; i++) k += p[i] >= lo && p[i] <= hi;
     return (float)k / (float)n;
 }
-static inline int strong_now(const aaf_t *d) { const int ant = d->st.share_b > 0.5; return d->rip_ok[ant] && d->rip[ant] < 0.05f && d->envm[ant] >= 4.0f; }   // (reads under 4 in size: the ripple figure is the last one from before)
-static inline int weak_now(const aaf_t *d) { if (d->wkc) return d->wn_on; const int ant = d->st.share_b > 0.5; return d->rip_ok[ant] && d->rip[ant] > 0.178f; }   // (under 12 dB C/N by the envelope; AAF_WKC: on under 12, off over 13 - wk_eval)
+static inline int strong_now(const aaf_t *d) { const int ant = (d->sp ? d->bi.share_b : d->st.share_b) > 0.5; return BI(rip_ok)[ant] && BI(rip)[ant] < 0.05f && BI(envm)[ant] >= 4.0f; }   // (reads under 4 in size: the ripple figure is the last one from before)
+static inline int weak_now(const aaf_t *d) { if (d->wkc) return BI(wn_on); const int ant = (d->sp ? d->bi.share_b : d->st.share_b) > 0.5; return BI(rip_ok)[ant] && BI(rip)[ant] > 0.178f; }   // (under 12 dB C/N by the envelope; AAF_WKC: on under 12, off over 13 - wk_eval)
 static inline float fmean(const aaf_t *d, int64_t a, int64_t b) { return d->foff - (float)ssum(slot(d, a), (int)(b - a)) / (float)(b - a); }
 static inline void fb_room(aaf_t *d, int need) {
-    const int kl = d->vlock && !d->wkv ? FB_KEEP : 3 * FB_KEEP;
+    const int kl = d->vlock && !BI(wkv) ? FB_KEEP : 3 * FB_KEEP;
     if (d->locked ? d->fb_n <= kl : d->fb_n + need <= (d->pf_live ? 2 * FB_N : FB_N)) return;
     int keep = d->locked ? kl : FB_N / 2;
     if (keep > d->fb_n) keep = d->fb_n;
@@ -1188,6 +1356,12 @@ static void slip_add(aaf_t *d, int64_t at, double dl) {
     if (d->au_on) d->aph += (uint32_t)(int64_t)llrint(dl * d->au_slot * 4294967296.0);
     d->sl[d->sl_i & 3].at = at; d->sl[d->sl_i & 3].d = dl; d->sl[d->sl_i & 3].ph = ph; d->sl_i++;
 }
+static void sp_shift(aaf_t *d, int sh);
+// (the first stage: the unit to come starts so many bins later than the slots' count says; split, the second takes it over with that unit)
+static void slip_front(aaf_t *d, double bins) { if (d->sp) sp_shift(d, (int)bins); else if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, bins / 168.0); }
+static void sp_begin(aaf_t *d);
+static void sp_sync(aaf_t *d);
+static void sp_unit(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int ant, int antn, int64_t pos0, int64_t pos0n, const jump_t *jmp, int nj);
 static double slip_at(const aaf_t *d, int64_t idx, uint32_t *ph) {
     double s = d->slip; uint32_t p = d->sph;
     for (int i = 0; i < 4; i++) if (d->sl[i].at > idx) { s -= d->sl[i].d; p -= d->sl[i].ph; }
@@ -1314,7 +1488,10 @@ static void lf_build(aaf_t *d) {
     // (U and V as sent: V is made smaller by cg_v / cg_u, so a turn of the subcarrier is a turn of (Cb, Cr / r))
     const double r = fabs((double)d->cg_v / (double)(fabsf(d->cg_u) > 1e-6f ? d->cg_u : -1e-6f)), w1 = d->kn_w1, w2 = d->kn_w2;
     const double c1 = d->kn_c1 / 32768.0, c2 = d->kn_c2 / 32768.0, a1 = 1 - c1, a2 = 1 - c1 - c2 > 0.02 ? 1 - c1 - c2 : 0.02;
-    for (int b = 0; b < 256; b++) {
+    // (The curve is smooth against a level's 0.02 MHz: every 4th level worked out, the three between on a line. Not with a
+    // gamma, whose levels are not evenly spaced.)
+    const int st = d->lut_on ? 1 : 4; double k0r = 0, k0i = 0;
+    for (int b = 0; b < 256 + st - 1; b += st) {
         double o = b;
         if (d->lut_on) { int lo = 0, hi = 255; while (lo < 255 && d->lut[lo + 1] <= b) lo++; while (hi > 0 && d->lut[hi - 1] >= b) hi--; o = 0.5 * (lo + hi); }
         const double v = 32.0 * o + 16.0, h1 = w1, h2 = w2 - c1 * (w2 - w1);    // (the knee undone: its two corners as drawn)
@@ -1328,14 +1505,22 @@ static void lf_build(aaf_t *d) {
         const double k2 = kr * kr + ki * ki;
         if (k2 > LF_GMAX * LF_GMAX) { const double s = LF_GMAX / sqrt(k2); kr *= s; ki *= s; }
         else if (k2 < 0.0625) { const double s = 0.25 / sqrt(k2 > 1e-12 ? k2 : 1e-12); kr *= s; ki *= s; }
-        d->lf_c[b] = (int16_t)lrint(4096.0 * kr); d->lf_s1[b] = (int16_t)lrint(4096.0 * ki / r); d->lf_s2[b] = (int16_t)lrint(4096.0 * ki * r);
+        for (int j = b ? b - st + 1 : 0; j <= b && j < 256; j++) {
+            const double w = (double)(b - j) / st, xr = 4096.0 * (kr + w * (k0r - kr)), xi = 4096.0 * (ki + w * (k0i - ki));
+            d->lf_c[j] = (int16_t)lrint(xr); d->lf_s1[j] = (int16_t)lrint(xi / r); d->lf_s2[j] = (int16_t)lrint(xi * r);
+        }
+        k0r = kr; k0i = ki;
     }
     d->lf_tb = d->lf_fblk; d->lf_tm = d->lf_mpl; d->lf_tfb = d->lf_fb; d->lf_tpal = d->pal; d->lf_builds++;
 }
 // A row's colour, the table's mean over each cell's four pixels divided out (around the colour's zero, ou / ov)
+// (One entry at the four pixels' mean level is quicker, but the dashes of a stretched read came out coloured a third more often.)
 static void lf_row(aaf_t *d, int row, uint8_t *pc, int ou, int ov) {
     if (!(d->lf_mpl > 0)) return;
-    if (fabsf(d->lf_fblk - d->lf_tb) > 0.03f || fabsf(d->lf_mpl - d->lf_tm) > 0.01f * d->lf_mpl || fabsf(d->lf_fb - d->lf_tfb) > 0.03f || d->lf_tpal != d->pal) lf_build(d);
+    // (The levels as read move by a few 10 kHz from line to line, and the table was made again for that many times a field.
+    // Now by the field's first row, and within it only where they have really moved.)
+    const float tol = row <= d->lf_row0 ? 1.0f : 5.0f; d->lf_row0 = row;
+    if (fabsf(d->lf_fblk - d->lf_tb) > 0.03f * tol || fabsf(d->lf_mpl - d->lf_tm) > 0.01f * tol * d->lf_mpl || fabsf(d->lf_fb - d->lf_tfb) > 0.03f * tol || d->lf_tpal != d->pal || !(d->lf_tm > 0)) lf_build(d);
     const uint8_t *y = d->field[row]; const int wq = d->lf_wq;
     if (wq <= 0) return;
     for (int i = 0; i < NC; i++) {
@@ -1566,6 +1751,35 @@ static void luma_up(const aaf_t *d, const uint8_t *h, uint8_t *o) {
     for (int i = 0; i < AAF_COLS / 2; i++) { const int t = (9 * (h[i] + h[i + 1]) - (h[i - 1] + h[i + 2]) + 8) >> 4; o[2 * i] = h[i]; o[2 * i + 1] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t); }
 }
 #define HBO 40
+// the slots of a unit's change: its two, or a hole's, all of the last rate. A field left out for the cores' sake is a hole
+// of some 450000 of them, 25 times a second: 64 slots at a time (one by one it took 11 % of an AR9311's core).
+static void hole_slots(aaf_t *d, int nxh, int16_t v) {
+    int16_t *restrict o = d->fb + d->fb_n; const int n = 2 + nxh; int i = 0;
+#ifdef AAF_NEON
+    const int16x8_t q = vdupq_n_s16(v); const int16x8x4_t q4 = {{q, q, q, q}};
+    for (; i + 64 <= n; i += 64) { vst1q_s16_x4(o + i, q4); vst1q_s16_x4(o + i + 32, q4); }
+#endif
+    for (; i < n; i++) o[i] = v;
+    d->fb_n += n;
+}
+// A hole of the stream just before its fill (nxh slots and the two every unit's change has); is any of a pixel's slots in one?
+static inline void hole_note(aaf_t *d, int nxh) {
+    if (nxh <= 8) return;
+    const int k = d->hol_k++ & 3; d->hol_lo[k] = d->fb_n0 + d->fb_n; d->hol_hi = d->hol_hi4[k] = d->hol_lo[k] + 2 + nxh;
+}
+// (does [a, b) touch one of the last holes?)
+static inline int hole_in(const aaf_t *d, double a, double b) { if (a >= (double)d->hol_hi) return 0; for (int k = 0; k < 4; k++) if (b > (double)d->hol_lo[k] && a < (double)d->hol_hi4[k]) return 1; return 0; }
+static inline int in_hole(const aaf_t *d, int64_t w) { for (int k = 0; k < 4; k++) if (w + NTL > d->hol_lo[k] && w < d->hol_hi4[k]) return 1; return 0; }
+// (does one of them have all of [a, b)?)
+static inline int hole_has(const aaf_t *d, double a, double b) { if (a >= (double)d->hol_hi) return 0; for (int k = 0; k < 4; k++) if (a >= (double)d->hol_lo[k] && b <= (double)d->hol_hi4[k]) return 1; return 0; }
+// (the first pixel from x on that may lie behind the hole x lies in, NTL + 16 slots early; bit for bit the same as asking each)
+static inline int hole_past(const aaf_t *d, int64_t w, int x) {
+    for (int k = 0; k < 4; k++) if (w + NTL > d->hol_lo[k] && w < d->hol_hi4[k]) {
+        const double u = ((double)d->hol_hi4[k] - NTL - 16 - d->ln_ta + d->slip) * (1.0 / PXS) - 0.5;
+        const int n = u > 4000.0 ? 4000 : u < 0 ? 0 : (int)u; if (n > x) x = n;
+    }
+    return x;
+}
 // columns c0 .. c1 - 1 of the line one by one, from the slots in time order (colour on: the even ones)
 HOT static void luma_fill(aaf_t *d, int c0, int c1) {
     uint8_t *row = d->field[d->ln_row], *hb = d->hb + HBO; const int64_t lo = d->fb_n0, hi = d->fb_n0 + d->fb_n; const int hr = d->ln_hr;
@@ -1576,6 +1790,7 @@ HOT static void luma_fill(aaf_t *d, int c0, int c1) {
         const int64_t Q = (int64_t)floor(64.0 * tc + 0.5) - 645;         // = 64 w + 9 k - 64 LS0[j], k = 8 j + ph (645 = 64 (9 + PC0))
         const int k = (int)(((Q & 63) * 57) & 63), j = k >> 3; const int64_t w = (Q - 9 * k) / 64 + LS0[j];
         if (w < lo || w + NTL > hi) continue;
+        if (d->hol_hi > w && in_hole(d, w)) { const int n = hole_past(d, w, x); if (n > x + 1) x += (n - x - 1) & ~hr; continue; }   // (in a hole of the stream: the field before stays)
         const uint8_t v = pix_c(d, slot(d, w), d->lco[k & 7][j]);
         if (hr) hb[x >> 1] = v; else row[x] = v;
     }
@@ -1682,8 +1897,10 @@ static void cout_c(aaf_t *d, const int16_t *Uv, const int16_t *Vv, int w1, int16
     memcpy(d->uh, Uv, 16); memcpy(d->vh, Vv, 16);
 }
 #ifdef AAF_NEON
-INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo, int32_t *Eo) {
-    const int16x8_t kx0 = vld1q_s16(d->kx[0]), kx1 = vld1q_s16(d->kx[1]), kx2 = vld1q_s16(d->kx[2]), kz0 = vld1q_s16(d->kz[0]), kz1 = vld1q_s16(d->kz[1]), kz2 = vld1q_s16(d->kz[2]);
+typedef struct { int16x8_t kx0, kx1, kx2, kz0, kz1, kz2, sh, kv; } cellk_t;
+#define CELLK(d) {vld1q_s16((d)->kx[0]), vld1q_s16((d)->kx[1]), vld1q_s16((d)->kx[2]), vld1q_s16((d)->kz[0]), vld1q_s16((d)->kz[1]), vld1q_s16((d)->kz[2]), vdupq_n_s16((d)->ln_csh), vdupq_n_s16((d)->ln_kv)}
+static inline __attribute__((always_inline)) void cells_v(const cellk_t *K, const int16_t (*C)[8], const int16_t (*Pv)[8], int16x8_t c, int16x8_t s, int16x8_t *Uo, int16x8_t *Vo, int32_t *Eo) {
+    const int16x8_t kx0 = K->kx0, kx1 = K->kx1, kx2 = K->kx2, kz0 = K->kz0, kz1 = K->kz1, kz2 = K->kz2, sh = K->sh;
     int16x8_t X[4], Z[4];
 #define CR0(r, pa, pb, pl, ca, cb, cl) { const int16x8_t c = vld1q_s16(C[r]), p = vextq_s16(vld1q_s16(Pv[r]), c, 7); \
     X[r] = vqrdmulhq_laneq_s16(p, pa, pl); Z[r] = vqrdmulhq_laneq_s16(p, pb, pl); X[2 + r] = vqrdmulhq_laneq_s16(c, ca, cl); Z[2 + r] = vqrdmulhq_laneq_s16(c, cb, cl); }
@@ -1693,10 +1910,9 @@ INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8
     CR(5, kx0, kz0, 5, kx1, kz1, 6) CR(6, kx0, kz0, 6, kx1, kz1, 7) CR(7, kx0, kz0, 7, kx2, kz2, 0) CR(8, kx1, kz1, 0, kx2, kz2, 1)
 #undef CR
 #undef CR0
-    const int16x8_t sh = vdupq_n_s16(d->ln_csh), c = vld1q_s16(rc), s = vld1q_s16(rs);
     const int16x8_t Xs = vqshlq_s16(vqaddq_s16(vqaddq_s16(X[0], X[1]), vqaddq_s16(X[2], X[3])), sh), Zs = vqshlq_s16(vqaddq_s16(vqaddq_s16(Z[0], Z[1]), vqaddq_s16(Z[2], Z[3])), sh);
-    vst1q_s16(Uo, vqaddq_s16(vqdmulhq_s16(Xs, c), vqdmulhq_s16(Zs, s)));
-    vst1q_s16(Vo, vqdmulhq_s16(vqsubq_s16(vqdmulhq_s16(Zs, c), vqdmulhq_s16(Xs, s)), vdupq_n_s16(d->ln_kv)));
+    *Uo = vqaddq_s16(vqdmulhq_s16(Xs, c), vqdmulhq_s16(Zs, s));
+    *Vo = vqdmulhq_s16(vqsubq_s16(vqdmulhq_s16(Zs, c), vqdmulhq_s16(Xs, s)), K->kv);
     if (Eo) {                                                         // (the bursts' band energy, for the colour gate)
         const int16x8_t c0 = vld1q_s16(C[0]), c1 = vld1q_s16(C[1]), c2 = vld1q_s16(C[2]), c3 = vld1q_s16(C[3]), c4 = vld1q_s16(C[4]), c5 = vld1q_s16(C[5]), c6 = vld1q_s16(C[6]), c7 = vld1q_s16(C[7]), c8 = vld1q_s16(C[8]);
         const int16x8_t p5 = vextq_s16(vld1q_s16(Pv[5]), c5, 7), p6 = vextq_s16(vld1q_s16(Pv[6]), c6, 7), p7 = vextq_s16(vld1q_s16(Pv[7]), c7, 7), p8 = vextq_s16(vld1q_s16(Pv[8]), c8, 7);
@@ -1708,6 +1924,9 @@ INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8
 #undef CE0
         vst1q_s32(Eo, el); vst1q_s32(Eo + 4, eh);
     }
+}
+INL void cells_neon(const aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], const int16_t *rc, const int16_t *rs, int16_t *Uo, int16_t *Vo, int32_t *Eo) {
+    const cellk_t K = CELLK(d); int16x8_t u, v; cells_v(&K, C, Pv, vld1q_s16(rc), vld1q_s16(rs), &u, &v, Eo); vst1q_s16(Uo, u); vst1q_s16(Vo, v);
 }
 INL void rot_neon(const aaf_t *d, int cg, int sg, int16_t *rc, int16_t *rs) {
     const int16x8_t cm = vld1q_s16(d->cmv), sm = vld1q_s16(d->smv), vc = vdupq_n_s16((int16_t)cg), vs = vdupq_n_s16((int16_t)sg);
@@ -1723,6 +1942,19 @@ INL void cout_neon(aaf_t *d, const int16_t *Uv, const int16_t *Vv, int w1, int16
     const int16x8_t u1 = vqaddq_s16(up, vqrdmulhq_s16(du, wa)), u2 = vqaddq_s16(up, vqrdmulhq_s16(du, wb)), v1 = vqaddq_s16(vp, vqrdmulhq_s16(dv, wa)), v2 = vqaddq_s16(vp, vqrdmulhq_s16(dv, wb));
     vst1q_s16(ou, vzip1q_s16(u1, u2)); vst1q_s16(ou + 8, vzip2q_s16(u1, u2)); vst1q_s16(ov, vzip1q_s16(v1, v2)); vst1q_s16(ov + 8, vzip2q_s16(v1, v2));
     vst1q_s16(d->uh, u); vst1q_s16(d->vh, v);
+}
+// n groups in a row (rstep_neon, cells_neon, cout_neon each), what goes from one to the next kept in registers
+static inline __attribute__((always_inline)) void chroma_run(aaf_t *d, const int16_t (*F)[9][8], int n, int16_t *ou, int16_t *ov, int32_t *oe) {
+    const cellk_t K = CELLK(d); const int16x8_t vc = vdupq_n_s16(d->c72), vs = vdupq_n_s16(d->s72), wa = vdupq_n_s16((int16_t)d->ln_cw1), wb = vdupq_n_s16((int16_t)(d->ln_cw1 + 16384));
+    int16x8_t c = vld1q_s16(d->ln_rc), s = vld1q_s16(d->ln_rs), u0 = vld1q_s16(d->uh), v0 = vld1q_s16(d->vh);
+    for (int i = 0; i < n; i++, ou += 16, ov += 16) {
+        const int16x8_t c1 = vqsubq_s16(vqrdmulhq_s16(c, vc), vqrdmulhq_s16(s, vs)); s = vqaddq_s16(vqrdmulhq_s16(s, vc), vqrdmulhq_s16(c, vs)); c = c1;
+        int16x8_t u, v; cells_v(&K, F[i], F[i - 1], c, s, &u, &v, oe ? oe + 8 * i : NULL);
+        const int16x8_t up = vextq_s16(u0, u, 7), vp = vextq_s16(v0, v, 7), du = vqsubq_s16(u, up), dv = vqsubq_s16(v, vp); u0 = u; v0 = v;
+        const int16x8x2_t a = {{vqaddq_s16(up, vqrdmulhq_s16(du, wa)), vqaddq_s16(up, vqrdmulhq_s16(du, wb))}}, b = {{vqaddq_s16(vp, vqrdmulhq_s16(dv, wa)), vqaddq_s16(vp, vqrdmulhq_s16(dv, wb))}};
+        vst2q_s16(ou, a); vst2q_s16(ov, b);
+    }
+    vst1q_s16(d->ln_rc, c); vst1q_s16(d->ln_rs, s); vst1q_s16(d->uh, u0); vst1q_s16(d->vh, v0);
 }
 #endif
 // The group's cells and the line's colour samples between them. tg: the group's first slot, Sg / sphg: the slip
@@ -1809,7 +2041,7 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     // (a burst in the slots a gap between units was filled with - the line 2 / 4 before, between slots: its amplitude
     // 0.75, its phase off - is no burst: 79 - 89 % of the bursts there were 10 times the noise of the rest, and the loop
     // took them; p13 kind B, burst noise 0.084 against mode 59's 0.034, 2026-12-16)
-    int gfb = 0; { const int64_t b0 = n0 + d->boff, b1 = b0 + 36; for (int i = 0; i < 4; i++) gfb |= b0 < d->gf_hi[i] && b1 > d->gf_lo[i]; }
+    int gfb = 0; { const int64_t b0 = n0 + d->boff, b1 = b0 + 36; for (int i = 0; i < 4; i++) gfb |= b0 < d->gf_hi[i] && b1 > d->gf_lo[i]; if (d->hol_hi > 0 && hole_in(d, (double)b0, (double)b1)) gfb = 1; }
     if (gfb) d->st.pf_gap_bursts++;
     int cu = -1, cw = 0; if (d->ca_n) cu = ca_unit(d, n0 + d->boff, &cw);   // (the pair stream: the unit the line lies in)
     if (d->cgate && picline && am > 0.05f * d->g && !gfb) {
@@ -1893,7 +2125,7 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
         { const float wl = sh <= d->lf_n0 ? 1.0f : sh >= d->lf_n1 ? 0.0f : (d->lf_n1 - sh) / (d->lf_n1 - d->lf_n0); d->lf_wq = (int)(32767.0f * (wl < w ? wl : w)); }
         // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
         const float ku = fabsf(d->cg_u) > 1e-3f ? amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
-        const float glo = d->cg_l[!d->cg_wkf], ghi = d->cg_h[!d->cg_wkf];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
+        const float glo = d->cg_l[!BI(cg_wkf)], ghi = d->cg_h[!BI(cg_wkf)];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
         d->cg_rlo = kl > 0 && ghi > glo ? glo / kl : 0; d->cg_kg = ghi > glo ? kl / (ghi - glo) : 0;
         d->ln_gw = ghi > glo && kl > 0 ? (int)(32767.0f * w) : 0; d->ce_ok[d->ln_cur] = d->ln_gw != 0;
     }
@@ -1952,6 +2184,13 @@ HOT static void cgate_row(aaf_t *d, const int16_t *a, const int16_t *b, const in
         for (int k = 0; k < 4; k++) { tu[i + k] = qrdmulh(hu[k], q); tv[i + k] = qrdmulh(hv[k], q); }
     }
 }
+// Colour below the noise goes out as none. only that: T was taken off every colour, a strong one too, and a weak signal's
+// picture was pale (PAL at 9 dB C/N: 69 % of its saturation). From three times T on a colour is left as it is.
+static inline int cfirm(int s, int T) { return s > T ? s - T : s < -T ? s + T : 0; }
+#ifdef AAF_NEON
+INL int16x8_t cfirm_v(int16x8_t s, int16x8_t T) { return vsubq_s16(s, vmaxq_s16(vminq_s16(s, T), vnegq_s16(T)));
+}
+#endif
 HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp, int ka, int kb) {   // (kp: cells whose running mean stays as it was, all in ka .. kb - gap_row; NULL none)
     const int16_t *a = d->cu[d->ln_cur] + CM, *b = d->cu[d->ln_cur ^ 1] + CM, *c = d->cv[d->ln_cur] + CM, *e = d->cv[d->ln_cur ^ 1] + CM;
     if (!have_prev) { b = a; e = c; }
@@ -1980,7 +2219,7 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp,
     }
     else if (!d->ref && !fresh) {
         const int16x8_t c20 = vdupq_n_s16((int16_t)th1), c56 = vdupq_n_s16((int16_t)th2), m1 = vdupq_n_s16(-1), capv = vdupq_n_s16((int16_t)cap);
-        const int16x8_t tv = vdupq_n_s16((int16_t)T64), ntv = vdupq_n_s16((int16_t)-T64), ouv = vdupq_n_s16((int16_t)ou), ovv = vdupq_n_s16((int16_t)ov);
+        const int16x8_t tv = vdupq_n_s16((int16_t)T64), ouv = vdupq_n_s16((int16_t)(ou * 64)), ovv = vdupq_n_s16((int16_t)(ov * 64));
         int32x4_t acc = vdupq_n_s32(0);
         int16x8_t u1 = vhaddq_s16(vld1q_s16(a), vld1q_s16(b)), v1 = vhaddq_s16(vld1q_s16(c), vld1q_s16(e));    // (cells i .. i + 7; the ones before; the ones after)
         int16x8_t u0 = vdupq_laneq_s16(u1, 0), v0 = vdupq_laneq_s16(v1, 0);
@@ -1994,9 +2233,9 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp,
             s0 = vqaddq_s16(s0, vrshlq_s16(du, nsh)); s1 = vqaddq_s16(s1, vrshlq_s16(dv, nsh));
             vst1q_s16(su + i, s0); vst1q_s16(sv + i, s1);
             acc = vpadalq_s16(acc, vminq_s16(ch, capv));
-            s0 = vsubq_s16(s0, vmaxq_s16(vminq_s16(s0, tv), ntv)); s1 = vsubq_s16(s1, vmaxq_s16(vminq_s16(s1, tv), ntv));   // (colour below the noise: towards none by T64)
-            const uint8x8_t ub = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s0, 6), ouv)), vb = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s1, 6), ovv));
-            const uint16x8_t pp = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(ub, vb), vzip2_u8(ub, vb)));
+            s0 = cfirm_v(s0, tv); s1 = cfirm_v(s1, tv);   // (colour below the noise: none)
+            const uint8x8_t ub = vqrshrun_n_s16(vqaddq_s16(s0, ouv), 6), vb = vqrshrun_n_s16(vqaddq_s16(s1, ovv), 6);
+            const uint16x8_t pp = vreinterpretq_u16_u8(vzip1q_u8(vcombine_u8(ub, ub), vcombine_u8(vb, vb)));
             vst1q_u8(pc + 4 * i, vreinterpretq_u8_u16(vzip1q_u16(pp, pp))); vst1q_u8(pc + 4 * i + 16, vreinterpretq_u8_u16(vzip2q_u16(pp, pp)));
         }
         nsum = vaddvq_s32(acc);
@@ -2011,14 +2250,14 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp,
         if (fresh) { su[i] = (int16_t)hu; sv[i] = (int16_t)hv; }
         else { su[i] = sat16(su[i] + ((du + (1 << (sh - 1))) >> sh)); sv[i] = sat16(sv[i] + ((dv + (1 << (sh - 1))) >> sh)); }
         nsum += ch < cap ? ch : cap;
-        const int cu_ = su[i] - (su[i] > T64 ? T64 : su[i] < -T64 ? -T64 : su[i]), cv_ = sv[i] - (sv[i] > T64 ? T64 : sv[i] < -T64 ? -T64 : sv[i]);
+        const int cu_ = cfirm(su[i], T64), cv_ = cfirm(sv[i], T64);
         int u = ((cu_ + 32) >> 6) + ou, v = ((cv_ + 32) >> 6) + ov;
         u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
     }
     if (kp && !fresh) for (i = ka; i <= kb; i++) if (kp[i]) {       // (a gap's fill taken from the field before: its colour the fields before's, the running mean not moved)
         su[i] = ksu[i]; sv[i] = ksv[i];
-        const int cu_ = su[i] - (su[i] > T64 ? T64 : su[i] < -T64 ? -T64 : su[i]), cv_ = sv[i] - (sv[i] > T64 ? T64 : sv[i] < -T64 ? -T64 : sv[i]);
+        const int cu_ = cfirm(su[i], T64), cv_ = cfirm(sv[i], T64);
         int u = ((cu_ + 32) >> 6) + ou, v = ((cv_ + 32) >> 6) + ov;
         u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
@@ -2029,6 +2268,7 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp,
 
 // ---------------------------------------------------------------- tracker
 static void held_fill(aaf_t *d, int below);
+static int hole_span(aaf_t *d, int row);
 // A told LO move (aaf_lo_shift: the receiver's carrier placement moves the LO by a direct write in the vertical blanking):
 // the levels, the re-levelling's candidates and the sync window move by the step where the samples show it - the first
 // of two lines in a row whose own sync tip (its slots' mean, read where the line lock puts the pulse, found or not) lies
@@ -2061,12 +2301,19 @@ void aaf_lo_shift(aaf_t *d, double mhz, int field_line) {
     d->sh_m = (float)MHZ(mhz); d->sh_s0 = d->S; d->sh_wait = 0; d->sh_n = 0;
     d->sh_on = d->sh_m != 0;
 }
+// (how much of the field about to be handed out is the one before's, its lines in holes of the stream)
+static void field_holes(aaf_t *d) {
+    d->hol_pct = d->all_rows ? 100 * d->hol_rows / d->all_rows : 0; d->hol_rows = d->all_rows = 0;
+    if (d->hol_pct < AAF_STALE_PCT) __atomic_add_fetch(&d->fresh_fields, 1, __ATOMIC_RELAXED);
+}
+int aaf_field_holes(const aaf_t *d) { return d->hol_pct; }
+uint64_t aaf_fresh_fields(const aaf_t *d) { return __atomic_load_n(&d->fresh_fields, __ATOMIC_RELAXED); }
 static void finish_field(aaf_t *d) {
     if (d->hr_n) held_fill(d, -1);                               // (kept rows down to the field's end)
     d->em_row = -1;
     int lines = d->field_line;
     if (lines > 200) {
-        d->fields++; d->st.fields = d->fields;
+        d->fields++; d->st.fields = d->fields; field_holes(d);
         if (lines > AAF_MAX_FIELD_LINES) lines = AAF_MAX_FIELD_LINES;
         PM(11);
         d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;     // (for the field callback: the reception log)
@@ -2098,7 +2345,7 @@ static void field_early(aaf_t *d) {
     const int pal = nosig ? d->ns_pal : d->pal, base = pal ? 312 : 262, tog = nosig ? d->ns_tog : d->toggle;
     if (d->hr_n) held_fill(d, -1);
     d->em_row = -1;
-    d->fields++; d->st.fields = d->fields; d->st.early_fields++;
+    d->fields++; d->st.fields = d->fields; d->st.early_fields++; field_holes(d);
     if (nosig) d->st.nosig_fields++;
     d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;
     if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], nosig ? base : base + tog, pal, nosig ? d->ns_L / US : d->avg_line_us, tog, d->fields);
@@ -2115,9 +2362,9 @@ static void field_early(aaf_t *d) {
 // A field keeps the stage it began with, or a higher one: no bands. Min, max and halving sums of bytes, the same in C
 // and in NEON.
 static inline uint8_t wk_m3(uint8_t a, uint8_t b, uint8_t c) { const uint8_t lo = a < b ? a : b, hi = a < b ? b : a, m = hi < c ? hi : c; return lo > m ? lo : m; }
-static void weak_row(aaf_t *d, int row) {
-    if (row == 0 || row != d->wk_row + 1) { d->wk_st = d->wk_want; d->wk_n = 0; } else if (d->wk_want > d->wk_st) d->wk_st = d->wk_want;
-    d->wk_row = row;
+static void weak_row(aaf_t *d, int row, int least) {                // (least: at least this stage, for this row alone)
+    if (row == 0 || row != d->wk_row + 1) { d->wk_st = BI(wk_want); d->wk_n = 0; } else if (BI(wk_want) > d->wk_st) d->wk_st = BI(wk_want);
+    d->wk_row = row; const int st0 = d->wk_st; if (least > st0) d->wk_st = least;
     if (!d->wk_st) { d->wk_n = 0; return; }
     uint8_t *y = d->field[row], src[AAF_COLS + 36], v[AAF_COLS + 34], *th = d->wk_hm[(d->wk_h + 1) % 3];
     memcpy(src + 2, y, AAF_COLS); src[0] = src[1] = y[0]; memset(src + 2 + AAF_COLS, y[AAF_COLS - 1], 34);
@@ -2182,6 +2429,7 @@ static void weak_row(aaf_t *d, int row) {
     }
     if (d->wkc == 2 && d->wk_thb) { memcpy(d->wk_thb[d->wk_tog][row], th, AAF_COLS); d->wk_thn[d->wk_tog][row] = d->fields + 1; }
     d->wk_h = (d->wk_h + 1) % 3; if (d->wk_n < 2) d->wk_n++;
+    d->wk_st = st0;
 }
 // the line that was being drawn is over: what its groups left open, the picture curve, the row's colour
 // Noise reduction over time (the menu's "Noise reduction"), the classic decoder's rule and table
@@ -2249,14 +2497,20 @@ HOT static void nr_row(aaf_t *d, int row) {
 // Taking the field before's whole row instead showed in motion as bands of rows moved sideways. A run longer than
 // HF_MAX rows (the picture gone) keeps the field before's in its columns. Colour: a row pair with such a row takes the
 // pairs' around the run. The rows go to the application (lcb) just before the row below them: in order, a few lines late.
+// (a row whose picture is gone may stay as the field before left it, but only until its last good line is keep_n
+// fields old (40 ms PAL, 33 ms NTSC): a short fade then shows no band of noise, and no band of old picture stands longer than
+// that. By the clock, not by counting: where the P1 leaves every second field out, 40 ms are 40 ms.)
+static inline int keep_row(const aaf_t *d, int row, double now) { return d->keep_n > 0 && now - d->row_at[row] < (d->keep_n + 0.25) * (d->pal ? 312.5 * 64.0 : 262.5 * 63.5555556) * US; }
+static void keep_none(aaf_t *d) { for (int r = 0; r < AAF_MAX_FIELD_LINES; r++) d->row_at[r] = -1e18; }
 #define HF_MAX 12                        // (the longest run of such rows made again)
+#define HOLE_LINES 10.0                  // (the longest hole whose rows are made again, hole_span)
 #define HM 10                            // (columns either side of a fade's stretch: the luma filter's reach, the demodulator's edge)
 // (line_begin, after ln_ta: the columns of this line in a fade; 0 when none of its picture is)
 static int held_span(aaf_t *d, int row) {
     const double ta = d->ln_ta, tb = ta + AAF_COLS * PXS;
     double a = 1e300, b = -1e300;
-    if (d->fd_s1 > d->fd_s0 && d->fd_s0 < tb && d->fd_s1 > ta) { if (d->fd_s0 < a) a = d->fd_s0; if (d->fd_s1 > b) b = d->fd_s1; }
-    if (d->fd_q1 > d->fd_q0 && d->fd_q0 < tb && d->fd_q1 > ta) { if (d->fd_q0 < a) a = d->fd_q0; if (d->fd_q1 > b) b = d->fd_q1; }
+    if (BI(fd_s1) > BI(fd_s0) && BI(fd_s0) < tb && BI(fd_s1) > ta) { if (BI(fd_s0) < a) a = BI(fd_s0); if (BI(fd_s1) > b) b = BI(fd_s1); }
+    if (BI(fd_q1) > BI(fd_q0) && BI(fd_q0) < tb && BI(fd_q1) > ta) { if (BI(fd_q0) < a) a = BI(fd_q0); if (BI(fd_q1) > b) b = BI(fd_q1); }
     if (b < a) return 0;
     int x0 = (int)floor((a - ta) / PXS) - HM, x1 = (int)ceil((b - ta) / PXS) + HM;
     x0 = x0 < 0 ? 0 : x0; x1 = x1 > AAF_COLS ? AAF_COLS : x1;
@@ -2264,11 +2518,34 @@ static int held_span(aaf_t *d, int row) {
     d->hx0[row] = (int16_t)x0; d->hx1[row] = (int16_t)x1;
     return 1;
 }
+// (a short hole of the stream, one or two of the radio's frames gone, 4 to 9 lines: its rows are made again as a
+// fade's are, at the line's end. Kept as the field before left them they were a stripe each wherever the picture moved,
+// four lines of a picture 20 or 40 ms old; a tester's P1: 5 % of the frames gone, one at a time, some 10 stripes a
+// picture. In the hole the row still holds the field before's pixels, luma_fill left them. Not for longer ones: what
+// aa_late.h leaves out is a whole field and has to stay.)
+static int hole_span(aaf_t *d, int row) {
+    if (d->no_hole_fill) return 0;
+    const double ta = d->ln_ta - d->slip, tb = ta + PXS * AAF_COLS + NTL;
+    int x0 = AAF_COLS, x1 = 0;
+    for (int k = 0; k < 4; k++) {
+        if (tb <= (double)d->hol_lo[k] || ta >= (double)d->hol_hi4[k]) continue;
+        if ((double)(d->hol_hi4[k] - d->hol_lo[k]) > HOLE_LINES * d->L) return 0;
+        const int a = (int)floor(((double)d->hol_lo[k] - ta) / PXS) - HM - NTL, b = (int)ceil(((double)d->hol_hi4[k] - ta) / PXS) + HM;
+        if (a < x0) x0 = a;
+        if (b > x1) x1 = b;
+    }
+    x0 = x0 < 0 ? 0 : x0; x1 = x1 > AAF_COLS ? AAF_COLS : x1;
+    if (x1 <= x0) return 0;
+    d->hx0[row] = (int16_t)x0; d->hx1[row] = (int16_t)x1;
+    memcpy(d->pvh[row] + x0, d->field[row] + x0, (size_t)(x1 - x0));
+    return 1;
+}
 // below: the row under the run (drawn, this field's), or -1 (the run reached the field's end, or what came after it
 // was not drawn): then the row above alone; neither: the field before's.
 static void held_fill(aaf_t *d, int below) {
     const int lo = d->hr_lo, n = d->hr_n, up = d->hr_up && lo >= 1 ? lo - 1 : -1;
     d->hr_n = 0;
+    const int hole = d->hr_hole; d->hr_hole = 0;
     if (n <= 0) return;
     const int fill = n <= HF_MAX && (up >= 0 || below >= 0);
     const uint8_t *A = d->field[up >= 0 ? up : below >= 0 ? below : lo], *B = d->field[below >= 0 ? below : up >= 0 ? up : lo];
@@ -2282,6 +2559,7 @@ static void held_fill(aaf_t *d, int below) {
     uint8_t mv[AAF_COLS] AL16;
     int x0 = AAF_COLS, x1 = 0;
     for (int k = 0; k < n; k++) { if (d->hx0[lo + k] < x0) x0 = d->hx0[lo + k]; if (d->hx1[lo + k] > x1) x1 = d->hx1[lo + k]; }
+    if (hole) { x0 = 0; x1 = AAF_COLS; }                         // (the colour's are asked for over the whole row)
     if (fill && below >= 0 && x1 > x0) {
         uint8_t ch[AAF_COLS] AL16, c3[AAF_COLS] AL16;
         const int c0 = x0 - 2 < 0 ? 0 : x0 - 2, c1 = x1 + 2 > AAF_COLS ? AAF_COLS : x1 + 2;
@@ -2296,7 +2574,9 @@ static void held_fill(aaf_t *d, int below) {
     for (int k = 0; k < n; k++) {
         const int r = lo + k, rx0 = d->hx0[r], rx1 = d->hx1[r], w = up < 0 ? 256 : below < 0 ? 0 : (256 * (k + 1) + (n + 1) / 2) / (n + 1);
         uint8_t *D = d->field[r]; const uint8_t *P = d->pvh[r];
-        if (!fill && (d->fluid & 4)) {
+        if (!fill && hole) memcpy(D + rx0, P + rx0, (size_t)(rx1 - rx0));                                   // (too long a run with a hole in it stays the field before's)
+        else if (!fill && (d->fluid & 4) && keep_row(d, r, d->ln_ta)) { memcpy(D + rx0, P + rx0, (size_t)(rx1 - rx0)); d->st.kept_rows++; }   // (for two fields at most)
+        else if (!fill && (d->fluid & 4)) {
             // (AAF_FLUID: a run too long to make again - the picture gone over more than HF_MAX rows - shows its line as
             // received, the noise of the fade, and no colour; the field before's columns there were a band of old
             // picture, held for as long as the fade lasted, up to the Fade hold's time: on fading signals the hybrid
@@ -2315,10 +2595,15 @@ static void held_fill(aaf_t *d, int below) {
         }
         if (fill && !(r & 1) && CA) {
             uint8_t *C = d->fieldc[r];
-            if (cu < 0 || cb < 0) memcpy(C, cu >= 0 ? CA : CB, AAF_COLS);
+            if (hole) {                                          // (still: the field before's, as the pixels)
+                for (int x = 0; x < AAF_COLS; x++) {
+                    const int m = cu < 0 ? CB[x] : cb < 0 ? CA[x] : (CA[x] * (256 - w) + CB[x] * w + 128) >> 8, al = mv[x];
+                    C[x] = (uint8_t)((C[x] * (16 - al) + m * al + 8) >> 4);
+                }
+            } else if (cu < 0 || cb < 0) memcpy(C, cu >= 0 ? CA : CB, AAF_COLS);
             else for (int x = 0; x < AAF_COLS; x++) C[x] = (uint8_t)((CA[x] * (256 - w) + CB[x] * w + 128) >> 8);
         }
-        if (fill) d->st.held_filled++;
+        if (fill) { d->st.held_filled++; d->row_at[r] = d->ln_ta; }
         d->st.held_px += (uint64_t)(rx1 - rx0);
     }
     d->em_row = lo + n - 1;
@@ -2431,8 +2716,20 @@ HOT static void line_end(aaf_t *d) {
     if (!d->ln_on) return;
     d->ln_on = 0;
     const int row = d->ln_row, use = d->ln_cuse, have_prev = d->cprev_ok && d->cprev_line + 1 == d->ln_sl;
-    d->cprev_ok = use; d->cprev_line = d->ln_sl;
+    // (a hole of the stream in the line, its burst or its picture. Its pixels stay the field before's (luma_fill), so
+    // does its colour: made from the hole it was orange, pink or pale, line by line another.)
+    const int inh = d->hol_hi > 0 && hole_in(d, d->ln_ta - d->slip - 100.0, d->ln_ta - d->slip + PXS * AAF_COLS + NTL);
+    d->cprev_ok = use && !inh; d->cprev_line = d->ln_sl; d->hol_rows += inh; d->all_rows++;
     if (!d->ln_emit) return;
+    // (All of it in a hole: the row stays the field before's as it is, nothing to make. On the P1 such lines cost as much as
+    // received ones - the more was lost, the less time there was for the rest.)
+    const int again = inh && !d->ln_dmg && hole_span(d, row);
+    if (inh && !again && !d->ln_dmg && !d->hr_n && hole_has(d, d->ln_ta - d->slip, d->ln_ta - d->slip + PXS * AAF_COLS + NTL)) {
+        if (!(row & 1)) d->gr_kn = 0;
+        d->gr_mbf = 0; d->em_row = row;
+        if (d->lcb && !d->sp) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);   // (on two cores the application copies whole fields and has this row: not made again)
+        return;
+    }
     PM(5);
     if (d->ln_hr) {
         uint8_t *hb = d->hb + HBO;
@@ -2441,12 +2738,15 @@ HOT static void line_end(aaf_t *d) {
     } else if (d->ln_col < AAF_COLS) luma_fill(d, d->ln_col, AAF_COLS);
     if (d->lut_on) { uint8_t *p = d->field[row]; for (int x = 0; x < AAF_COLS; x++) p[x] = d->lut[p[x]]; }
     if (d->gr_y && d->pf_live) gap_row(d, row);
-    if (d->wk_want | d->wk_st) weak_row(d, row);
-    d->nr_str = d->nr_wk;                                        // (a picture's row; the rows without one, nosig_row, keep the plain table: snow stays snow)
+    const double wa = d->ln_ta, wb = wa + AAF_COLS * PXS;
+    const int dip = d->wk_mode && ((wa < BI(wf_s1) && wb > BI(wf_s0)) || (wa < BI(wf_q1) && wb > BI(wf_q0)));   // (a short weak stretch in it)
+    if (BI(wk_want) | d->wk_st | dip) weak_row(d, row, dip);
+    d->nr_str = BI(nr_wk) | dip;                                        // (a picture's row; the rows without one, nosig_row, keep the plain table: snow stays snow)
     if (d->nr_on) nr_row(d, row);
     // (a row whose line ran into a fade: its colour stays the field before's until held_fill)
-    if (!(row & 1) && !d->ln_dmg) { if (use) chroma_pack(d, row, have_prev, d->gr_kn ? d->gr_kc : NULL, d->gr_ka, d->gr_kb); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
+    if (!(row & 1) && !d->ln_dmg && !inh) { if (use) chroma_pack(d, row, have_prev, d->gr_kn ? d->gr_kc : NULL, d->gr_ka, d->gr_kb); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
     if (!(row & 1) && d->gr_kn) { memset(d->gr_kc + d->gr_ka, 0, (size_t)(d->gr_kb - d->gr_ka + 1)); d->gr_kn = 0; }   // (the pair stream's gap rows: the row pair's colour cells done)
+    if (again) { d->ln_dmg = 1; d->hr_hole = 1; }
     if (d->ln_dmg) {                                             // (a run of such rows: held_fill when the row below it is drawn)
         if (d->hr_n && row == d->hr_lo + d->hr_n) d->hr_n++;
         else { if (d->hr_n) held_fill(d, -1); d->hr_lo = row; d->hr_n = 1; d->hr_up = d->em_row == row - 1; }
@@ -2454,13 +2754,13 @@ HOT static void line_end(aaf_t *d) {
         return;
     }
     if (d->hr_n && row == d->hr_lo + d->hr_n) held_fill(d, row);   // (the run just above this row: made from it and the row above the run)
-    d->em_row = row;
+    d->em_row = row; if (!inh) d->row_at[row] = d->ln_ta;
     if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
     PM(8);
 }
 // Finds the lines in the slots from n0 on (20 lines): the stream folded at the line length, the sync its highest part.
 enum { ACQ_BW = 70, ACQ_NL = 20, ACQ_CH = 1024 };
-static int acq_cnt[2][1100], acq_cnt_ok[2]; static __thread int32_t acq_sb[ACQ_CH + 8];   // (the folds and the clipped copy are the decoder's own, d->acq: a search in pieces spans units, and decoders run side by side)
+static int acq_cnt[2][1100], acq_cnt_ok[2]; _Static_assert(ACQ_CH == 1024, "aaf_work_t");   // (the folds and the clipped copy are the decoder's own, d->acq: a search in pieces spans units, and decoders run side by side)
 // (begin: the weak signal's clipped copy, the two standards' folds emptied, the box's first sum)
 static void acq_begin(aaf_t *d, int64_t n0) {
     enum { BW = ACQ_BW, NL = ACQ_NL, CH = ACQ_CH };
@@ -2521,7 +2821,7 @@ static void acq_cnt_prep(void) {
 // (a chunk: CH places of the box folded into both standards' lines, from where the one before ended)
 static void acq_chunk(aaf_t *d) {
     enum { BW = ACQ_BW, CH = ACQ_CH };
-    float (*fold)[1100] = d->acq.fold; int32_t *sb = acq_sb; acq_f_t *F = d->acq.F;
+    float (*fold)[1100] = d->acq.fold; int32_t *sb = aaf_work_get()->sb; acq_f_t *F = d->acq.F;
     const int16_t *p = d->acq.clip ? d->acq.cb : slot(d, d->acq.n0); int32_t s = d->acq.s; const int nmax = d->acq.nmax;
     {   const int c0 = d->acq.c0;
         const int c1 = c0 + CH < nmax ? c0 + CH : nmax;
@@ -2598,7 +2898,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
 // A line starts at slot lsi (the slots up to lsi + 136 are there): the sync's edge and the levels, the vertical
 // count, then what the groups to come need to draw it: its place, black and gain, the colour reference.
 // (slots a .. b touch a stretch the fade hold holds: fade_scan)
-static inline int fd_in(const aaf_t *d, double a, double b) { return (a < d->fd_s1 && b > d->fd_s0) || (a < d->fd_q1 && b > d->fd_q0); }
+static inline int fd_in(const aaf_t *d, double a, double b) { return (a < BI(fd_s1) && b > BI(fd_s0)) || (a < BI(fd_q1) && b > BI(fd_q0)); }
 // (line_begin, the pair stream: g lines between two field starts read as a whole number of fields, 1 - 8: 1 and *w the
 // later field's parity where that number is odd (its last field 312 / 313 lines: 1 / 0), -1 where even (a frame's
 // multiple exactly); 0 where g is no such sum)
@@ -2665,8 +2965,24 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             found = prc < d->B + 0.4f * g && poc > d->B + 0.6f * g;
         }
         err = (float)((double)(n0 + 12) - (double)sum - lsi);
+        // (That share counts all that lies in the 24 slots: the ringing where the edge crosses the radio's notch at the LO, and
+        // levels that lag behind an AC coupled carrier. Both change down a field: the rows' starts came out up to 0.37 us
+        // late at the top, 5 pixels, gone by row 60 - the picture bent there. On a strong signal the place where the
+        // line's own two levels are half crossed: within 0.02 us of a crystal's raster over the field. Not under 23 dB C/N:
+        // one crossing is noisier than the share, and in slow fades at 14 dB the lock was lost.)
+        if (found && strong_now(d) && post - pre > 0.5f * g && pre > d->B - 0.4f * g) {
+            const int16_t *q = slot(d, n0 - 13); const float h = d->foff - 0.5f * (pre + post);
+            for (int i = 1; i < 26; i++) if ((float)q[i] < h && (float)q[i - 1] >= h && (float)q[i + 1] < h) {
+                const float e = (float)((double)(n0 - 13 + i) + 0.5 - (double)(((h - (float)q[i])) / ((float)q[i - 1] - (float)q[i])) - lsi);
+                if (fabsf(e - err) < 8.0f) err = e;              // (the two are 5 slots apart at most: further off it is another edge, a dip before the sync)
+                break;
+            }
+        }
     }
-    const int infd = d->fd_on && fd_in(d, (double)n0 - 20.0, (double)n0 + 46.0);   // (the fade hold: no pulse is looked for in a held stretch, and none is missed there)
+    // (a line whose sync or porch lies in a hole of the stream is not known, not missed: with half of the
+    // samples lost every packet is followed by some 25 such lines, and a young lock ended in each hole.)
+    const int inhol = hole_in(d, (double)n0 - 20.0, (double)n0 + 140.0);
+    const int infd = inhol || (BI(fd_on) && fd_in(d, (double)n0 - 20.0, (double)n0 + 46.0));   // (the fade hold: no pulse is looked for in a held stretch, and none is missed there)
     if (infd) found = 0;
     if (found) {
         // (a weak signal, the weak stage on: an edge is read about a slot off, and at 0.15 of it a line the rows stood
@@ -2675,7 +2991,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // (as well damped as before). On a pit-mode recording (rec/np_5745, 10 dB C/N, 780 columns a row) the rows'
         // sideways shift against the still picture: 0.50 columns rms at 0.15, 0.35 at 0.06, 0.28 at 0.03, 0.26 at 0.02.
         // AAF_WLOOP=0: as on a strong signal.)
-        const int wl = d->wkv && d->wloop && !d->fast;
+        const int wl = BI(wkv) && d->wloop && !d->fast;
         const float a = d->fast ? 0.5f : wl ? 0.03f : 0.15f, b = d->fast ? 0.02f : wl ? 0.0002f : 0.002f;
         // (The pair stream, weak: an edge counts at most pf_ecl slots off. The two-antenna stream with one antenna far
         // under the other (bench set A: A 1.5 - 2.3 dB, B 6 - 8 dB) reads its edges as kind B does within +-2 slots
@@ -2724,14 +3040,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     // line length is held within 0.3 % of the standard's, the picture's pulses pass the place looked at every 250
     // lines, never 200 lines without one - stayed until the engine's watchdog started the lock afresh after 3 s:
     // 4 of 40 changes back to a channel (and 2 of 6 before), the others 0.2 s.
-    const int unconf = d->wkv ? d->age > 1000 && d->hq < 0.55f && (!d->wv_last || d->s_lines - d->wv_last > (uint64_t)(d->pal ? 1880 : 1580))
+    const int unconf = BI(wkv) ? d->age > 1000 && d->hq < 0.55f && (!d->wv_last || d->s_lines - d->wv_last > (uint64_t)(d->pal ? 1880 : 1580))
                               : d->age > 1000 && d->hq < 0.35f && strong_now(d);
     if (unconf) d->st.unconf++;
     // (A new lock on a weak signal gets longer to show itself: in pit mode a pulse is found on 30 to 45 lines in a
     // hundred, so half the true locks failed the 48-line count and the rest ran into 24 lines without a pulse within
     // a field or two - 188 locks lost in 4.3 s on recording same_a, 2026-12-11. There: 48 lines without a pulse, and
     // the count at the 96th line, 26 asked - noise gives 19 +- 4.)
-    const int young = d->wkv ? d->miss > 48 || (d->age == 96 && d->hits < 26) : d->miss > 24 || (d->age == 48 && d->hits < 20);
+    const int young = BI(wkv) ? d->miss > 48 || (d->age == 96 && d->hits < 26) : d->miss > 24 || (d->age == 48 && d->hits < 20);
     // (A lock that has shown itself - 150 pulses found, on 60 % of its lines or more, its levels good - rides out 200
     // lines without a pulse as an old one does; only a lock that has not, which noise can make, ends after 24. Before,
     // that took 4000 lines, a quarter of a second: where every field has a stretch of 25 or more lines whose pulse is
@@ -2775,10 +3091,10 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (d->age > 4000 && d->levgood && !kick) { d->fade = 1; d->fade_end = n0 + (int64_t)(FADE_GAIN_S * 1.0e6 * US); }
         // (the fade hold after a lost lock, as the classic's: the last picture stays for up to the hold time, then the
         // raster without a lock as ever; the time counts from the fade's start where a held fade led to the loss)
-        if (d->age > 4000 && d->levgood && !kick) { d->lost_ok = 1; d->lost_at = d->fd_on && d->fd_us > 0 && lsi - d->fd_s1 < 400.0 * 1100.0 ? d->fd_t0 : lsi; }
+        if (d->age > 4000 && d->levgood && !kick) { d->lost_ok = 1; d->lost_at = BI(fd_on) && BI(fd_us) > 0 && lsi - BI(fd_s1) < 400.0 * 1100.0 ? BI(fd_t0) : lsi; }
         d->locked = 0; d->vlock = 0; d->vprov = 0; d->st.lock_losses++; d->ln_emit = d->ln_cuse = 0; return;
     }
-    if (d->age < 1000000) d->age++;
+    if (d->age < 1000000 && !inhol) d->age++;
     const int64_t a = (int64_t)floor(ls);
     // levels: sync tip, back porch (not on the vertical interval's lines, whose porch is at sync level)
     const float St = fmean(d, a + 18, a + 66), Bp = fmean(d, a + 95, a + 135);
@@ -2815,7 +3131,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (fabsf(Bc - d->B) < 0.3f * g && fabsf(Sc - d->S) < 0.3f * g && cshare(d, a + 18, a + 66, d->S, 0.5f * g) > 0.33f && cshare(d, a + 95, a + 135, d->B, 0.5f * g) > 0.33f) levok = 1;
     }
     // (the levels' quality counts the lines whose pulse was found; without pulses it fades slowly, and the lock ends)
-    if (found) d->levq += 0.03f * ((float)levok - d->levq); else d->levq *= 0.997f;
+    if (found) d->levq += 0.03f * ((float)levok - d->levq); else if (!inhol) d->levq *= 0.997f;
     if (levok) {
         if (levupd) {
             // (the levels follow the lines whose plain means agree; on a weak signal a tenth as fast: a line's means
@@ -2859,15 +3175,15 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             // windows' top and came out wrapped, its levels never held again (levels 0.0 - 0.7 good, the sync tip read
             // 1.5 - 1.7 MHz low, the picture brightened, lock lost again and again): 1 start in 10 of the two-antenna stream
             // with one antenna at 0 dB. AAF_PFTW=0: as before.)
-            const int unk = d->pf_live && d->pf_tw && !d->rip_ok[d->pf_envm >= 2 && d->st.share_b > 0.5];   // (AAF_PFENV 2: the rating chain's)
-            const int sure = d->wkv || unk ? d->levq > 0.8f && d->v_conf >= 3 && d->wv_last && d->s_lines - d->wv_last < (uint64_t)(d->pal ? 940 : 790) : d->levq > 0.8f || d->hits * 10 >= d->age * 9;
+            const int unk = d->pf_live && d->pf_tw && !BI(rip_ok)[d->pf_envm >= 2 && (d->sp ? d->bi.share_b : d->st.share_b) > 0.5];   // (AAF_PFENV 2: the rating chain's)
+            const int sure = BI(wkv) || unk ? d->levq > 0.8f && d->v_conf >= 3 && d->wv_last && d->s_lines - d->wv_last < (uint64_t)(d->pal ? 940 : 790) : d->levq > 0.8f || d->hits * 10 >= d->age * 9;
             // (The pair stream: and only after the level check's last look found the lock's sync tip the signal's top
             // (tk_eval) - a lock on the back porch or the colour burst passes the weak rule too: live pit mode, 2026-12-17
             // (explore/fuseauto, dual W2 / W3), the sync read -1.6 / -1.4 MHz - at the picture's blanking - and the windows
             // went to their floor. AAF_PFTOP=0: as before.)
             const int T1 = (int)(wtop * 65536.0) & ~3;
             if (sure && abs(T1 - d->T1w) > 96) { if (!d->pf_live || !d->pf_top || d->tk_last > 0) d->T1w = T1; else d->st.pf_tc_held++; }      // (in steps: the kernel's tables are made for it)
-            if (!d->wkv && d->levq > 0.8f && d->age > 400) d->g_hold += (d->g_hold > 0 ? 0.01f : 1.0f) * (d->g - d->g_hold);
+            if (!BI(wkv) && d->levq > 0.8f && d->age > 400) d->g_hold += (d->g_hold > 0 ? 0.01f : 1.0f) * (d->g - d->g_hold);
         }
         d->levbad = 0; if (d->levq > 0.8f) { d->levgood = 1; if (d->age > 100) d->fade = 0; }
     } else if (found) {
@@ -2882,7 +3198,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (d->levbad && St - Bp > MHZ(0.5) && fabsf(St - d->levSc) < 0.25f * gc && fabsf(Bp - d->levBc) < 0.25f * gc) {
             d->levSc += 0.25f * (St - d->levSc); d->levBc += 0.25f * (Bp - d->levBc);
             if (++d->levbad >= 12) { d->S = d->levSc; d->B = d->Bv = d->levBc; d->g = d->S - d->B; d->levbad = 0; d->st.relevel++; }
-        } else if (!d->wkv && d->levbad && ++d->levstr <= 3 * d->levbad + 4) { }   // (stray lines - a receive chain still settling after a channel change, clicks - up to three for each that agrees do not start the count over)
+        } else if (!BI(wkv) && d->levbad && ++d->levstr <= 3 * d->levbad + 4) { }   // (stray lines - a receive chain still settling after a channel change, clicks - up to three for each that agrees do not start the count over)
         else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; d->levstr = 0; }
         else d->levbad = 0;
     }
@@ -2900,6 +3216,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     if (d->lsp_ok) {
         const int64_t q = (int64_t)floor(d->ls_prev + 0.5 * d->L + 0.5);
         if (d->pf_live && d->gr_n && (d->pf_vg & 1) && (d->vsure || !(d->pf_vg & 4))) for (int i = 0; i < 4 && i < d->gr_n; i++) { const int j = (d->gr_k - 1 - i) & 7; if (d->gr_lo[j] < q + 36 && d->gr_hi[j] > q - 18) { unk = 1; break; } }   // (the four newest fills: the window lies a line and a half behind the newest slots, a unit is 3.5 lines)
+        if (hole_in(d, (double)q - 18.0, (double)q + 36.0)) unk = 1;
         if (q - 18 >= d->fb_n0 && !unk) {
             float Bm = fmean(d, q - 18, q - 10), Tm = fmean(d, q + 20, q + 36);
             midp = Tm - Bm > 0.7f * g && Tm - Bm < 1.3f * g && fabsf(Tm - d->S) < 0.4f * g;
@@ -2916,7 +3233,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         while (row >= base + tog) { row -= base + tog; tog ^= 1; }
         d->field_line = row; d->toggle = tog; d->vlock = 1; d->vprov = 1; d->vsure = 0; d->mp_mis = 0; d->ns_on = 0; d->rs_quiet = 0;
     }
-    if (d->wkv && d->lsp_ok) {
+    if (BI(wkv) && d->lsp_ok) {
         // The vertical sync of a weak signal, by its broad pulses. The reading above wants one pulse, sixteen slots
         // long, in the middle of a line and none in the hundred lines before: at 2 dB of C/N noise makes such pulses
         // every few lines, the first one after a new lock placed the field anywhere and the true ones did not count
@@ -2939,6 +3256,8 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             const uint64_t b = H - 2 * (uint64_t)NB + 1; float c = 0, m = 0;
             for (int j = 0; j < NB; j++) { m += d->wv_e[(b + j) & 63]; c -= 0.5f * (d->wv_e[(b - NB + j) & 63] + d->wv_e[(b + NB + j) & 63]); }
             c += m;
+            // (a hole's held slots stand at one level, which can look like a broad pulse: no reading over one)
+            if (hole_in(d, (double)a0 - (3 * NB + 1) * 0.5 * d->L, (double)(a0 + n))) c = m = 0;
             if (d->wv_c1 > 1.0f && d->wv_m1 > 0.5f && d->wv_c1 >= d->wv_c2 && d->wv_c1 > c && !d->fast) {
                 const uint64_t bb = b - 1, Lb = bb >> 1; const int even = !(bb & 1);
                 const uint64_t F = Lb - (d->pal && !even ? 2 : 3);                    // (the first line with a pulse in its middle, as the reading below counts)
@@ -2963,7 +3282,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         }
     } else d->wv_cnt = 0;
     // (while the broad pulses give readings, the single pulse's are not taken)
-    if (midp && d->mp_quiet >= 100 && d->mp_prevclear && !d->fast && !(d->wkv && d->wv_last && d->s_lines - d->wv_last < 4 * (uint64_t)base)) {              // the line before was a field's first
+    if (midp && d->mp_quiet >= 100 && d->mp_prevclear && !d->fast && !(BI(wkv) && d->wv_last && d->s_lines - d->wv_last < 4 * (uint64_t)base)) {              // the line before was a field's first
         // (As ardsp's vertical anchor: noise makes such pulses anywhere. A reading is trusted when it comes a field
         // after the last one and exactly a frame after the one before that; the first trusted one that agrees makes
         // the lock sure, and from then on only trusted readings count. As before, two disagreeing ones in a row
@@ -2972,7 +3291,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first), gap2 = (int64_t)(d->s_lines - 1 - d->last_first2);
         d->last_first2 = d->last_first; d->last_first = d->s_lines - 1;
         int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->found_prev ? d->wide_prev : d->toggle;   // (no field before to count from - a new lock, a gap: the parity from the first line's sync width)
-        if (d->pf_live && (d->pf_vg & 8) && !trusted) {
+        if (((d->pf_live && (d->pf_vg & 8)) || (d->hol_hi > 0 && lsi - (double)d->hol_hi < 8.0 * base * d->L)) && !trusted) {   // (holes hide field starts as well)
             // (the pair stream: readings left out in unit gaps (above) leave gaps of several fields between those taken;
             // counted over whole fields - n fields: n / 2 frames, and for n odd one field more of 312 or 313 lines (its
             // parity) - a reading stays good and trusted as it would be with the ones between taken)
@@ -3023,9 +3342,9 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     // (d->ls: the line's start in time, slots: the slot index and the part of a slot the reads' places have moved by)
     if (found && d->lt_pf && fabs(d->ls - d->lt_ls - d->L) < 2.0) d->lt_la += (d->lt_la > 0 ? 0.004 : 1.0) * (d->ls - d->lt_ls - d->lt_la); else if (!found && d->miss > 8) d->lt_la = 0;
     d->lt_pf = found; d->lt_ls = d->ls; d->lt_flr = d->vlock ? d->field_line : -1;
-    if (d->anc_ok && found && !d->fast && d->lt_la > 0) {          // (the line's start on the radio's clock: 24 cycles a slot, 7 bins a cycle)
+    if (BI(anc_ok) && found && !d->fast && d->lt_la > 0) {          // (the line's start on the radio's clock: 24 cycles a slot, 7 bins a cycle)
         __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
-        d->lt_t = (double)d->anc_mc + (24.0 * d->ls + (double)(OP - d->anc_bin) / 7.0) + LT_OFF; d->lt_per = 24.0 * d->lt_la; d->lt_fl = d->lt_flr < 0 ? -1 : d->lt_flr + FL_OFF; d->lt_n = d->lt_n < 1 << 30 ? d->lt_n + 1 : 1;
+        d->lt_t = (double)BI(anc_mc) + (24.0 * d->ls + (double)(OP - BI(anc_bin)) / 7.0) + LT_OFF; d->lt_per = 24.0 * d->lt_la; d->lt_fl = d->lt_flr < 0 ? -1 : d->lt_flr + FL_OFF; d->lt_n = d->lt_n < 1 << 30 ? d->lt_n + 1 : 1;
         __atomic_add_fetch(&d->pub_seq, 1, __ATOMIC_SEQ_CST);
     }
     const int row = d->vlock ? d->field_line - d->toggle : -1;
@@ -3034,11 +3353,11 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     // (the fade hold: a line that runs into a held stretch is drawn, and its columns in the stretch are made again by
     // held_fill; a run of such rows ends without a row drawn below it here)
     if (d->hr_n && !(emit && row == d->hr_lo + d->hr_n)) held_fill(d, -1);
-    int held = emit && d->fd_on && d->hold_ms > 0 && fd_in(d, d->ls + 0.12 * d->L, d->ls + 0.98 * d->L);
+    int held = emit && BI(fd_on) && d->hold_ms > 0 && fd_in(d, d->ls + 0.12 * d->L, d->ls + 0.98 * d->L);
     d->ln_on = 1; d->ln_row = row; d->ln_emit = emit; d->ln_hr = d->half && d->colour && !d->pal; d->ln_col = d->ln_hr ? -2 : 0; d->ln_sl = d->s_lines; d->ln_n8ok = 0;
     d->ln_ta = d->ls + (d->pal ? 9.775 : 8.975) * US * (d->L / d->Lnom);           // the first pixel's left edge, in time
     if (held && !held_span(d, row)) held = 0;                    // (the fade missed the picture part: nothing to make again)
-    if (d->wkc) { d->wk_pvr = -1; d->wk_tog = d->toggle; if (emit && (d->wk_want >= 2 || d->wk_st >= 2)) { memcpy(d->wk_pv, d->field[row], AAF_COLS); d->wk_pvr = row; } }   // (weak_row's third row: the field before's, before this line overwrites it)
+    if (d->wkc) { d->wk_pvr = -1; d->wk_tog = d->toggle; if (emit && (BI(wk_want) >= 2 || d->wk_st >= 2)) { memcpy(d->wk_pv, d->field[row], AAF_COLS); d->wk_pvr = row; } }   // (weak_row's third row: the field before's, before this line overwrites it)
     d->ln_dmg = held;
     if (held) {
         d->st.held_rows++;
@@ -3053,7 +3372,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // far less, and a picture scaled by the depth as read came out white all over. So on a weak signal the
         // depth this channel had while it was strong, where there is one - what the classic decoder does, which
         // holds its levels through a fade.)
-        const double gd = d->wkv && d->g_hold > g ? (double)d->g_hold : (double)g;
+        const double gd = BI(wkv) && d->g_hold > g ? (double)d->g_hold : (double)g;
         const double K = 255.0 / (d->span_g * gd) * d->ygain, black = (double)d->foff - ((double)d->Bv - d->black_g * gd) - (d->ybias + 0.5) / K;
         int sh = 0; while (sh < 8 && 383.0 / K * (double)(2 << sh) <= 32767.0) sh++;
         const double gq = K * 32.0 / (double)(1 << sh) * 32768.0;
@@ -3125,15 +3444,21 @@ static void nosig_run(aaf_t *d, int64_t have) {
             // lock's place and pace with the signal as it comes, the live picture in black and white or the snow.)
             const int hold = !(d->fluid & 4) && d->hold_ms > 0 && d->lost_ok && d->ns_t - d->lost_at < 1000.0 * d->hold_ms * US;
             if (hold) d->st.held_rows++;
-            if (d->nosig != 2 && !hold) nosig_row(d, row, d->ns_t);
+            // (rows in holes of the stream counted here too. Without it a field without a lock kept the count of the last
+            // one with a lock: where that one had been left out (aa_late.h, one field of two), every field after it passed for
+            // the one before's and was not shown. The last picture stood still, as if it were live, until the next lock.)
+            { const double a = d->ns_t + 9.0 * US; d->hol_rows += d->hol_hi > 0 && hole_in(d, a, a + PXS * AAF_COLS); d->all_rows++; }
+            const int keep = !d->nosig && !hold && (d->fluid & 4) && keep_row(d, row, d->ns_t);   // (the lock just lost)
+            if (keep) d->st.kept_rows++;
+            if (d->nosig != 2 && !hold && !keep) nosig_row(d, row, d->ns_t);
             d->nr_str = 0;
-            if (d->nr_on) nr_row(d, row);
+            if (d->nr_on && !keep) nr_row(d, row);
             if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->ns_pal);
         }
         d->ns_t += d->ns_L;
         if (d->ns_row >= base + d->ns_tog) {
             if (!d->rs_quiet) {                                      // (quiet: the field is not handed out, the one shown stays)
-                d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
+                d->fields++; d->st.fields = d->fields; d->st.nosig_fields++; field_holes(d);
                 d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;
                 if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
                 d->fr_run = 0; d->emit_at = d->ns_t; d->emit_ok = 1;
@@ -3193,6 +3518,7 @@ static void retune(aaf_t *d) {
     const int16_t dl = (int16_t)(d->foffi - old);
     for (int i = 0; i < d->fb_n; i++) d->fb[i] = (int16_t)(d->fb[i] + dl);
     for (int i = 0; i < 2; i++) for (int r = 0; r < 9; r++) for (int m = 0; m < 8; m++) d->hrow[i][r][m] = (int16_t)(d->hrow[i][r][m] + dl);
+    if (d->ln_on) d->ln_black = sat16((int64_t)d->ln_black + dl);   // (and the black of a line being drawn: else the rest of it comes out darker or brighter)
 }
 #ifdef AAF_DEBUG
 static void fdump(const aaf_t *d, int64_t n0, const int16_t *p, int n, int nj) {
@@ -3216,7 +3542,7 @@ INL void group_fast(aaf_t *d, const uint8_t *raw, int ant, int g, int dg, int dn
     PM(1);
     phases_k(d, raw, g + 1, Pn, ant);
     PM(3);
-    const int p0n = Pn[0][0], a0n = st_a((const int16_t (*)[8])Pn, 0, 0, d->T1, dnx);
+    const int p0n = Pn[0][0]; const int a0n = st_a((const int16_t (*)[8])Pn, 0, 0, d->T1, dnx);
     demod_neon(d, P, NofD[dg], p0n, a0n, d->e8c, F);
     PM(4);
     const int fn = d->fb_n; const int64_t tg = d->fb_n0 + fn, T = d->trk_at;
@@ -3381,6 +3707,7 @@ static void au_weights(aaf_t *d) {
     d->au_pwc[9] = d->au_swc; d->au_pws[9] = d->au_sws;   // (the weights' sums before each row: the level's part of a burst's first rows)
 }
 void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx) {
+    sp_sync(d);
     d->au_on = 0; d->au_have = 0; d->au_qn = 0;
     if (khz <= 0 || !fn) { d->au_fn = NULL; d->au_slot = 0; return; }
     d->au_slot = khz * 1e3 / FS_SLOT; d->au_f32 = (uint32_t)llrint(d->au_slot * 4294967296.0);
@@ -3392,13 +3719,15 @@ void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx) {
 // the weak-signal stages and what goes with them, from the envelope of the antenna read now (once a unit)
 static void wk_eval(aaf_t *d) {
     // the weak-signal stage of the rows (weak_row): 1 under 13 dB C/N by the envelope of the antenna read (off over
-    // 14.5), 2 under 9.8 (off over 10.8). AAF_WEAK: 0 never, 1 by the signal (default), 2 / 3 stage 1 / 2 always
+    // 14.5), 2 by the envelope's 0.262 (off under 0.244). AAF_WEAK: 0 never, 1 by the signal (default), 2 / 3 stage 1 / 2 always
     // (The antenna the radio reads now, not this unit's: the other one's figure is as old as its last units.
     // Live, 2026-12-10: after pit mode A still read 9 dB with the radio on B at 32, every unit the radio then
     // took from A switched the stage on for the rest of the field, and the strong picture came out filtered.)
     const int au = d->st.share_b > 0.5;
     const float r = d->rip_ok[au] ? d->rip[au] : 0.0f; int st = d->wk_sig;
-    if (r > 0.229f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.204f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
+    // (stage 2 from 0.229 on before, 0.204 off. Its filter takes the thin strokes with the noise: at 0.229 a flight controller's
+    // text was read to 44 % instead of 71 % and the picture was further from the clean one, not nearer. The two cross at 0.25 - 0.26.)
+    if (r > 0.262f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.244f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
     d->wk_sig = st; d->wkv = st >= 1;                         // (wkv: the vertical sync by its broad pulses, line_begin; all slots out)
     // (AAF_WKC: weak_now - the weak signal's level rule, its search and its field pulse - on under 12 dB C/N by the
     // envelope as before, off again over 13: it had no hysteresis, and a signal hovering at 12 dB switched it unit by unit)
@@ -3415,7 +3744,7 @@ static void wk_eval(aaf_t *d) {
     d->nr_wk = d->wk_mode == 1 ? d->sig_wk : d->wk_mode >= 2;
     // (the click repair, demod_c: by the same test of the signal, the assist on or off - as the classic decoder's,
     // whose own menu setting, Click repair, switches it; AAF_CR: 0 never, 2 always)
-    d->cr_on = d->cr_mode >= 2 || (d->cr_mode && (d->sig_wk || d->wk_mode >= 2));
+    d->cr_on = d->cr_mode >= 2 || (d->cr_mode && (d->sig_wk || d->wk_mode >= 2 || (d->wk_mode && d->wf_cur)));
 }
 // One unit (reads raw, first read at pos0, bins; jumps jmp) and its change to the next (reads rawn, first read at
 // pos0n): group by group the phases (of the group after: a step ahead), the slot rows, the slots in time order (where the tracker or single pixels
@@ -3432,10 +3761,10 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         d->fb_n = 0; d->fb_n0 = n; d->slip = (double)(s0 - 168 * n) / 168.0; d->sph = (uint32_t)(int64_t)llrint(d->slip * d->fsc_slot * 4294967296.0);
         d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0); d->au_have = 0;
         memset(d->sl, 0, sizeof d->sl); memset(d->e8c, 0, sizeof d->e8c); memset(d->hrow, 0, sizeof d->hrow); memset(d->uh, 0, sizeof d->uh); memset(d->vh, 0, sizeof d->vh);
-        d->dm_init = 1; d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0; d->trk_at = 0;
+        d->dm_init = 1; d->hol_hi = 0; memset(d->hol_hi4, 0, sizeof d->hol_hi4); d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0; d->trk_at = 0;
     } else if (d->T1w != d->T1) retune(d);
     const int64_t Gu = pos0n - (pos0 + 168 * (int64_t)(U - 1 + NBUR - 1) + 14 * (int64_t)sumc);
-    const int reset = Gu > 168 * 16000 || Gu < 336, Ge = reset ? 672 : (int)Gu, nxh = Ge > 672 + 84 ? (Ge - 672 + 84) / 168 : 0;
+    const int reset = Gu > GAP_OK(d->locked, d->vlock && !d->vprov) || Gu < (d->seam ? 300 : 336), Ge = reset ? 672 - 168 * d->seam : (int)Gu, nxh = d->seam ? (Ge - 336 + 84) / 168 - 2 : Ge > 672 + 84 ? (Ge - 672 + 84) / 168 : 0;
     fb_room(d, 2270 + nxh + 64);
     double tp = d->prof ? now_ns() : 0;
 #define LAP(f) do { if (d->prof) { const double tn = now_ns(); d->st.f += tn - tp; tp = tn; } } while (0)
@@ -3474,11 +3803,12 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         if (special) {
             PM(6);
             for (int j = ji; j < nj && jmp[j].b <= b0 + 8; j++) {
-                const int m = jmp[j].b - 1 - b0; int pn = p0n, an = a0n;
+                const int m = jmp[j].b - 1 - b0; int pn = p0n; int an = a0n;
                 if (m < 7) { pn = P[0][m + 1]; an = st_a(P, m + 1, 0, d->T1, d0_at(dl0, jmp, nj, b0 + m + 1)); }
                 demod_fix(d, P, m, d0_at(dl0, jmp, nj, b0 + m), 336 + 14 * jmp[j].c, 0, pn, an, d->e8c, F);
             }
-            if (g == 31) demod_fix(d, P, 7, d0_at(dl0, jmp, nj, 251), Ge, 1, p0n, a0n, d->e8c, F);
+            if (g == 31 && d->seam) { if (Ge != 336 || ant != antn) demod_fix(d, P, 7, d0_at(dl0, jmp, nj, 251), Ge, ant != antn, p0n, a0n, d->e8c, F); }
+            else if (g == 31) demod_fix(d, P, 7, d0_at(dl0, jmp, nj, 251), Ge, 1, p0n, a0n, d->e8c, F);
         }
         // out in time order: at a unit's ends and around jumps (single pixels), where the tracker looks (the next
         // line's start, the middle of the line before), and all of it while the lines are not sure
@@ -3500,7 +3830,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
             d->fb_n += 72;
         } else {
             rows_out_c((const int16_t (*)[8])F, 4, fo); d->fb_n += 36;
-            for (int i = 0; i < 2 + nxh; i++) d->fb[d->fb_n++] = F[8][7];          // the hole: the empty slot's rate held
+            hole_note(d, nxh); hole_slots(d, nxh, F[8][7]);          // the hole: the empty slot's rate held
         }
         const uint32_t aphg = d->aph; uint32_t dap = 0;
         jprev = special;
@@ -3552,8 +3882,8 @@ static void hole_run(aaf_t *d, double start, int len) {
     const double us = (double)len * (271.8 / 4032.0);
     if (us < 8.0) return;
     int valid = 0, vint = 0; float fl = 0;
-    if (d->vlock && d->lt_flr >= 0 && d->L > 100) {
-        const int base = d->pal ? 312 : 262; double p = (double)d->lt_flr + (start - d->lt_ls) / d->L;
+    if (FS(vlock) && FS(lt_flr) >= 0 && FS(L) > 100) {
+        const int base = FS(pal) ? 312 : 262; double p = (double)FS(lt_flr) + (start - FS(lt_ls)) / FS(L);
         while (p >= base + 0.5) p -= base + 0.5;
         while (p < 0) p += base + 0.5;
         vint = p >= 1.5 && p < 7.5; fl = (float)(p + FL_OFF); valid = 1;
@@ -3587,6 +3917,17 @@ static void fade_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
     const float fd_cnk = 6.3095734f;                             // (10^(FD_CN / 10))
     float kq = 0.25f;
     if (d->rip_ok[ant] && d->rip[ant] > 0.0f) { const float k = fd_cnk * 2.0f * d->rip[ant] * d->rip[ant]; if (k < kq) kq = k; }
+    // (the weak signal's helps - click repair, the stronger noise filter, the median along the row - went by the antenna's
+    // C/N over many units. A dip of a few lines on a strong signal got none of them and stood in the picture as a stripe of dots.
+    // The power of an eighth against the noise's says it at once: rows and units under wf_k are helped, and only those. The noise's
+    // power, not the fades' running level fd_ref: that one follows over 0.14 s and starts at the first reads' level, before the gain
+    // has settled. A steady signal then passed for a dip for half a second and more, and its clean picture was filtered. And always 4 dB
+    // and more under the signal's own level: one that is weak all the time is no dip, and has the helps already. Not in the first
+    // 0.3 s: the gain settles, and so do these figures.)
+    enum { WF_WAIT = 2200 };                                     // (units)
+    d->wf_cur = d->wf_nxt; d->wf_nxt = 0; if (d->wf_u < WF_WAIT) d->wf_u++;
+    float wk = d->wf_u < WF_WAIT ? 0 : d->wf_k * d->wf_no[ant];
+    if (wk > 0.4f * d->wf_lv[ant]) wk = 0.4f * d->wf_lv[ant];
     for (int j = 0; j < 8; j++) {
         uint32_t s1 = 0; uint64_t s2 = 0;
 #ifdef AAF_NEON
@@ -3615,6 +3956,11 @@ static void fade_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
         // it down and the hold ended after 0.4 s, live 2026-12-11.)
         const int bad = 32.0 * (double)s2 > 1.25 * (double)s1 * (double)s1 || m < 4.0f || m < 0.01f * d->fd_ref;
         if (d->fd_ref <= 0) d->fd_ref = m;
+        if (m < wk) {
+            const double a0 = (double)pos0 / 168.0 + (double)SLq[252 * j] - 3.0, a1 = (double)pos0 / 168.0 + (double)SLq[252 * j + 251] + 4.0;
+            d->wf_nxt = 1;
+            if (a0 <= d->wf_s1 + 40.0) d->wf_s1 = a1; else { d->wf_q0 = d->wf_s0; d->wf_q1 = d->wf_s1; d->wf_s0 = a0; d->wf_s1 = a1; }
+        }
         // (One fade - fd_ep, its time from the first low stretch on, short recoveries of under 50 ms included - is
         // held for the hold time and no longer. A signal that drops and stays down, as pit mode at 10 dB C/N or a
         // quad gone behind something, is then the level there is: the reference starts afresh from it. Before, a
@@ -3695,6 +4041,7 @@ static int drift_due(aaf_t *d) {
     return d->ucount % (since > DR_IDLE ? 4 * d->drift : d->drift) == 0;
 }
 
+#include "aaf_split.inc"
 HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit *nx, const uint8_t *raw, const uint8_t *rawn, const struct unit *n2) {
     int have_ev = 0;
     const double t0 = d->prof ? now_ns() : 0;
@@ -3704,19 +4051,27 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // Without a line lock nothing is drawn: the steps are counted, not placed, and the reads' phase is not followed
     // (the searches for them cost as much as the decoding, and on noise they find nothing). The phase is taken afresh
     // in the first unit with a lock.
-    const int live = d->locked && !d->fast;                      // (a lock counts once 40 of its sync pulses were found: noise makes locks too, and they cost)
-    d->iset = d->imode ? 1 + (d->pal != 0) : 0;
+    const int live = FS(locked) && !FS(fast);                      // (a lock counts once 40 of its sync pulses were found: noise makes locks too, and they cost)
+    d->iset = d->imode ? 1 + (FS(pal) != 0) : 0;
     if (d->tl_v < 0) {                                           // (a stream's first unit)
         EV(); d->tl_v = tl_acquire(d, NULL); d->st.tl_acq++;
         d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125; drift_moved(d, 2);
     } else if (live && d->tl_stale) {
         EV(); const int v = tl_acquire(d, NULL); d->st.tl_acq++;
         int sh = (v - d->tl_v + 125) % 125; if (sh > 62) sh -= 125;
-        if (sh) { d->pos0 += sh; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, sh / 168.0); drift_moved(d, sh); }
+        if (sh) { d->pos0 += sh; d->tl_v = (int)(d->pos0 % 125); slip_front(d, sh); drift_moved(d, sh); }
     }
     d->tl_stale = !live;
     const int gap = !(nx->seq == un->seq + (un->idx ? 1u : 0u) && nx->idx == (un->idx ^ 1));
-    int C = gap ? NOSTAMP : stamp_C(un, nx); int known = C != NOSTAMP, tailk = 0;
+    int C = gap ? NOSTAMP : stamp_C(d, un, nx); int known = C != NOSTAMP, tailk = 0;
+    // (AAF_JOIN: a step back and, a unit later, a stretch. Taken off the stretch, as below, the unit between them was a step
+    // off its place from end to end: 30 to 40 dashes. Its first bursts say whether the step back was one.)
+    if (d->join && known && live && C > 0 && d->tl_pend < 0 && d->tl_pend >= -4) {
+        EV();
+        const int k = -d->tl_pend, dN = 500 - 14 * k; int ph = d->tl_v; int64_t gain = 0;
+        for (int b = 0; b < 20; b++) { int32_t a, m; bcosts(d, b, ph, 1, &a); bcosts(d, b, (ph + dN) % 125, 1, &m); gain += a - m; ph += 12; ph -= 125 & -(ph >= 125); }
+        if (gain > LAM) { d->tl_pend = 0; d->st.tl_early++; d->pos0 -= 14 * (int64_t)k; d->tl_v = (int)(d->pos0 % 125); slip_front(d, -14.0 * k); }
+    }
     if (known) { C += d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } } else d->st.tl_nostamp++;
     // A count under zero: the reads came a step early. Until 2026-12-11 that was kept for the next stretch to take
     // it off, as if the stamp had been read a cycle out - and with the gain being written (the automatic gain on a
@@ -3739,7 +4094,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 #endif
         if (best + LAM < tot0) {
             d->tl_pend = 0; d->st.tl_early++;
-            if (bs <= NBUR / 2) { d->pos0 -= 14 * (int64_t)k; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, -14.0 * k / 168.0); }
+            if (bs <= NBUR / 2) { d->pos0 -= 14 * (int64_t)k; d->tl_v = (int)(d->pos0 % 125); slip_front(d, -14.0 * k); }
             else early = k;
         }
     }
@@ -3777,14 +4132,14 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     const int prl = d->prl_on; d->prl_on = 0;
     if (!known && !gap && live && d->pair && __builtin_popcountll(d->ns_hist) < 16) {
         if (un->r < U && nx->r >= U && n2 && n2->r < U && n2->seq == nx->seq + (nx->idx ? 1u : 0u) && n2->idx == (nx->idx ^ 1)) {
-            pT = stamp_C2(un, n2);
+            pT = stamp_C2(d, un, n2);
             if (pT != NOSTAMP && pT <= 3000) { pair1 = 1; pT += d->tl_pend; d->tl_pend = 0; if (pT < 0) { d->tl_pend = pT; pT = 0; } d->st.tl_pair++; }
         // (a steady picture only, as where the unit is held: on a weak one the search without a total counts noise -
         // recording same_a, the lock lost 68 times for 57 - and the phase from the next unit's own signal is what holds it)
-        } else if (un->r < U && nx->r >= U && !n2 && d->pair > 1 && d->vlock && !d->vprov && !d->wkv) { pair1 = late = 1; pT = PMAX; d->st.tl_pair++; }
+        } else if (un->r < U && nx->r >= U && !n2 && d->pair > 1 && FS(vlock) && !FS(vprov) && !d->wkv) { pair1 = late = 1; pT = PMAX; d->st.tl_pair++; }
         else if (un->r >= U && nx->r < U && prr >= 0) { C = prr; known = 1; pair2 = 1; }
         else if (un->r >= U && nx->r < U && prl && nx->seq == d->prl_un.seq + 1 && nx->idx == d->prl_un.idx) {
-            const int T = stamp_C2(&d->prl_un, nx);
+            const int T = stamp_C2(d, &d->prl_un, nx);
             if (T != NOSTAMP && T <= 3000) { C = T - d->prl_found + d->tl_pend; d->tl_pend = 0; if (C < 0) { d->tl_pend = C; C = 0; } known = 1; pair2 = 1; }
         }
     }
@@ -3807,15 +4162,18 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         int fine = 0; int32_t fb_ = tcst[K];
         for (int f = -2; f <= 2; f++) {
             if (!f) continue;
-            int32_t c = 0; ph = (ph0 + off[K] + f + 125) % 125;
-            for (int b = NBUR - TAILB; b < NBUR; b++) { bcosts(d, b, ph, 1, &c1); c += c1; ph += 12; ph -= 125 & -(ph >= 125); }
+            const int32_t c = costs(d, NBUR - TAILB, TAILB, (ph0 + off[K] + f + 125) % 125);
             if (c + 40 < fb_) { fb_ = c; fine = f; }
         }
         const int dv = (K == 7 ? -28 : K == 8 ? -14 : 0) + fine;
-        if (dv) { d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0); if (fine) d->st.tl_drift++; if (K >= 7) d->st.tl_slip++; }
+        if (dv) { d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); slip_front(d, dv); if (fine) d->st.tl_drift++; if (K >= 7) d->st.tl_slip++; }
         C = K >= 7 ? 0 : K; known = 1; tailk = 1;
     }
-    if (live && known && C == 0 && !d->tl_carry && (d->ucount % CHECK) == CHECK - 1) {
+    // (AAF_JOIN: after a unit without a stamp or a long stretch the next one's start can be steps off, and stayed so until
+    // the check's turn, up to 63 units on: 265 dashes in one field. There the check comes with the next unit it can.)
+    if (d->join && (!known || C >= 8)) d->chk_soon = 1;
+    const int soon = d->chk_soon && live && known && C == 0 && !d->tl_carry; if (soon) d->chk_soon = 0;
+    if (live && known && C == 0 && !d->tl_carry && (soon || (d->ucount % CHECK) == CHECK - 1)) {
         // the phase against its neighbours (a slow drift of the two clocks) and against a jump missed or made up
         static const int cand[9] = {0, -1, 1, -2, 2, -14, 14, -28, 28};
         EV(); int bc = 0, bi = 0, c0 = 0, dv = 0;
@@ -3829,7 +4187,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         }
         if (dv) {                                                // (the reads, and the slots with them, lie dv bins later)
             d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125);
-            if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0);
+            slip_front(d, dv);
         }
     }
     // The two clocks drift against each other steadily, one way: on the bench box (VRX Pro, 2026-12-15) the reads came a
@@ -3846,23 +4204,19 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // 0.53 -> 0.24). Looked at everywhere its price on the box was 86 -> 96 us a frame (every unit: 104 and no
     // better; every fourth: 92, but the worst field 12); where the next step is due (drift_due), 86 -> 87 (long1,
     // 6.5 s: 3144 tails looked at for 21 987, the same picture).
-    else if (live && d->vlock && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
+    else if (live && FS(vlock) && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
         d->st.tl_drscr++;
         if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }
-        int32_t tc[3] = {0, 0, 0}, c1;
-        for (int k = 0; k < 3; k++) {
-            int ph = (d->tl_v + k - 1 + 12 * (NBUR - TAILB) + 125) % 125;
-            for (int b = NBUR - TAILB; b < NBUR; b++) { bcosts(d, b, ph, 1, &c1); tc[k] += c1; ph += 12; ph -= 125 & -(ph >= 125); }
-        }
+        int32_t tc[3]; cost3(d, NBUR - TAILB, TAILB, (d->tl_v + 12 * (NBUR - TAILB)) % 125, tc);
         int dv = 0;
         if (tc[0] + 40 < tc[1] || tc[2] + 40 < tc[1]) {
             EV(); d->st.tl_drchk++;
-            const int c0 = tl_cost(d, d->tl_v), cm = tl_cost(d, d->tl_v - 1), cp = tl_cost(d, d->tl_v + 1);
+            int32_t c3[3]; cost3(d, 0, NBUR, d->tl_v, c3); const int c0 = c3[1], cm = c3[0], cp = c3[2];   // (all three less the same ev_lo)
             dv = cm + 300 < c0 && cm <= cp ? -1 : cp + 300 < c0 && cp < cm ? 1 : 0;
         }
         if (dv) {
             d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); d->st.tl_drift++; drift_seen(d, dv);
-            if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0);
+            slip_front(d, dv);
         }
     }
     // The stamps count the stretch from one unit's stamped read (r, a few bursts in) to the next unit's. What the
@@ -3880,11 +4234,11 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             int32_t c0[40], c1[40]; const int n = hb + 2 > 40 ? 40 : hb + 2; int ph = d->tl_v;
             for (int b = 0; b < n; b++) { bcosts(d, b, ph, 1, &c0[b]); bcosts(d, b, (ph + 14 * c) % 125, 1, &c1[b]); ph += 12; ph -= 125 & -(ph >= 125); }
             int64_t cur = 0, best; for (int b = 0; b < n; b++) cur += c1[b];
-            best = cur; at = 0;                                  // (at: the first burst after the jump; 0: the unit change)
+            best = cur - (d->join ? SURE : 0); at = 0;            // (at: the first burst after the jump; 0: the unit change)
             for (int b = 1; b <= hb && b < n; b++) { cur += c0[b - 1] - c1[b - 1]; if (cur <= best) { best = cur; at = b; } }
         }
         if (at) { fjb = at; fjc = c; d->st.tl_head++; }
-        else { d->pos0 += 14 * (int64_t)c; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, 14.0 * c / 168.0); }
+        else { d->pos0 += 14 * (int64_t)c; d->tl_v = (int)(d->pos0 % 125); slip_front(d, 14.0 * c); }
         d->tl_carry = 0;
     }
     jump_t jmp[2 * PMAX + 4]; int nj = 0, rest = 0, sumc = 0;
@@ -3898,7 +4252,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             jump_t j2[2 * PMAX + 4]; int r2, s2; int32_t tc1; const int n2 = tl_place2(d, d->tl_v, C - PMAX, C, 1, 1, fjb, fjc, j2, &r2, &tc1, &s2); d->st.tl_dp++;
             if (tc1 < tc0 + LAM) { nj = n2; for (int i = 0; i < n2; i++) jmp[i] = j2[i]; rest = r2; s0 = s2; tc0 = tc1; }
         }
-        if (s0) { d->pos0 += 14 * (int64_t)s0; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, 14.0 * s0 / 168.0); }
+        if (s0) { d->pos0 += 14 * (int64_t)s0; d->tl_v = (int)(d->pos0 % 125); slip_front(d, 14.0 * s0); }
         if (late) { d->prl_on = 1; d->prl_un = *un; d->prl_found = PMAX - rest; rest = 0; }
         else if (pair1) { d->pr_on = 1; d->pr_rest = rest; rest = 0; }
 #ifdef AAF_DEBUG
@@ -3918,7 +4272,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         // at the unit's end.
         if (known && !tailk && d->early && C >= 1 && C < 8 && rest == 0) {
             const int ta = un->ant & 1;                           // (each antenna's own mean: their levels differ)
-            if (d->tc_n[ta] >= 16 && d->tc_avg[ta] < -4000 && tc0 > d->tc_avg[ta] / 4) {
+            if (d->tc_n[ta] >= 16 && d->tc_avg[ta] < -4000 && (d->join || tc0 > d->tc_avg[ta] / 4)) {   // (AAF_JOIN: every such unit; a stretch of 2 with a step back read as 1 was 56 dashes)
                 jump_t j2[2 * PMAX + 4]; int r2; int32_t tc1; const int n2_ = tl_place(d, d->tl_v, C + 1, fjb, fjc, j2, &r2, &tc1); d->st.tl_dp++;
 #ifdef AAF_DEBUG
                 if (getenv("AAF_TLSTAT")) fprintf(stderr, "back u %lld C %d cost %d (mean %d), with a step more %d rest %d\n", (long long)d->ucount, C, tc0, d->tc_avg[ta], tc1, r2);
@@ -3970,7 +4324,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 #endif
                 if (r2 == 0 && n2 > 0 && j2[0].b > 8 && ((Dm > 4 * LAM && tc1 < 0 && tc1 + 4 * LAM < tc0) || agree >= 3)) {
                     d->pos0 -= 14 * (int64_t)rest; d->tl_v = (int)(d->pos0 % 125);
-                    if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, -14.0 * rest / 168.0);
+                    slip_front(d, -14.0 * rest);
                     nj = n2; for (int i = 0; i < n2; i++) jmp[i] = j2[i]; d->st.tl_back++; if (agree >= 3) d->st.tl_backw++;
                     rest = 0; agree = 0;
                 }
@@ -3981,6 +4335,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         if (getenv("AAF_TLSTAT")) { fprintf(stderr, "tl u %lld field %llu line %d C %d nj %d rest %d :", (long long)d->ucount, (unsigned long long)d->st.fields, d->field_line, C, nj, rest); for (int i = 0; i < nj; i++) fprintf(stderr, " %d/%d", jmp[i].b, jmp[i].c); fprintf(stderr, "\n"); }
 #endif
     }
+    if (d->join && live && known && C > 0 && C <= 4 && !early && fjb <= 0) nj = at_home(d, un->idx, jmp, nj, &rest);
     if (fjb > 0) {                                               // (the known jump among the found ones, in burst order)
         int i = 0; while (i < nj && jmp[i].b < fjb) i++;
         if (i < nj && jmp[i].b == fjb) jmp[i].c += fjc;
@@ -3990,21 +4345,65 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // the next unit's first read (what is left over goes with it, see above. A whole slot and more, 12 steps, stays at
     // the unit change: carried the same way, RO1 came out with more disturbed pixels, 5600 a field against 5347; where
     // those stretches lie is not known yet)
-    const int carry = known && !gap && rest > 0 && rest < 12 ? rest : 0;
+    int carry = known && !gap && rest > 0 && rest < 12 ? rest : 0;
+    // (AAF_JOIN, the AR9311: the stretch lies at the unit change nearly always, and the next unit's first bursts tell the few
+    // where it does not. Asked here, before this unit's end is decoded: carried over, that end had been drawn with the next
+    // unit's reads out of place, and the bursts' evidence, a sync or a flat wall giving next to none, put the stretch 1 to 3
+    // bursts late: a dash of 3 to 13 pixels at one unit change in forty.)
+    if (carry && live && d->join) {
+        const int hb = nx->r < U ? nx->r / 8 : 0; int at = 0;
+        if (hb >= 1 && hb < NBUR - 2) {
+            phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
+            int32_t c0[40], c1[40]; const int n = hb + 2 > 40 ? 40 : hb + 2; int ph = (int)((d->pos0 + 168 * (int64_t)USPAN(d, un->idx) + 14 * (int64_t)(sumc - early)) % 125);
+            for (int b = 0; b < n; b++) { bcosts(d, b, ph, 1, &c0[b]); bcosts(d, b, (ph + 14 * carry) % 125, 1, &c1[b]); ph += 12; ph -= 125 & -(ph >= 125); }
+            int64_t cur = 0, best; for (int b = 0; b < n; b++) cur += c1[b];
+            best = cur - SURE;
+            for (int b = 1; b <= hb && b < n; b++) { cur += c0[b - 1] - c1[b - 1]; if (cur <= best) { best = cur; at = b; } }
+        }
+        if (!at) carry = 0;
+    }
     d->tl_carry = carry;
-    int64_t pos0n = d->pos0 + 168 * (int64_t)2270 + 14 * (int64_t)(sumc + rest - carry - early);
+    int64_t pos0n = d->pos0 + 168 * (int64_t)USPAN(d, un->idx) + 14 * (int64_t)(sumc + rest - carry - early);
     if (!known) {
+        // (the place behind a hole is the stamps' too, not the signal's. The next unit's own signal used to have the
+        // last word on it, all 125 phases asked - and the unit most often behind a hole is a frame's first, the one with the
+        // radio's stretch in it (2 steps in every frame): its two parts lie 28 bins apart, and now and then a phase between
+        // them, or the later part's, won. From there every read was up to 28 bins off its place until a check of the whole
+        // unit's found it, up to a field later: white dashes over the picture. With every second field left out there are 25
+        // holes a second; a tester's P1 showed them about once a second, no frame lost.)
+        int placed = 0;                                          // (1: by the stamps, to the bin; 2: by the unit's after it, less nx's own stretch)
         if (gap) {
             d->st.seq_gaps++;
             const uint32_t du = (nx->seq - un->seq) * 2u + nx->idx - un->idx;
-            if (un->r < U && nx->r < U && du < 4000) pos0n = d->pos0 + 7 * (int64_t)(uint32_t)(nx->mc - un->mc) - 168 * (int64_t)(SLq[nx->r] - SLq[un->r]);
-            else pos0n = d->pos0 + 168 * (int64_t)2270 * (du ? du : 1);
+            pos0n = d->pos0 + 168 * ((int64_t)2270 * (du ? du : 1) - (d->one ? 2 * (int64_t)(((du ? du : 1) + !un->idx) / 2) : 0));
+            const int own = un->r < U, two = nx->r >= U && !nx->idx && n2 && n2->idx == 1 && n2->seq == nx->seq && n2->r < U;
+            if (du < 4000 && (own || (d->anc_ok && !d->old_gap)) && (nx->r < U || (two && !d->old_gap))) {
+                // (un without one: the last unit's that had one, the units since then counted on from there)
+                const uint32_t mc0 = own ? un->mc : d->anc_m32, dm = (nx->r < U ? nx->mc : n2->mc) - mc0;
+                const int64_t b0 = own ? d->pos0 + 168 * (int64_t)SLq[un->r] : d->anc_bin;
+                const int64_t at = b0 + 7 * (int64_t)dm - 168 * (int64_t)(nx->r < U ? SLq[nx->r] : USPAN(d, nx->idx) + SLq[n2->r]);
+                // (Both with a stamp of their own: the stamps' time, however far from the count of frames - a hole need not be whole frames
+                // long, and one 202 us longer than its count cost the line lock for as long as the count was believed. Only a place
+                // told by a neighbour's stamp has to agree with the count.)
+                const int direct = own && nx->r < U, odd = dm & 1;
+                if (d->old_gap || direct || (!odd && llabs(at - pos0n) < 168 * 2000)) { pos0n = at; placed = d->old_gap || odd ? 0 : nx->r < U ? 1 : 2; }
+            }
+            d->st.gap_placed += placed == 1; d->st.gap_second += placed == 2;
         }
         if (live && !pair1) {
             // its phase from its own signal, the place moved by less than a native sample
             phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
-            const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
-            int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
+            int sh;
+            if (placed == 2) {                                   // (nx's own stretch lies between its start and the stamp: 0 to 8 steps, those that fit)
+                const int v0 = (int)(pos0n % 125); jump_t j_[16]; int r_, k = 0; int32_t c0 = 0, c1;
+                for (int i = 0; i <= 8; i++) { tl_place(d, (v0 - 14 * i + 125) % 125, i, -1, 0, j_, &r_, &c1); if (!r_ && (!i || c1 < c0)) { c0 = c1; k = i; } }
+                pos0n -= 14 * (int64_t)k;
+            }
+            if (placed) sh = tl_confirm(d, (int)(pos0n % 125));
+            else {
+                const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
+                sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
+            }
             pos0n += sh; drift_moved(d, sh);
         }
     }
@@ -4016,8 +4415,11 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // the stamps place those.)
     if (pair2 && live && !carry && d->pair_acq) {
         phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
-        const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
-        int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
+        // (on a signal that is not weak the stamps' place counts here too, as behind a hole: a unit in the vertical
+        // interval, or one with the radio's stretch in it, says any phase, and one in ten pairs was left 3 to 12 bins off by it)
+        int sh;
+        if (d->join && !d->wkv && !d->old_gap) sh = tl_confirm(d, (int)(pos0n % 125));
+        else { const int v2 = tl_acquire(d, NULL); d->st.tl_acq++; sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125; }
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) fprintf(stderr, "pairacq u %lld sh %d wkv %d\n", (long long)d->ucount, sh, d->wkv);
 #endif
@@ -4029,7 +4431,8 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         d->anc_bin = d->pos0 + 168 * (int64_t)SLq[un->r]; d->anc_ok = 1;
     }
     if (d->hold_ms > 0) fade_scan(d, rawn, nx->ant, pos0n);     // (the next unit's: a line begun in this one ends there at the latest, and line_begin has to know)
-    unit_run(d, raw, rawn, un->ant, nx->ant, d->pos0, pos0n, jmp, nj);
+    d->seam = SEAM(d, un->idx);
+    if (d->sp) sp_unit(d, raw, rawn, un->ant, nx->ant, d->pos0, pos0n, jmp, nj); else unit_run(d, raw, rawn, un->ant, nx->ant, d->pos0, pos0n, jmp, nj);
     hole_scan(d, raw, un->ant, d->pos0);                        // (after it: the reads are in the cache then)
     d->pos0 = pos0n; d->tl_v = (int)(pos0n % 125);
     d->ucount++; d->st.units++;
@@ -4040,6 +4443,7 @@ static int pf_frame(aaf_t *d, const uint8_t *p, size_t len);
 static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len);
 static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len);
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
+    pf_thread();                                                 // (this thread's scratch, for all below)
     if (!d->stg_on) return aaf_frame_(d, p, len);
     d->stg_last = stg_now(); d->stg_cur = 0;
     const int r = aaf_frame_(d, p, len);
@@ -4054,16 +4458,21 @@ static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len) {
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;
+    // (frames the radio itself throws away - its bus not read in time - are not in its frame count, only here,
+    // in reads. Unseen, the decoder went on as if the next frame followed on: the lines a part of a line off each time.)
+    seq += lost / (2 * U);
+    if (d->sp) sp_begin(d);
     if (d->pf_live) aaf_restart(d);                              // (pair frames before: a new stream)
     if (d->au_pairs) { d->au_pairs = 0; if (d->au_on) au_weights(d); }   // (the sound's weights mode 59's again)
-    const uint8_t *s = p + 78;
+    { const int one = p[25] >> 7 & 1; if (one != d->one) { aaf_restart(d); d->one = one; } }
+    const uint8_t *s = p + 78; const int ub = 2 * U;
     uint32_t fmc; memcpy(&fmc, p + 16, 4);
     if (d->pu.valid && seq - d->pu.seq - 0u > 2000u) { if (seq < 8) aaf_restart_soft(d); else aaf_restart(d); }   // (the count went back, or far on: another stream; from 0 again: asked for anew)
     if (d->rs_pend) rs_resume(d, fmc);
     d->fmc_prev = fmc; d->fmc_ok = 1;
     d->st.frames++; d->st.lost = lost;
     for (int u = 0; u < 2; u++) {
-        struct unit cur; const uint8_t *q = s + 2 * U * u;
+        struct unit cur; const uint8_t *q = s + ub * u;
         memcpy(&cur.r, p + (u ? 54 : 44), 2); memcpy(&cur.mc, p + (u ? 50 : 46), 4);
         cur.seq = seq; cur.idx = (uint8_t)u; cur.ant = (p[25] >> u) & 1; cur.valid = 1;
         dc_take(d, cur.ant, q);
@@ -4076,8 +4485,8 @@ static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len) {
             // waits for it (its rows come out one frame, 0.27 ms, later, the rows after it as ever - it is decoded
             // with the frame's second unit, which waits for the next frame anyway), but not near a field's end,
             // where the field would be handed out that much later: there the search as it was.
-            const int base = d->pal ? 312 : 262;
-            if (u && d->pair && d->pu.r < U && cur.r >= U && d->pu.seq == seq && d->locked && !d->fast && d->vlock && !d->vprov && d->field_line >= 2 && d->field_line < base - 14
+            const int base = FS(pal) ? 312 : 262;
+            if (u && d->pair && d->pu.r < U && cur.r >= U && d->pu.seq == seq && FS(locked) && !FS(fast) && FS(vlock) && !FS(vprov) && FS(field_line) >= 2 && FS(field_line) < base - 14
                 && __builtin_popcountll(d->ns_hist) < 15) { d->hu = d->pu; d->hraw = d->praw; }
             else process_unit(d, &d->pu, &cur, d->praw, q, n2.valid ? &n2 : NULL);
         }
@@ -4094,11 +4503,14 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
         double f = 0, D = 0, tone = 0, dev = 0; const char *e = getenv("AAF_AUDIO_INJ");
         if (e && sscanf(e, "%lf,%lf,%lf,%lf", &f, &D, &tone, &dev) == 4 && f >= 100 && tone > 0) { d->inj_on = 1; d->inj_f = f * 1e3; d->inj_b = D / f; d->inj_tone = tone; d->inj_mi = dev * 1e3 / tone; }
     }
-    d->fb = malloc((2 * FB_N + 20480) * sizeof(int16_t));
+    d->fb = malloc((2 * FB_N + 20480 + GAP_MAX) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->fluid = getenv("AAF_FLUID") ? atoi(getenv("AAF_FLUID")) : 7; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->wkc = getenv("AAF_WKC") ? atoi(getenv("AAF_WKC")) : 1; d->lf_m1 = getenv("AAF_LFMODEL") && atoi(getenv("AAF_LFMODEL")) == 1; d->lf_n0 = 0.08f; d->lf_n1 = 0.30f; if (getenv("AAF_LFF")) sscanf(getenv("AAF_LFF"), "%f,%f", &d->lf_n0, &d->lf_n1); if (!(d->lf_n1 > d->lf_n0)) d->lf_n1 = d->lf_n0 + 0.01f; d->lvf = getenv("AAF_WKLF") ? atoi(getenv("AAF_WKLF")) : 12; d->pf_envm = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 2; d->wk_pvr = -1; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_tw = getenv("AAF_PFTW") ? atoi(getenv("AAF_PFTW")) : 1; d->pf_top = getenv("AAF_PFTOP") ? atoi(getenv("AAF_PFTOP")) : 1; d->pf_twr = getenv("AAF_PFTWR") ? atoi(getenv("AAF_PFTWR")) : 1; d->tw_need = 3; d->tk_need = 3; d->tw_fault = getenv("AAF_TWFAULT") ? atof(getenv("AAF_TWFAULT")) : -1; d->tw_fault_k = getenv("AAF_TWFAULTK") ? atoi(getenv("AAF_TWFAULTK")) : 1; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->pf_eas = getenv("AAF_PFEAS") ? (float)atof(getenv("AAF_PFEAS")) : 1.5f; d->pf_eage = getenv("AAF_PFEAGE") ? atoi(getenv("AAF_PFEAGE")) : 8000; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    { const char *e = getenv("AAF_SHORTWEAK"); const double db = e ? atof(e) : 13; d->wf_k = db > 0 ? (float)pow(10, db / 10) : 0; }
+    d->keep_n = getenv("AAF_KEEP") ? atoi(getenv("AAF_KEEP")) : 0; if (d->keep_n <= 0) d->keep_n = -1; keep_none(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->old_gap = getenv("AAF_GAPOLD") && atoi(getenv("AAF_GAPOLD")); d->no_hole_fill = getenv("AAF_HOLEFILL") && !atoi(getenv("AAF_HOLEFILL")); d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->fluid = getenv("AAF_FLUID") ? atoi(getenv("AAF_FLUID")) : 7; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->wkc = getenv("AAF_WKC") ? atoi(getenv("AAF_WKC")) : 1; d->lf_m1 = getenv("AAF_LFMODEL") && atoi(getenv("AAF_LFMODEL")) == 1; d->lf_n0 = 0.08f; d->lf_n1 = 0.30f; if (getenv("AAF_LFF")) sscanf(getenv("AAF_LFF"), "%f,%f", &d->lf_n0, &d->lf_n1); if (!(d->lf_n1 > d->lf_n0)) d->lf_n1 = d->lf_n0 + 0.01f; d->lvf = getenv("AAF_WKLF") ? atoi(getenv("AAF_WKLF")) : 12; d->pf_envm = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 2; d->wk_pvr = -1; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_tw = getenv("AAF_PFTW") ? atoi(getenv("AAF_PFTW")) : 1; d->pf_top = getenv("AAF_PFTOP") ? atoi(getenv("AAF_PFTOP")) : 1; d->pf_twr = getenv("AAF_PFTWR") ? atoi(getenv("AAF_PFTWR")) : 1; d->tw_need = 3; d->tk_need = 3; d->tw_fault = getenv("AAF_TWFAULT") ? atof(getenv("AAF_TWFAULT")) : -1; d->tw_fault_k = getenv("AAF_TWFAULTK") ? atoi(getenv("AAF_TWFAULTK")) : 1; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->pf_eas = getenv("AAF_PFEAS") ? (float)atof(getenv("AAF_PFEAS")) : 1.5f; d->pf_eage = getenv("AAF_PFEAGE") ? atoi(getenv("AAF_PFEAGE")) : 8000; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->em_row = -1; d->lf_gpal = d->lf_tpal = -1;                 // (the level colour fix's model and table: none yet)
+    d->join = getenv("AAF_JOIN") ? atoi(getenv("AAF_JOIN")) : 0;
     d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
@@ -4112,8 +4524,8 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
 static void pf_free(aaf_t *d);
 static void pf_reset(aaf_t *d);
 static void pf_pipe_stop(aaf_t *d);
-void aaf_free(aaf_t *d) { if (!d) return; pf_pipe_stop(d); pf_free(d); free(d->wk_thb); free(d->gr_y); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
-void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
+void aaf_free(aaf_t *d) { if (!d) return; aaf_set_split(d, 0, -1, NULL); pf_pipe_stop(d); pf_free(d); free(d->wk_thb); free(d->gr_y); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
+void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { sp_sync(d); d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }
 void aaf_set_detail(aaf_t *d, int mode) { d->detail = mode < 0 ? 0 : mode > 3 ? 3 : mode; }
@@ -4150,7 +4562,7 @@ void aaf_set_pair_edges(aaf_t *d, double slots) { if (!getenv("AAF_PFEC")) d->pf
 void aaf_pair_cheap(aaf_t *d, int on) { d->pf_cheap = on != 0; }
 const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest == 3 ? NRES : rest == 2 ? NR8S : rest ? NRE : NR8; }
 int aaf_nr_strong(const aaf_t *d) { return d->nr_str; }
-void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }
+void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on != d->nr_on) sp_sync(d); if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }
 void aaf_set_nosignal(aaf_t *d, int mode) { d->nosig = mode < 0 || mode > 2 ? 0 : mode; }
 void aaf_set_fade_hold(aaf_t *d, int ms) { if (!getenv("AAF_HOLD")) d->hold_ms = ms < 0 ? 0 : ms > 5000 ? 5000 : ms; }   // (the menu's Fade hold, ms; 0 off. AAF_HOLD holds for tests)
 void aaf_set_click_repair(aaf_t *d, int on) { if (!getenv("AAF_CR")) d->cr_mode = on != 0; }   // (the menu's Click repair)
@@ -4158,7 +4570,8 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 // the stream starts again (requested anew, another mode before): the unit kept is dropped, the reads' places in
 // time and the lines are found afresh
 void aaf_restart(aaf_t *d) {
-    d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_try[0] = d->bk_try[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
+    sp_sync(d);
+    d->pu.valid = 0; d->hu.valid = 0; keep_none(d); d->wf_u = 0; d->wf_s1 = d->wf_q1 = -1e18; d->wf_s0 = d->wf_q0 = -1e18; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_try[0] = d->bk_try[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0; d->acq.act = 0;
@@ -4168,9 +4581,10 @@ void aaf_restart(aaf_t *d) {
 // signal): the line and the vertical lock are dropped and found again, with them the levels (a new lock measures
 // its own); the reads' places stay.
 void aaf_retune(aaf_t *d) {
+    sp_sync(d);
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0;
-    d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->acq.act = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->st.retunes++;
+    keep_none(d); d->wf_u = 0; d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->acq.act = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->st.retunes++;
     d->fd_ref = 0; d->fd_good = 0;                                  // (another channel is not a fade: its level is its own, and the channel left is not held - it stayed for the hold time, live 2026-12-11)
 }
 // The stream starts again a moment after it stopped, the same signal behind it (the antenna setting changed: the
@@ -4186,6 +4600,7 @@ void aaf_retune(aaf_t *d) {
 // recordings between 110 079 and 110 205), and it runs on through a new request (antsw2: 251 502 and 247 866 cycles
 // from the last frame of one stream to the first of the next, 108 964 between neighbours).
 void aaf_restart_soft(aaf_t *d) {
+    sp_sync(d);
     const int had = d->locked && d->vlock && !d->vprov && d->ln_on && d->field_line >= 1 && d->fmc_ok && d->pu.valid;
     const double ls = d->ls, L = d->L; const int pal = d->pal, row = d->field_line - 1, tog = d->toggle;
     aaf_restart(d);
@@ -4197,7 +4612,7 @@ void aaf_restart_soft(aaf_t *d) {
 // earlier on the new count)
 static void rs_resume(aaf_t *d, uint32_t fmc) {
     const double gap = (double)(uint32_t)(fmc - d->fmc_prev) / 24.0 - 2270.0;
-    d->rs_pend = 0;
+    d->rs_pend = 0; sp_sync(d);
     if (gap < -200.0 || gap > 8000.0 * US) return;                 // (8 ms and more: not this, the raster starts as it does)
     d->ns_on = 1; d->ns_t = d->rs_ls - gap; d->ns_L = d->rs_L; d->ns_pal = d->rs_pal; d->ns_row = d->rs_row; d->ns_tog = d->rs_tog; d->ns_lev = 0;
     d->rs_quiet = 1; d->rs_until = d->rs_ls + 12000.0 * US;        // (no lock in 12 ms: the signal is not there, the raster draws what there is)
@@ -4221,12 +4636,12 @@ int aaf_hole(const aaf_t *d, float *field_line, int *valid, int *pal, double *po
 }
 double aaf_head(const aaf_t *d) { return (double)(d->fb_n0 + d->fb_n) + d->slip; }
 int aaf_row_time(const aaf_t *d, double *start, double *per, double *head) {
-    if (!d->anc_ok) { *start = *per = *head = 0; return 0; }
-    const double base = (double)d->anc_mc + (double)(OP - d->anc_bin) / 7.0;
+    if (!BI(anc_ok)) { *start = *per = *head = 0; return 0; }
+    const double base = (double)BI(anc_mc) + (double)(OP - BI(anc_bin)) / 7.0;
     *start = base + 24.0 * d->lt_ls + LT_OFF; *per = 24.0 * d->L; *head = base + 24.0 * ((double)(d->fb_n0 + d->fb_n) + d->slip);
     return d->locked ? 1 : 2;
 }
-uint64_t aaf_mc64(const aaf_t *d, uint32_t mc) { return d->anc_ok ? d->anc_mc + (uint64_t)(int64_t)(int32_t)(mc - d->anc_m32) : 0; }
+uint64_t aaf_mc64(const aaf_t *d, uint32_t mc) { return BI(anc_ok) ? BI(anc_mc) + (uint64_t)(int64_t)(int32_t)(mc - BI(anc_m32)) : 0; }
 uint64_t aaf_health_events(const aaf_t *d) { return __atomic_load_n(&d->st.lock_losses, __ATOMIC_RELAXED) + __atomic_load_n(&d->st.relevel, __ATOMIC_RELAXED); }
 void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     *st = d->st;
@@ -4272,3 +4687,4 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
 }
 
 #include "aaf_pairs.inc"
+int aaf_reserve(int threads) { return aaf_work_reserve(threads) || pf_work_reserve(threads) ? -1 : 0; }

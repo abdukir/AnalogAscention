@@ -226,13 +226,13 @@ static void pf_fuse_c(const uint8_t *s, const int32_t *W, const int16_t *dc, int
     }
     sum[0] += s0; sum[1] += s1; sum[2] += s2; sum[3] += s3;
 }
+static inline uint32_t pf_pk(int a, int b, int c, int e) { return (uint32_t)(uint8_t)a | (uint32_t)(uint8_t)b << 8 | (uint32_t)(uint8_t)c << 16 | (uint32_t)(uint8_t)e << 24; }
 #if defined(AAF_NEON) && defined(__ARM_FEATURE_DOTPROD)
 #define PF_SDOT 1
 // The same with SDOT: a pair's 4 bytes are one dot-product group, so z's I for 4 pairs is one SDOT on the weights
 // (wAr, wAi, wBr, wBi) - twice, the weights' high 7 bits and low 6 (the bytes are 8-bit) - and Q one more pair of
 // them on (-wAi, wAr, -wBi, wBr). The covariance from the same groups: |a|^2 against the pair masked to A's bytes,
 // 2 Re(a b*) against the pair with its halves swapped, 2 Im(a b*) against (-bQ, bI, aQ, -aI).
-static inline uint32_t pf_pk(int a, int b, int c, int e) { return (uint32_t)(uint8_t)a | (uint32_t)(uint8_t)b << 8 | (uint32_t)(uint8_t)c << 16 | (uint32_t)(uint8_t)e << 24; }
 static inline int pf_lo6(int w) { return ((w + 32) & 63) - 32; }
 static void pf_fuse_neon(const uint8_t *s, const int32_t *W, const int16_t *dc, int8_t *z, int64_t *sum) {
     int32_t KI, KQ; pf_kq(W, dc, &KI, &KQ);
@@ -942,14 +942,24 @@ PF_NI static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int
 // (lv: the places so[j] = lv_k j + lv_b for j in [lv_lo, lv_lo + lv_n), not written - pf_alt_turn)
 #define PF_SO(f, j) ((unsigned)((j) - (f)->lv_lo) < (unsigned)(f)->lv_n ? (f)->lv_k * (j) + (f)->lv_b : (f)->so[j])
 #define PF_TI(f, j) ((f)->sov ? (f)->pos0 + (int64_t)PF_SO(f, j) : (f)->ti[j])
-static __thread uint8_t PF_BQ[PF_W + 16] AL16;                             // (the default rate: a step's read's class, its place in its native sample / 5; 25 a step not 140 bins)
+// A decoding thread's scratch (aa_work.h; pf_work_get at every entry: aaf_frame, aaf_pair_prepare, the stages' threads).
+typedef struct {
+    uint8_t bq[PF_W + 16] AL16, q8[PF_W + 16] AL16, kl[PF_W] AL16; int32_t rel[PF_W + 16] AL16, fl[PF_W + 16] AL16, dc[PF_W] AL16, bsc[PF_W / 64 + 2][25] AL16, d[PF_MAXN] AL16;
+    int64_t spa[PF_W] AL16; int16_t r[PF_W] AL16, dd[PF_W + 8] AL16, pa[PF_W] AL16, de[PF_W] AL16, fa[PF_W + 32] AL16, sg[PF_W + 16] AL16, cs[PF_W / 2 + 16] AL16, ck[PF_W / 2 + 16] AL16, lpt[PF_W + 48] AL16;
+    int8_t cb[PF_W + 16] AL16, k1[PF_W + 16] AL16, ze[4 * PF_MAXN] AL16;
+} pf_work_t;
+AA_WORK(pf_work, pf_work_t)
+static void pf_thread(void) { pf_work_get(); }
+#define PF_BQ (pf_work_p->bq)                             // (the default rate: a step's read's class, its place in its native sample / 5; 25 a step not 140 bins)
 static int16_t PF_NT_DQ[125][8] AL16; static uint8_t PF_NT_Q[125][8];
 static int16_t PF_NT2_DQ[125][8] AL16; static uint16_t PF_NT2_B[125][8] AL16;   // (the same for 8 reads 280 bins apart - one chain: lengths 250 / 375, each 375 counted as not 125 / 250)   // (8 reads 140 bins apart from place rho in its native sample: the steps' lengths, the reads' classes - pf_get)
 #if defined(AAF_NEON)
 // (the default rate) pf_nats' numbers 8 at a time: the places from the first's (S0 = sp[0] + phi = 125 qB + rB, all
 // later ones within 2^25 bins on), each native sample's start 125 floor((rB + rel) / 125) on from 125 qB - phi (the
 // division a multiply: exact below 5.4e7), the steps' lengths and classes from those. 0: not taken (left to the scalar)
-static __thread int32_t PF_REL[PF_W + 16] AL16; static __thread int32_t PF_FL[PF_W + 16] AL16; static __thread uint8_t PF_Q8[PF_W + 16] AL16;
+#define PF_REL (pf_work_p->rel)
+#define PF_FL (pf_work_p->fl)
+#define PF_Q8 (pf_work_p->q8)
 static int pf_nats_beat_neon(pf_t *f, int nw) {
     const int64_t S0 = f->sp[0] + f->phi; if (S0 < 0 || nw < 16) return 0;
     const int64_t qB = S0 / 125; const int32_t rB = (int32_t)(S0 - 125 * qB); const int64_t base = 125 * qB - f->phi;
@@ -1351,7 +1361,7 @@ static inline int pf_kerr(int y, int k, int T1, int ref) {
 // whole cycles: the grid's phase within the cycle (any of the 125 bins) is found once on a whole unit (only the
 // reads that land on a sample's first bin tell a bin from the next), each unit then only its whole cycles off
 // (phi + 7 e, e within 8 of the units before's mean).
-static __thread int32_t PF_DC[PF_W];                                     // (pf_phase_fit2's per step costs: the default rate's phase refined from them, pf_beat_phase)
+#define PF_DC (pf_work_p->dc)                                     // (pf_phase_fit2's per step costs: the default rate's phase refined from them, pf_beat_phase)
 #if defined(AAF_NEON)
 // (pf_phase_fit2's per-step figures, 8 at a time, for steps of one or two reads (140 / 280 bins: km = kl = 1 / 2):
 // the rate a native sample r (km 1: a itself, RQ 32768; km 2: (a + 1) >> 1, RQ 16384), then for i in [i0, i1) the
@@ -1414,7 +1424,7 @@ static __thread int64_t PF_H1[125], PF_H2[125]; static __thread int PF_HN;      
 static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16_t *PP, int n, const int *cand, int nc) {
     (void)d;
     int64_t b2c = INT64_MAX;
-    int32_t *Dc = PF_DC; static __thread int16_t r[PF_W] AL16, Dd[PF_W + 8] AL16; static __thread uint8_t kl[PF_W];
+    int32_t *Dc = PF_DC; int16_t *const r = pf_work_p->r, *const Dd = pf_work_p->dd; uint8_t *const kl = pf_work_p->kl;
     if (n > PF_W) n = PF_W;
     (void)f;
     const int T1 = f->T1c;
@@ -1556,7 +1566,8 @@ static void pf_beat_phase(aaf_t *d, pf_t *f, const int64_t *SP, int n) {   // (S
 }
 // (the default rate) the fit's samples: chain A's reads alone in [i0, i1) of the unit (steps of 280 bins: half the
 // work, and none of B's place), at most mx; their count
-static __thread int64_t PF_SPA[PF_W]; static __thread int16_t PF_PA[PF_W] AL16;
+#define PF_SPA (pf_work_p->spa)
+#define PF_PA (pf_work_p->pa)
 static int pf_a_sel(const pf_t *f, int nh, int i0, int i1, int mx, int64_t add, int h) {
     const int32_t G7 = 7 * f->G; int n = 0;
 #if defined(AAF_NEON)
@@ -1666,7 +1677,7 @@ static int pf_a_only(const pf_t *f, int nh, int i0, int i1, int mx, int64_t add)
 #ifndef PF_BH
 #define PF_BH 15000
 #endif
-static __thread int16_t PF_DE[PF_W] AL16;
+#define PF_DE (pf_work_p->de)
 static inline int16_t pf_beat_de1(const pf_t *f, int j) {
     const int m = cr_med4(f->r0[j - 2], f->r0[j - 1], f->r0[j + 1], f->r0[j + 2]), a = f->A[j];
     if (m <= PF_BMIN && m >= -PF_BMIN) return 0;
@@ -1686,7 +1697,9 @@ static void pf_beat_de8_neon(const pf_t *f, int j, int n8) {   // (pf_beat_de1 f
     }
 }
 #endif
-static __thread int32_t PF_BSC[PF_W / PF_BB + 2][25]; static __thread int PF_BO[PF_W / PF_BB + 2];   // (per block the 25 classes' costs; its reads' offset, bins)
+_Static_assert(PF_BB == 64, "pf_work_t");
+#define PF_BSC (pf_work_p->bsc)
+ static __thread int PF_BO[PF_W / PF_BB + 2];   // (per block the 25 classes' costs; its reads' offset, bins)
 // one block's sums by class (steps i .. b1 - 1, their costs in PF_DE) into D (50: the second half for the scores)
 static inline void pf_bc_sums(const pf_t *f, int nw, int i, int b1, int32_t *D) {
 #if defined(AAF_NEON) && !defined(PF_NO_NEON_CHECK)
@@ -1878,7 +1891,7 @@ static int pf_beat_refit_fast(aaf_t *d, pf_t *f, int nw, int nb) {
 // a sample a read skipped gets the cubic through its two neighbours either side (the step of two split as S / 2 +
 // (s_before - s_after) / 6, each of those a native sample's), longer ones the straight line. Returns the samples, or
 // -1 (a step not a whole number of native samples, or over PF_KMAX of them: left as it is)
-static __thread int16_t PF_FA[PF_W + 32] AL16;                   // (pf_fill's samples, then A; this and the other scratch arrays one a thread: the pipeline's two stages and more decoders than one)
+#define PF_FA (pf_work_p->fa)                   // (pf_fill's samples, then A; this and the other scratch arrays one a thread: the pipeline's two stages and more decoders than one)
 static inline int pf_fill_a1(int a, int ap, int an) { return (int)(((int64_t)(3 * a + ap - an) * 357913942) >> 31); }   // ((3 a + ap - an) / 6, floor less a hair: NEON's vqdmulh exactly)
 #if defined(AAF_NEON)
 static uint8_t PF_FT[256][32];                                   // (per mask of the 8 steps two samples long: the 16-sample window's bytes in order)
@@ -1972,7 +1985,9 @@ static const int32_t PF_RK[3 * PF_KMAX + 1] = {0, 65536, 32768, 21845, 16384, 13
 // (each read's chain - 1 B - and each step's native samples - 0 a step of another length - once a unit: no remainder a
 // step. The first try took so % 280 twice and dq / 125 three times a step on every dual unit: 210 us a frame on the
 // A55, 9a9a9bb)
-static __thread int8_t PF_CB[PF_W + 16] AL16, PF_K1[PF_W + 16] AL16; static __thread int16_t PF_SG[PF_W + 16] AL16;   // (SG: CB[j + 1] - CB[j], the apply's)
+#define PF_CB (pf_work_p->cb)
+#define PF_K1 (pf_work_p->k1)
+#define PF_SG (pf_work_p->sg)   // (SG: CB[j + 1] - CB[j], the apply's)
 static void pf_bd_cb_gen(const pf_t *f, int j, int j1) {        // (PF_CB for reads j .. j1 - 1 from their places)
 #if defined(AAF_NEON)
     if (f->neon_ok) {                                            // (8 reads at a time: x - 280 round(x / 280) in floats, exact for |x| < 2^22 - a unit's places)
@@ -2259,7 +2274,8 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw, int meas, int gate, const pf_bd
 // Integers; C and NEON the same. After B's delay (with AA_PAIR_BD2, B's delay on the second stage, before it). AAF_PFCOMB=0:
 // off.
 static const int16_t PF_RQ12[16] = {0, 4096, 2048, 1365, 1024, 819, 683, 585, 512, 455, 410, 0, 0, 0, 0, 0};   // (4096 / ks, rounded: Q12 keeps the products in 32 bits)
-static __thread int16_t PF_CS[PF_W / 2 + 16] AL16, PF_CK[PF_W / 2 + 16] AL16;   // (per worse sample: its pair's rate, its pair's native samples (0: not whole))
+#define PF_CS (pf_work_p->cs)
+#define PF_CK (pf_work_p->ck)   // (per worse sample: its pair's rate, its pair's native samples (0: not whole))
 static inline int pf_cmb_k(int dt) { return dt >= 125 && dt <= 125 * PF_KMAX && dt % 125 == 0 ? dt / 125 : 0; }
 static inline int16_t pf_cmb_s16(int32_t v) { return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 static void pf_comb(aaf_t *d, pf_t *f, int nw) {
@@ -2361,7 +2377,7 @@ static void pf_comb(aaf_t *d, pf_t *f, int nw) {
 // p12/rec_lo2250 37.3 -> 40.5, rec_afcon 39.0 -> 42.6, the burst's gain kept (0.71). The unit's first and last 6
 // left as they are. C and NEON the same integers.
 static const int16_t PF_LP13[13] = {-3, 4, 6, -9, -7, 39, 68, 39, -7, -9, 6, 4, -3};
-static __thread int16_t PF_LPT[PF_W + 48] AL16;
+#define PF_LPT (pf_work_p->lpt)
 static void pf_lowpass_c(int16_t *x, int m) {                   // (each tap's pair summed in 16 bits, as the vector does - the rates are far inside)
     memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
     for (int i = 6; i < m - 6; i++) {
@@ -3082,7 +3098,7 @@ static int pf_phase_fit(const aaf_t *d, pf_t *f, int j0, int n, const int *cand,
     (void)d;
     const int klo = (7 * f->G) / 125, kmj = (7 * f->G + 62) / 125, T1 = f->T1c;   // (the shorter length, and the more common one: the rates' reference)
     if (klo < 1 || klo >= PF_KMAX) return cand[0];
-    static __thread int32_t D[PF_MAXN];
+    int32_t *const D = pf_work_p->d;
     int16_t r[PF_MAXN];
     for (int i = 0; i < n - 1; i++) {
         const int16_t y = (int16_t)(f->P[j0 + i] - f->P[j0 + i + 1]);
@@ -3506,7 +3522,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     d->st.pf_pipe_units = pp->n; d->st.pf_pipe_waits = pp->waits; d->st.pf_pipe_lat_us = pp->lat_sum / (double)pp->n; d->st.pf_pipe_lat_max_us = pp->lat_max; d->st.pf_pipe_back_us = pp->back_sum / (double)pp->n;
 }
 static void *pf_pipe_main(void *arg) {
-    aaf_t *d = arg; struct pf_pipe *pp = d->pp; aaf_tl_back = 1;
+    aaf_t *d = arg; struct pf_pipe *pp = d->pp; aaf_tl_back = 1; pf_work_get(); aaf_work_get();
 #if defined(__linux__)
     if (pp->cpu >= 0) { cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(pp->cpu, &cs); pthread_setaffinity_np(pthread_self(), sizeof cs, &cs); }
 #endif
@@ -3542,7 +3558,7 @@ static pf_pkt_t *pf_pipe_slot(aaf_t *d, pf_t *f) {
     if (pp->lag) { const int i = (int)((pp->head - 2) & 3); f->sn_lk = pp->snap[i].lk; f->T1c = pp->snap[i].T1w; memcpy(f->sn_iq, pp->snap[i].iq, sizeof f->sn_iq); f->sn_rip = pp->snap[i].rip; f->sn_lc = pp->snap[i].lc; }   // (the two after a sync: the state at the sync, pf_pipe_snap0 - the second stage may be on the first of them already)
     pf_pkt_t *k = pp->pk[pp->head % PF_NPK]; k->idx = pp->head; return k;
 }
-static void pf_pipe_run_pend(aaf_t *d) {                         // (in turn, lagged: the unit before's second stage now)
+static void pf_pipe_run_pend(aaf_t *d) { pf_thread();                         // (in turn, lagged: the unit before's second stage now)
     struct pf_pipe *pp = d->pp; if (!pp->pend) return;
     aaf_tl_back = 1; pf_back_unit(d, pp->fb, pp->pk[pp->tail % PF_NPK]); aaf_tl_back = 0; pp->tail++; pp->pend = 0;
 }
@@ -3576,7 +3592,7 @@ static void pf_pipe_sync(aaf_t *d) {
         if (h) d->st.pf_pipe_lat_p99_us = 2.0 * (i + 1); else d->st.pf_pipe_back_p99_us = 2.0 * (i + 1);
     }
 }
-void aaf_pipe_sync(aaf_t *d) { if (d) pf_pipe_sync(d); }
+void aaf_pipe_sync(aaf_t *d) { if (d) { sp_sync(d); pf_pipe_sync(d); } }
 void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu)) { d->pp_hook = start; }
 void aaf_set_pair_spin(aaf_t *d, int us) { d->pp_spin = us < 0 ? 0 : us > 1000 ? 1000 : us; }
 static void pf_mid_stop(aaf_t *d);
@@ -3602,7 +3618,7 @@ void aaf_set_pair_pipeline(aaf_t *d, int cpu) {
     pp->cpu = cpu; pp->threaded = cpu >= -1; pp->lag = cpu != -2; pp->run = 1; pp->bd2 = getenv("AA_PAIR_BD2") ? atoi(getenv("AA_PAIR_BD2")) : 0; if (pp->bd2 < 0 || pp->bd2 > 2) pp->bd2 = 0; d->pp = pp; pf_pipe_snap0(d);
     if (pp->threaded) {
         pthread_mutex_init(&pp->mu, NULL); pthread_cond_init(&pp->cv_in, NULL); pthread_cond_init(&pp->cv_out, NULL);
-        if (pthread_create(&pp->th, NULL, pf_pipe_main, d)) { pthread_mutex_destroy(&pp->mu); pthread_cond_destroy(&pp->cv_in); pthread_cond_destroy(&pp->cv_out); pp->threaded = 0; d->pp = NULL; for (int i = 0; i < PF_NPK; i++) free(pp->pk[i]); free(fb); free(pp); return; }
+        if (pf_work_reserve(1) || aaf_work_reserve(1) || pthread_create(&pp->th, NULL, pf_pipe_main, d)) { pthread_mutex_destroy(&pp->mu); pthread_cond_destroy(&pp->cv_in); pthread_cond_destroy(&pp->cv_out); pp->threaded = 0; d->pp = NULL; for (int i = 0; i < PF_NPK; i++) free(pp->pk[i]); free(fb); free(pp); return; }
     }
     if (d->pm_set) pf_mid_start(d, d->pm_cpu);
 }
@@ -3743,7 +3759,7 @@ __attribute__((noinline)) static void pf_mid_unit(aaf_t *d, pf_t *f, const pf_mp
         d->st.pf_mid_units = pm->n; d->st.pf_mid_waits = pm->waits; }
 }
 static void *pf_mid_main(void *arg) {
-    aaf_t *d = arg; struct pf_pipe *pp = d->pp; struct pf_mid *pm = pp->pm; aaf_tl_back = 2;
+    aaf_t *d = arg; struct pf_pipe *pp = d->pp; struct pf_mid *pm = pp->pm; aaf_tl_back = 2; pf_work_get(); aaf_work_get();
 #if defined(__linux__)
     if (pm->cpu >= 0) { cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(pm->cpu, &cs); pthread_setaffinity_np(pthread_self(), sizeof cs, &cs); }
 #endif
@@ -3785,7 +3801,7 @@ static void pf_mid_start(aaf_t *d, int cpu) {
     pp->pm = pm;
     if (pm->threaded) {
         pthread_mutex_init(&pm->mu, NULL); pthread_cond_init(&pm->cv_in, NULL); pthread_cond_init(&pm->cv_out, NULL);
-        if (pthread_create(&pm->th, NULL, pf_mid_main, d)) { pthread_mutex_destroy(&pm->mu); pthread_cond_destroy(&pm->cv_in); pthread_cond_destroy(&pm->cv_out); pm->threaded = 0; }   // (no thread: in turn)
+        if (pf_work_reserve(1) || aaf_work_reserve(1) || pthread_create(&pm->th, NULL, pf_mid_main, d)) { pthread_mutex_destroy(&pm->mu); pthread_cond_destroy(&pm->cv_in); pthread_cond_destroy(&pm->cv_out); pm->threaded = 0; }   // (no thread: in turn)
     }
 }
 void aaf_set_pair_mid(aaf_t *d, int cpu) { d->pm_set = cpu >= -3; d->pm_cpu = cpu; }
@@ -3831,7 +3847,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // balance is not learned into A's (d->env_sw). AAF_PFENV=0: chain A's always, as before)
     // (AAF_PFENV 2, the default since weakstage: each chain's figures from its own samples, no swap - pf_env_take, pf_rate)
     const int erm = pf_erm(f), sw = d->pf_envm == 1 && f->alt && !f->kind && pf_one_chain(f) && f->cmode[0] == 2;
-    static __thread int8_t ZE[4 * PF_MAXN] AL16;
+    int8_t *const ZE = pf_work_p->ze;
     const int8_t *ez = f->z;
     if (sw) { int8_t *o = piped ? pk->z : ZE; pf_swap_pairs(f->z, o, 4 * f->N); ez = o; }
     if (piped) { pk->nzb = 4 * f->N; pk->esw = sw; pk->erm = erm; if (!sw) memcpy(pk->z, f->z, (size_t)pk->nzb); }   // (the envelope's samples: the second stage's)
@@ -4124,6 +4140,7 @@ static void pf_geometry(pf_t *f, int G, int N) {
 // the reads from the signal (pf_phase_fit2) and the reads' slips (pf_track).
 void aaf_pair_prepare(aaf_t *d) {                              // (some 100 ms of the A55 at the first units else: a stall, frames dropped)
     pf_t *f = pf_get(d); if (!f) return;
+    pf_work_get();
     static const int L[2] = {140, 280};
     f->wbud = 1 << 30;                                           // (whole, here)
     for (int set = 1; set <= 2; set++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) (void)pf_wget(f, set, L[a], L[b], L[c]);
@@ -4131,7 +4148,7 @@ void aaf_pair_prepare(aaf_t *d) {                              // (some 100 ms o
     f->wbud = 0;
     acq_cnt_prep();
 }
-int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {
+int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) { pf_thread();
     PM(0);
     if (u->flags & 4) return 0;                                 // (an error frame: no pairs)
     int G = (int)((u->p256 + 128) >> 8); if (G >= 38 && G <= 42) G = 40; else if (G >= 49 && G <= 55) G = 52;

@@ -11,7 +11,9 @@
 # source into WORKDIR/.local (about 500 MB to download, 3 GB unpacked), once.
 #
 # Environment:
-#   AA_PROFILE=profiles/<board>.c    Open8030 board profile (default: the VRX Pro's)
+#   AA_SDIO=1                        the image for an AR8030 on SDIO (BetaFPV P1 HD VRX Nano, VR04 HD): the DMA stream's
+#                                    patch, open8030-analog-sdio.patch on top -> firmware/analogascention-sdio.img
+#   AA_PROFILE=profiles/<board>.c    Open8030 board profile (default: the VRX Pro's; with AA_SDIO=1 the Nano's)
 #   OPEN8030_URL=<git url>           a mirror or fork of Open8030 (it must contain the pinned commit)
 #   AA_NO_DOWNLOAD=1                 never download: fail if the toolchain is not prepared yet
 #   AA_ZEPHYR=<dir> AA_TOOLCHAIN=<dir> AA_PYTHON=<python>
@@ -25,8 +27,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=${1:-$here/../build/open8030}
 commit=61f4dc7093f61049491fa8732141c7b1a8f32ad5
 url=${OPEN8030_URL:-https://github.com/gehee/Open8030.git}
-profile=${AA_PROFILE:-profiles/ascent-vrx-pro.c}
-out=$here/analogascention.img
+if [ "${AA_SDIO:-0}" = 1 ]; then
+    name=analogascention-sdio; patches="open8030-analog-dmadiv.patch open8030-analog-sdio.patch"
+    profile=${AA_PROFILE:-profiles/betafpv-p1-nano-vrx.c}; cflags=-DAR_FACTORY_OPTIONAL
+else
+    name=analogascention; patches=open8030-analog.patch
+    profile=${AA_PROFILE:-profiles/ascent-vrx-pro.c}; cflags=-DAR_FORCE_USB
+fi
+out=$here/$name.img
 
 die() { echo "firmware/build.sh: $*" >&2; exit 1; }
 need() { command -v "$1" > /dev/null 2>&1 || die "$1 not found: $2"; }
@@ -55,13 +63,16 @@ cd "$work"
 git cat-file -e "$commit^{commit}" 2> /dev/null || git fetch --quiet origin || die "could not fetch $url"
 git cat-file -e "$commit^{commit}" 2> /dev/null || die "commit $commit is not in $url"
 git checkout --quiet --force --detach "$commit"
-git apply --check "$here/open8030-analog.patch" 2> /dev/null ||
-    die "the patch does not apply to $commit in $work (local changes? try a fresh WORKDIR)"
-git apply "$here/open8030-analog.patch"
+rm -f profiles/betafpv-p1-nano-vrx.c        # (a file the SDIO patch adds: the checkout leaves it)
+for p in $patches; do
+    git apply --check "$here/$p" 2> /dev/null ||
+        die "$p does not apply to $commit in $work (local changes? try a fresh WORKDIR)"
+    git apply "$here/$p"
+done
 [ -f "$profile" ] || die "board profile $profile not found in Open8030 $commit"
 
 # --- the RISC-V toolchain and Zephyr: given, already prepared, or prepared now by Open8030's own pinned procedure ---
-set -- --profile "$profile" --output .local/analogascention.img --cflags=-DAR_FORCE_USB
+set -- --profile "$profile" --output ".local/$name.img" "--cflags=$cflags"
 if [ -n "${AA_ZEPHYR:-}${AA_TOOLCHAIN:-}${AA_PYTHON:-}" ]; then
     [ -n "${AA_ZEPHYR:-}" ] && [ -n "${AA_TOOLCHAIN:-}" ] && [ -n "${AA_PYTHON:-}" ] ||
         die "AA_ZEPHYR, AA_TOOLCHAIN and AA_PYTHON go together"
@@ -84,14 +95,14 @@ fi
 
 # --- build ---
 mkdir -p .local
-rm -f .local/analogascention.img
+rm -f ".local/$name.img"
 python3 ./open8030 image "$@"
-cp .local/analogascention.img "$out"
+cp ".local/$name.img" "$out"
 echo "radio image: $out"
-if (cd "$here" && sha256sum -c --quiet analogascention.img.sha256 2> /dev/null); then
-    echo "sha256 matches firmware/analogascention.img.sha256: $(cut -d' ' -f1 "$here/analogascention.img.sha256")"
+if (cd "$here" && sha256sum -c --quiet "$name.img.sha256" 2> /dev/null); then
+    echo "sha256 matches firmware/$name.img.sha256: $(cut -d' ' -f1 "$here/$name.img.sha256")"
 else
-    echo "sha256 $(sha256sum "$out" | cut -d' ' -f1) differs from the reference in firmware/analogascention.img.sha256"
+    echo "sha256 $(sha256sum "$out" | cut -d' ' -f1) differs from the reference in firmware/$name.img.sha256"
     echo "(expected after a change to the patch, the profile or the toolchain; otherwise see firmware/README.md)"
     exit 2
 fi

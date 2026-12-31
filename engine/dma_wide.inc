@@ -47,7 +47,7 @@ struct dmaw_scratch {
     int32_t bs[DMAW_NB + 1], be[DMAW_NB + 1];
 };
 static int dmaw_cwb(void) { static int v = -1; if (v < 0) { v = getenv("ARDSP_DMAW_CWB") ? atoi(getenv("ARDSP_DMAW_CWB")) : 4; v = v < 3 ? 3 : v > 6 ? 6 : v; } return v; }
-static int dmaw_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW") && atoi(getenv("ARDSP_DMAW")) != 0; return v; }
+static int dmaw_on(void) { static int v = -2; if (v == -2) v = getenv("ARDSP_DMAW") ? atoi(getenv("ARDSP_DMAW")) != 0 : -1; return v >= 0 ? v : ardsp_run_dmaw; }   // the environment (tests) once, else this run's
 // (ARDSP_DMAW_BR=0: no picture-only grid samples at the block change (dmaw_work), as before)
 static int dmaw_br(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMAW_BR") || atoi(getenv("ARDSP_DMAW_BR")) != 0; return v; }
 static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_CURV") ? atoi(getenv("ARDSP_DMAW_CURV")) : 0; return v; }
@@ -1261,7 +1261,11 @@ static int dmaw_g4_stamp(dmaw_g4e_t *E, int64_t pos, uint32_t ts, int ub) {
 // gray(d + 64) | in-frame << 7, d the reads to the nearest unit change (clipped to +-64). Host decodes only (rxfile:
 // the plan and the work of a frame in one thread).)
 static int dmaw_prov_v = -1, dmaw_prov_w = 32, dmaw_prov_u = -1, dmaw_prov_d = -1; static float dmaw_prov_r = 0.3f, dmaw_prov_lo = 0.0f, dmaw_prov_hi = 1.5f;
-static _Thread_local uint8_t dmaw_pst[DMA_MAXS + 8], dmaw_pfa[DMAW_NN + 64];
+// (a worker's scratch, aa_work.h: dmaw_work and dmaw_track get it at their start)
+typedef struct { int16_t e[DMA_MAXS + 4 * 16 + 16] __attribute__((aligned(16))), b1[DMA_MAXS + 4 * 16 + 16] __attribute__((aligned(16))), c16[DMA_MAXS + 4 * 16 + 16] __attribute__((aligned(16))); uint8_t pst[DMA_MAXS + 8], pfa[DMAW_NN + 64], nd[DMAW_NN + 64]; } dmaw_tmp_t;
+AA_WORK(dmaw_tmp, dmaw_tmp_t)
+#define dmaw_pst (dmaw_tmp_p->pst)
+#define dmaw_pfa (dmaw_tmp_p->pfa)
 static uint8_t dmaw_g4m[4096 + 8]; static int dmaw_g4m_k = -1, dmaw_g4m_u0n;
 static inline int dmaw_prov(void) {
     if (dmaw_prov_v < 0) {
@@ -1844,7 +1848,7 @@ static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const 
     // block of 256 reads at a time through all its stages, so that it stays in the A55's 32 KB L1: the whole-frame
     // version's ten arrays were 90 KB a worker and cost 240 us a frame on the box, against 135 for the click repair's rule)
     enum { L = DMAW_TKL, NS = DMA_MAXS + 4 * DMAW_TKL + 16, CH = 256 };
-    static _Thread_local int16_t e_[NS] __attribute__((aligned(16))), b1_[NS] __attribute__((aligned(16))), c16[NS] __attribute__((aligned(16)));
+    _Static_assert(NS == sizeof(((dmaw_tmp_t *)0)->e) / 2, "dmaw_tmp_t"); dmaw_tmp_t *const w_ = dmaw_tmp_get(); int16_t *const e_ = w_->e, *const b1_ = w_->b1, *const c16 = w_->c16;
     const uint8_t *restrict kk = sc->k; int16_t *restrict f = sc->f; const uint8_t *restrict stv = sc->stv, *restrict cz = sc->cz;
     if (n < 4 * L || n > DMA_MAXS) return;
     dmaw_tk_init();
@@ -2398,7 +2402,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
             // median of four, |2 f - (a + b + c + d - min - max)|, is a whole number, and it is within 2 big P exactly
             // where it is within floor(2 big P); P by k as selects (a k outside 1 .. 3 has stv 0). Then in order only
             // the steps with nd set, eight bytes looked at a time, and the two after a change)
-            static _Thread_local uint8_t nd[DMAW_NN + 64];
+            uint8_t *const nd = dmaw_tmp_p->nd;
             int32_t th[4] = {-1, -1, -1, -1};
             for (int k = 1; k < 4; k++) { const float P = 32768.0f / (float)k, lim = big * P; th[k] = (int32_t)floorf(2.0f * lim); }
             const int32_t th1 = th[1], th2 = th[2], th3 = th[3]; const uint8_t *restrict czp = sc->cz;
@@ -2654,5 +2658,6 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     return M;
 }
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
+    dmaw_tmp_get();
     return dmaw_mt ? dmaw_work_t(sc0, pl, buf, tt, out, dmaw_fsf) : dmaw_work_t(sc0, pl, buf, tt, out, 22.4f);
 }

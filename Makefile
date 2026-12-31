@@ -44,11 +44,11 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h app/fusionsel.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h engine/aa_late.h engine/aa_work.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h app/fusionsel.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
 
-$(AAF_OBJ): engine/aaf.c engine/aaf.h engine/aaf_pairs.inc
+$(AAF_OBJ): engine/aaf.c engine/aaf.h engine/aaf_pairs.inc engine/aaf_split.inc engine/aa_work.h
 	@mkdir -p build
 	$(CC) $(AAF_CFLAGS) -c -o $@ engine/aaf.c
 
@@ -142,6 +142,12 @@ shifttest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_shift_test engine/tests/aaf_shift_test.c engine/aaf.c -lm && build/aaf_shift_test
 
+# The fast decoder on two threads, for receivers with two slow cores, and the stream of a radio on SDIO that sends a frame
+# in one transfer (engine/tests/aaf_split_test.c, its stream from aaf_test.c's generator).
+splittest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/aaf_split_test engine/tests/aaf_split_test.c engine/aaf.c -lm && build/aaf_split_test
+
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
@@ -206,4 +212,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest shifttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest shifttest splittest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

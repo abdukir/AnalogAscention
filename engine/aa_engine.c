@@ -25,6 +25,7 @@
 #include "arlink.h"
 #include "arlink_uapi.h"
 #include "ardsp.h"
+#include "aa_late.h"
 #include "aa_latdbg.h"
 #include "aa_fast.h"
 #include "aa_rxlog.h"
@@ -122,9 +123,9 @@ static long futex_op(volatile uint32_t *a, int op, uint32_t v, const struct time
 // again and sleeps only if the word has not moved; the waker makes the work visible, bumps the word, looks whether
 // anybody sleeps. Everything sequentially consistent, so one of the two always sees the other. The sleeps have a
 // 2 ms timeout: the loops still see `running` and do their housekeeping when no frames come.)
-// (With the lean decoder nothing is ever queued for them: the workers then look every 50 ms, the tracker, for its
-// housekeeping (the stream's watchdog four times a second, the lock once), every 20 ms: at 2 ms the four cost 5 % of a core.)
-static const struct timespec wake_to = {0, 2000000}, wake_to_idle_w = {0, 50000000}, wake_to_idle_t = {0, 20000000};
+// (With the lean decoder nothing is ever queued for them: the workers then look every 200 ms, the tracker, for its
+// housekeeping (the stream's watchdog four times a second, the lock once), every 100 ms: at 2 ms the four cost 5 % of a core.)
+static const struct timespec wake_to = {0, 2000000}, wake_to_idle_w = {0, 200000000}, wake_to_idle_t = {0, 100000000};
 static void work_queued(void) {                     // (reader) a block was queued: one sleeping worker, if any
     if (!wake_on_work) return;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1086,6 +1087,11 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     if (dma_nz && h.k <= 8192) dma_noise_add((uint16_t *)smp, (int)h.k);
     r_frames++; r_bytes += len;
     if (*have && !restarted && h.seq != *last_seq + 1) r_lost += h.seq - *last_seq - 1;
+    // (and what the radio threw away itself, its bus not read in time: not in the count, only in the header, in
+    // reads)
+    static uint32_t lost0; const uint32_t gone = h.lost - lost0;
+    if (*have && !restarted && h.k && gone < 1u << 30) r_lost += gone / h.k;
+    lost0 = h.lost;
     *last_seq = h.seq; *have = 1;
     if (__atomic_load_n(&diag_state, __ATOMIC_ACQUIRE) == 1) diag_frame_dma(p, len);   // (as the radio sent it; before the queue test)
     d_flagged += (h.flags & 1) != 0; d_badw = h.bad; d_errs += (h.flags & 4) != 0; d_lost_radio = h.lost;
@@ -1235,7 +1241,39 @@ static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
     }
 }
 static int reader_core = 3;            // (the pair stream with the fast decoder: core 0 - aa_engine_start)
+// The reader's side (aa_way) and nothing old on the screen (aa_late.h), for mode 59 decoded where it is read. The radio throws
+// away its oldest frames when its transfers have not been read by the time the next is due; its frame count does not show it,
+// the reads lost in the header do: 4032 a frame.
+static int64_t thread_ns(void) { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c); return (int64_t)c.tv_sec * 1000000000 + c.tv_nsec; }
+static aa_late_t late_; static volatile int pro59; static int64_t late_cpu, front_ns, back_ns; static unsigned long late_dec;
+static struct { unsigned long packets, lost, holes, late; double sum, max, pause; int64_t last; uint32_t s0, l0; int have; } way_;
+static int way_new;
+static void way_packet(int64_t irq_ns, const uint8_t *p, size_t len) {
+    if (len < 32 || memcmp(p, "AAD1", 4)) return;
+    const int64_t now = mono_ns(); const double us = irq_ns > 0 && now > irq_ns ? (double)(now - irq_ns) * 1e-3 : 0;   // (no lock 3700 times a second: the figures are only for the log)
+    if (__atomic_exchange_n(&way_new, 0, __ATOMIC_RELAXED)) { way_.packets = way_.lost = way_.holes = way_.late = 0; way_.sum = way_.max = way_.pause = 0; }
+    way_.packets++; way_.sum += us; if (us > way_.max) way_.max = us;
+    if (way_.last && (double)(now - way_.last) * 1e-3 > way_.pause) way_.pause = (double)(now - way_.last) * 1e-3;
+    way_.last = now;
+    const uint32_t sq = le32(p + 4), l = le32(p + 28) / 4032u;
+    if (way_.have && sq - way_.s0 - 1u < 100000u) way_.late += sq - way_.s0 - 1u;
+    if (way_.have && l > way_.l0 && l - way_.l0 < 1u << 20) { way_.lost += l - way_.l0; way_.holes++; }
+    way_.s0 = sq; way_.l0 = l; way_.have = 1;
+}
+int aa_way(aa_way_t *o) {
+    memset(o, 0, sizeof *o);
+    if (!pro59) return 0;
+    static unsigned long a0, s0, l0; static int64_t f0, b0; const int64_t f = __atomic_load_n(&front_ns, __ATOMIC_RELAXED), b = __atomic_load_n(&back_ns, __ATOMIC_RELAXED);
+    o->packets = way_.packets; o->radio_lost = way_.lost; o->radio_holes = way_.holes; o->queue_lost = way_.late;
+    o->way_us = way_.packets ? way_.sum / (double)way_.packets : 0; o->way_max_us = way_.max; o->pause_max_us = way_.pause;
+    const unsigned long a = late_.c_all, s = late_.c_shed, l = late_.c_late; if (a < a0) a0 = s0 = l0 = 0;
+    o->left_out = s - s0; o->late = l - l0; o->decoded = a - a0 - o->left_out - o->late; a0 = a; s0 = s; l0 = l;
+    o->front_us = (double)(f >= f0 ? f - f0 : f) * 1e-3; f0 = f; o->back_us = (double)(b >= b0 ? b - b0 : b) * 1e-3; b0 = b; o->one_of = late_.n;
+    __atomic_store_n(&way_new, 1, __ATOMIC_RELAXED);
+    return o->packets > 0;
+}
 static void *reader(void *arg) {
+    late_init(&late_); late_cpu = thread_ns(); late_dec = 0; pro59 = 0; front_ns = back_ns = 0;
     (void)arg; pin(reader_core); rt_prio(10);
     int64_t t_fill = 0; last_frame_ns = mono_ns();
     static uint8_t buf[16384];
@@ -1266,7 +1304,30 @@ static void *reader(void *arg) {
         const uint8_t *p = buf + sizeof(struct arlink_sock_rec);
         size_t len = (size_t)r - sizeof(struct arlink_sock_rec);
         if (sample_dma && fusion_on) { reader_fusion(p, len, t_rd); continue; }
-        if (sample_dma) { reader_dma(p, len, t_rd, &last_seq, &have); continue; }
+        if (sample_dma) {
+            pro59 = len >= 78 && !memcmp(p, "AAD1", 4) && p[24] == 59 && fast_live() && aa_fast_inline();
+            if (!pro59) { reader_dma(p, len, t_rd, &last_seq, &have); continue; }
+            struct arlink_sock_rec sr; memcpy(&sr, buf, sizeof sr);
+            const int64_t t0 = mono_ns(); if ((int64_t)sr.rx_ns > t0 || t0 - (int64_t)sr.rx_ns > 2000000000) sr.rx_ns = 0;   // (no such clock: nothing is old)
+            way_packet((int64_t)sr.rx_ns, p, len);
+            struct pollfd more = {.fd = sfd, .events = POLLIN};
+            if (late_due(&late_)) {
+                const int64_t c = thread_ns(); const unsigned long d = late_.c_all - late_.c_shed - late_.c_late;
+                const int was = late_.n; const double took = (double)(c - late_cpu) * 1e-3;
+                late_look(&late_, took, d - late_dec); late_cpu = c; late_dec = d;
+                __atomic_store_n(&front_ns, front_ns + (int64_t)(took * 1e3), __ATOMIC_RELAXED);
+                if (late_.n != was) fprintf(stderr, "aa: decoder: %.0f us a frame of 272: one field of %d decoded\n", late_.cost_us, late_.n);
+            }
+            if (have && __atomic_load_n(&diag_state, __ATOMIC_ACQUIRE) != 1 && !rec_f
+                && !late_take(&late_, t0, (int64_t)sr.rx_ns, late_ask(&late_, t0, (int64_t)sr.rx_ns) && poll(&more, 1, 0) > 0)) {
+                if (last_field_ns && !late_.late) last_field_ns = t0;  // (aa_get_status: left out on purpose, the samples do come)
+                last_seq = le32(p + 4);
+                continue;
+            }
+            reader_dma(p, len, t_rd, &last_seq, &have);
+            { int pal; uint64_t fresh; int64_t b; const int st = aa_fast_now(&pal, &fresh, &b); late_field(&late_, st == 2, pal, fresh); __atomic_store_n(&back_ns, b, __ATOMIC_RELAXED); }
+            continue;
+        }
         if (memcmp(p, "AAS3", 4)) continue;                    // the analog image's frame format 3 only
         uint32_t seq = le32(p + 4), nl = le32(p + 8);
         if (aa_lat_on >= 2) {                                  // AA_LATDBG=2: the driver's own time of the transfer too
@@ -2057,7 +2118,7 @@ static void *sweepctl(void *arg) {
     double t_seen = now_s();
     int was_es = 0;
     while (running) {
-        usleep(4000);
+        usleep(es_on ? 50000 : 4000);
         if (es_on) { was_es = 1; continue; }                          // (the endless step: no holes to park)
         if (was_es) { was_es = 0; cur = sweep_dur; sweep_cur = (int)cur; n = 0; flp = -1e9f; t_seen = now_s(); last = holes_now(); }   // (left: the length is the nominal again)
         if (pal_cur >= 0 && now_s() - t_seen > 1.0) {               // blind for a second: stand still
@@ -2870,7 +2931,7 @@ static bb_host_t *g_host;
 static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan, th_fusion;
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan, have_fusion;
-static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
+static int connected, streaming;
 // The lock watchdog (flight safety; tracker, once a second). No picture for AA_LOCKWD (3) s while the tracker measures
 // a strong signal (C/N >= AA_LOCKWD_CN, 15 dB) and no search runs: the levels, the line lock and the vertical lock start
 // afresh (ardsp_retune), as at a channel change; while it stays lost, again after twice the wait each time (at most
@@ -3057,7 +3118,8 @@ void aa_config_default(aa_config_t *c) {
 // radio let go, the demodulator freed) and may be called any number of times, also after a start that failed.
 static void start_fresh(void) {
     lw_t0 = -1; lw_wait = -1; n_lockwd = 0;                                           // (the lock watchdog)
-    memset(q, 0, sizeof q);                        // no block of the last run is planned, demodulated or consumed again
+    for (int i = 0; i < QN; i++) if (q[i].state || q[i].n || q[i].seq || q[i].start || q[i].dma) memset(&q[i], 0, sizeof q[i]);   // (3.5 MB: only what was used is written, so the rest takes no memory)
+    // no block of the last run is planned, demodulated or consumed again
     head_seq = job_seq = tail_seq = 0;             // (the new demodulator's ring starts at 0 too)
     job_waiters = 0; trk_waiting = 0;              // (AA_WAKE; futex words may keep their values)
     r_drop_pq = r_warm = 0; r_frames = r_lost = r_dropped = r_bytes = r_filled = r_gaps = r_gap_us = r_antb = 0; r_lines = r_linesb = 0;
@@ -3146,7 +3208,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     running = 1;
     // The demodulator's debug messages: lock events, line-length and edge statistics. Without a signal they are about
     // 40 lines (2.4 kB) a second (measured), locked about 8 (0.75 kB, from the code): only when asked for.
-    if (cfg.verbose && !getenv("ARDSP_DEBUG")) { setenv("ARDSP_DEBUG", "1", 0); set_env_debug = 1; }
+    ardsp_run_debug = cfg.verbose != 0;   // a variable, not setenv (other threads of the process call getenv)
     debug_hooks = getenv("AA_DEBUG_HOOKS") && atoi(getenv("AA_DEBUG_HOOKS")) > 0;
     // (sample path DMA: on by default. Offline on the box (the engine's threads on a 35 dB recording at the radio's pace,
     // tools harness dreplay): capture -> consumed 1.88 -> 1.60 ms median, 2.33 -> 1.95 p90, CPU the same; overloaded
@@ -3186,7 +3248,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         sweep_ok = !r;
         fprintf(stderr, "aa: sweep-step frame program (0x%x ticks) -> %d%s\n", sweep_dur, r, r ? " (old firmware? using the broadcast receive)" : "");
     }
-    if (sweep_ok && !getenv("ARDSP_SWEEP")) { setenv("ARDSP_SWEEP", "1", 0); set_env_sweep = 1; }   // colour table of that receive path
+    ardsp_run_sweep = sweep_ok != 0;   // colour table of that receive path
     rx_narrow = 0; told_narrow = 0; narrow_cn = 99; narrow_switches = afc_moves = afc_jumps = g1_kicks = 0; afc_khz = 0; afc_reside(); afc_flips = 0;
     hole_seen_n = 0; hole_seen_t = 0; g1_hint = -1; g1_ticks = 0; g1_last = g1_quiet = 0;
     wide_code = cfg.bwcode >= 0 && cfg.bwcode <= 5 ? cfg.bwcode : 4;
@@ -3261,9 +3323,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // the process (dmaw_on), and ardsp_new already asks it (the comb's ring); set later, the menu's DMA start (no test
     // variables) ran without the wide stage. On mode 29, where the fallback below may land, it changes nothing: that
     // stream is decoded narrow only)
-    if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
-        setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
-    }
+    if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29) ardsp_run_dmaw = 1;
+    else ardsp_run_dmaw = 0;   // each run its own (a CPU path run after a DMA one)
     dma_rate_on = 0;
     {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
         const char *e = sample_dma && !fusion_on ? getenv("AA_DMA_RATE") : NULL;   // (the pair stream sets its own)
@@ -3387,6 +3448,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // (the pair stream with the fast decoder: the reader on core 0, where the USB interrupt wakes it anyway and it is
     // light; core 3 is the pipeline's second stage's alone - on core 0 the interrupts stalled it for 2.5 ms, 399b11c)
     reader_core = getenv("AA_READER_CORE") ? atoi(getenv("AA_READER_CORE")) : fusion_on && fast_dec ? 0 : 3;
+    if (!fast_dec && ardsp_reserve(n_workers + 1)) { fprintf(stderr, "aa: decoder: no memory for the threads' work arrays\n"); return start_failed(); }
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
     for (int i = 0; i < n_workers; i++) if (start_thread(&th_worker[i], &have_worker[i], worker, (void *)(intptr_t)i)) return start_failed();
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
@@ -3425,10 +3487,8 @@ void aa_stop(void) {
     if (fast_dec) { fast_dec = 0; aa_fast_stop(); }
     if (dsp) { ardsp_free(dsp); dsp = NULL; }                   // (made again by the next aa_start)
     if (pmqos_fd >= 0) { close(pmqos_fd); pmqos_fd = -1; }      // (the request ends with the descriptor)
-    // the variables this run set for the demodulator (ardsp_new reads them), so that the next run decides afresh
-    if (set_env_sweep) { unsetenv("ARDSP_SWEEP"); set_env_sweep = 0; }
-    if (set_env_debug) { unsetenv("ARDSP_DEBUG"); set_env_debug = 0; }
-    if (set_env_dmaw) { unsetenv("ARDSP_DMAW"); set_env_dmaw = 0; }
+    // what this run told the demodulator (ardsp.h), so that the next run decides afresh
+    ardsp_run_sweep = ardsp_run_debug = ardsp_run_dmaw = 0;
 }
 int  aa_running(void) { return running; }
 void aa_set_cpu_capped(int pct) { __atomic_store_n(&cpu_cap_pct, pct < 0 ? 0 : pct, __ATOMIC_RELAXED); }
@@ -3446,16 +3506,17 @@ void aa_set_lo_offset(int khz) {
     if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); }
 }
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
-void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
-void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
+// "if (dsp)" on the sharpness, detail and chroma gate setters too, as the ones below have it
+void aa_set_sharpness(int level) { if (dsp) ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
+void aa_set_dma_detail(int mode) { if (dsp) ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
 // Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
 void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); audio_route(); }
 int  aa_audio_khz(void) { return ardsp_audio_khz(); }
 int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
 void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }
 void aa_audio_info(aa_audio_info_t *ai) { ardsp_audio_stat_t as; ardsp_audio_stat(&as); ai->khz = as.khz; ai->playing = as.open; ai->spread = as.cv; ai->dev_khz = as.dev_khz; ai->off_khz = as.off_khz; ai->samples = as.samples; }
-void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); aa_fast_set_chroma_gate(lo, hi); }
-void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { ardsp_set_dma_chroma_gates(dsp, lo, hi, slo, shi); aa_fast_set_chroma_gates(lo, hi, slo, shi); }
+void aa_set_dma_chroma_gate(int lo, int hi) { if (dsp) ardsp_set_dma_chroma_gate(dsp, lo, hi); aa_fast_set_chroma_gate(lo, hi); }
+void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { if (dsp) ardsp_set_dma_chroma_gates(dsp, lo, hi, slo, shi); aa_fast_set_chroma_gates(lo, hi, slo, shi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }

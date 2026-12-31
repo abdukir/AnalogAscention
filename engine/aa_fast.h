@@ -41,6 +41,8 @@ void aa_fast_want_thread(int on);                     // before aa_fast_start: d
 int  aa_fast_stage_line(char *buf, size_t n);            // AA_PAIR_STAGES=1: the decoder's us a frame per stage since the last call (0: nothing new)
 int  aa_fast_on(void);
 int  aa_fast_here(void);                              // 1 on the decoding thread (inside its row and field calls)
+int  aa_fast_inline(void);                            // 1: frames are decoded on the caller's thread
+int  aa_fast_now(int *pal, uint64_t *fresh, int64_t *back_ns);   // on that thread: 2 line and field lock, 1 lines only, 0 neither; the standard, the fresh fields so far, the second thread's CPU time
 // The reader thread: one stream frame as read (copied here). fresh: the stream started again. 0 = queued,
 // -1 = dropped (the decoder is behind), -2 = not a frame for it (the caller goes its usual way).
 int  aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh);
@@ -77,6 +79,8 @@ static inline void aa_fast_want_thread(int on) { (void)on; }
 static inline int aa_fast_stage_line(char *buf, size_t n) { (void)buf; (void)n; return 0; }
 static inline int  aa_fast_on(void) { return 0; }
 static inline int  aa_fast_here(void) { return 0; }
+static inline int  aa_fast_inline(void) { return 0; }
+static inline int  aa_fast_now(int *pal, uint64_t *fresh, int64_t *back_ns) { *pal = 0; *fresh = 0; *back_ns = 0; return 0; }
 static inline int  aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) { (void)p; (void)len; (void)t_rd; (void)fresh; return -2; }
 static inline void aa_fast_stats(ardsp_stats_t *st) { (void)st; }
 static inline const uint8_t *aa_fast_chroma(void) { return NULL; }
